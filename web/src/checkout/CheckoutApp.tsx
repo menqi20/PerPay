@@ -2042,7 +2042,7 @@ export function CheckoutApp({
                     )
                   }
                 >
-                  <span className="min-w-0 overflow-x-auto font-mono whitespace-nowrap text-[0.75rem] md:text-[0.8125rem]">
+                  <span className="checkout-merchant-order-no min-w-0 font-mono whitespace-nowrap text-[0.75rem] md:text-[0.8125rem]">
                     {order.merchant_order_no}
                   </span>
                   {copiedField === "orderNo" ? (

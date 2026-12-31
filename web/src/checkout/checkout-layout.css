@@ -1101,6 +1101,13 @@
 .checkout-custom-notice[data-notice-tone="success"] > svg {
   color: oklch(0.48 0.14 156);
 }
+.checkout-merchant-order-no {
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.checkout-merchant-order-no::-webkit-scrollbar {
+  display: none;
+}
 .dark .checkout-custom-notice[data-notice-tone="info"] > svg { color: oklch(0.74 0.14 247); }
 .dark .checkout-custom-notice[data-notice-tone="warning"] > svg { color: oklch(0.80 0.14 75); }
 .dark .checkout-custom-notice[data-notice-tone="danger"] > svg { color: oklch(0.74 0.17 22); }
