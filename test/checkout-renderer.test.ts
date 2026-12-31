@@ -270,7 +270,7 @@ describe("public checkout SSR", () => {
       assert.match(html, /data-product-name/);
     });
   for (const [status, state, heading] of [
-    [503, "UNAVAILABLE", "收银台暂不可用"],
+    [503, "UNAVAILABLE", "正在确认订单状态"],
     [429, "RATE_LIMITED", "当前访问较多"],
     [404, "NOT_FOUND", "找不到这个订单"],
   ] as const)

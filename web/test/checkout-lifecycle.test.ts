@@ -1202,6 +1202,51 @@ describe("manual verification versus background refresh", () => {
     expect(view.getSnapshot().busy).toBe(false);
     expect(view.getSnapshot().feedback).toContain("暂未查到付款");
   });
+  it("tracks check progress and failure state for the checkout indicator", async () => {
+    const pending = pendingFetch();
+    const view = controller();
+    const background = view.refresh();
+    expect(view.getSnapshot()).toMatchObject({ checking: true, checkFailed: false });
+    pending.finish(response());
+    await background;
+    expect(view.getSnapshot()).toMatchObject({ checking: false, checkFailed: false });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("", { status: 500 })),
+    );
+    await view.refresh();
+    expect(view.getSnapshot()).toMatchObject({ checking: false, checkFailed: true });
+
+    const recovered = pendingFetch();
+    vi.stubGlobal("fetch", recovered.fetch);
+    const retry = view.refresh();
+    expect(view.getSnapshot()).toMatchObject({ checking: true, checkFailed: true });
+    recovered.finish(response());
+    await retry;
+    expect(view.getSnapshot()).toMatchObject({ checking: false, checkFailed: false });
+  });
+  it("renders an animated checking icon and a red error state in the checkout header", async () => {
+    const pending = pendingFetch();
+    vi.stubGlobal("fetch", pending.fetch);
+    const { container } = render(createElement(CheckoutApp, { initial: initial() }));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    const checking = container.querySelector("[data-checkout-check-status]")!;
+    expect(checking).toHaveAttribute("data-state", "checking");
+    expect(checking).toHaveTextContent("查单中");
+    expect(checking.querySelector("svg")).not.toBeNull();
+
+    await act(async () => {
+      pending.finish(new Response("", { status: 500 }));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    const failed = container.querySelector("[data-checkout-check-status]")!;
+    expect(failed).toHaveAttribute("data-state", "error");
+    expect(failed).toHaveTextContent("查单异常");
+    expect(failed.querySelector("svg")).not.toBeNull();
+  });
   it("ends the manual spinner after 30 seconds without resubmitting the operation", async () => {
     const value = {
       ...initial().checkout!,
@@ -1867,7 +1912,7 @@ describe("checkout zero-noise UX upgrades", () => {
     );
 
     expect(document.documentElement.lang).toBe("en");
-    expect(screen.getByRole("heading", { name: "Checkout temporarily unavailable" })).toBeVisible();
+    expect(screen.getByRole("heading", { name: "Confirming order status" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Retry loading order" })).toBeInTheDocument();
 
     await act(async () => {
@@ -2060,7 +2105,7 @@ describe("checkout zero-noise UX upgrades", () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(30000);
       });
-      expect(screen.getByRole("heading", { name: "收银台暂不可用" })).toBeInTheDocument();
+      expect(screen.getByRole("heading", { name: "正在确认订单状态" })).toBeInTheDocument();
 
       await act(async () => {
         await vi.advanceTimersByTimeAsync(2500);

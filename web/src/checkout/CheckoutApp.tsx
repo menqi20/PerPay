@@ -213,6 +213,8 @@ export function CheckoutApp({
         suspended: false,
         busy: false,
         reviewing: false,
+        checking: false,
+        checkFailed: false,
         unavailable: false,
         feedback: "",
         message: "",
@@ -687,10 +689,9 @@ export function CheckoutApp({
       ? "success"
       : state.visual === "DISPUTED" ||
           state.visual === "NOT_FOUND" ||
-          state.visual === "UNAVAILABLE" ||
           state.visual === "RATE_LIMITED"
         ? "danger"
-        : state.visual === "EXPIRED" || state.suspended
+        : state.visual === "EXPIRED" || state.visual === "UNAVAILABLE" || state.suspended
           ? "warning"
           : "neutral";
 
@@ -698,7 +699,7 @@ export function CheckoutApp({
     <div className="checkout-state-icon" data-tone={stateTone} aria-hidden="true">
       {state.visual === "CONFIRMED" ? (
         <CheckCircle2 />
-      ) : state.visual === "EXPIRED" || state.suspended ? (
+      ) : state.visual === "EXPIRED" || state.visual === "UNAVAILABLE" || state.suspended ? (
         <Clock />
       ) : state.visual === "CLOSED" ? (
         <Ban />
@@ -1208,6 +1209,36 @@ export function CheckoutApp({
         isReceiptLayout),
   );
   const showTopbarBrand = showBrand && !embedsBrandInCard;
+  const checkStatusState: "checking" | "error" | "idle" =
+    state.checking || state.busy
+      ? "checking"
+      : state.checkFailed
+        ? "error"
+        : "idle";
+  const checkStatusLabel =
+    checkStatusState === "checking"
+      ? messages.controller.checkStatusChecking
+      : checkStatusState === "error"
+        ? messages.controller.checkStatusFailed
+        : messages.controller.checkStatusIdle;
+  const checkStatusIndicator =
+    state.visual !== "NOT_FOUND" ? (
+      <span
+        className="checkout-check-status"
+        data-checkout-check-status
+        data-state={checkStatusState}
+        title={checkStatusLabel}
+      >
+        {checkStatusState === "checking" ? (
+          <Spinner className="size-3.5" aria-hidden="true" />
+        ) : checkStatusState === "error" ? (
+          <AlertCircle className="size-3.5" aria-hidden="true" />
+        ) : (
+          <RefreshCw className="size-3.5" aria-hidden="true" />
+        )}
+        <span>{checkStatusLabel}</span>
+      </span>
+    ) : null;
   const topbarStatus = !order && state.visual !== "RATE_LIMITED" ? statusBadge : null;
   const hasHeader =
     showTopbarBrand || Boolean(topbarStatus) || showLocaleToggle || showThemeToggle;
@@ -1487,6 +1518,7 @@ export function CheckoutApp({
               {statusBadge}
             </div>
           )}
+          {checkStatusIndicator}
         </CardHeader>
       );
     }
@@ -1553,6 +1585,7 @@ export function CheckoutApp({
               {statusBadge}
             </div>
           )}
+          {checkStatusIndicator}
         </CardHeader>
       );
     }
@@ -1576,6 +1609,7 @@ export function CheckoutApp({
           </div>
         </div>
         {state.visual === "RATE_LIMITED" && <div data-checkout-status>{statusBadge}</div>}
+        {checkStatusIndicator}
         {statusDetail && (
           <CardDescription className="max-w-xs text-balance text-sm leading-relaxed text-muted-foreground" data-checkout-status-detail>
             {statusDetail}
@@ -1966,7 +2000,7 @@ export function CheckoutApp({
           data-notice-tone={display.notice_tone}
           {...studioTargetProps("notice")}
         >
-          <NoticeIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
+          <NoticeIcon className="size-3.5 shrink-0" aria-hidden="true" />
           <p className="min-w-0 wrap-anywhere">{customNotice}</p>
         </div>
       );
