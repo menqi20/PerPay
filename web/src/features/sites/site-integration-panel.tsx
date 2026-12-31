@@ -856,34 +856,37 @@ export function SiteIntegrationPanel({
               onCheckedChange={(c) => void handleToggleEpay("v1_enabled", Boolean(c))}
             />
           </div>
-          <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border/70 px-5 py-3">
-            <div className="min-w-0 flex-1">
-              {epay.public_origin && (
-                <MetaRow
-                  wrap
-                  label="网关地址"
-                  value={<CopyText subtle wrap value={epay.public_origin} className="text-right! leading-5" />}
-                />
-              )}
+          <div className="border-b border-border/70 px-5 py-3">
+            {epay.public_origin && (
               <MetaRow
                 wrap
-                label="商户 PID"
-                value={<CopyText subtle wrap value={epay.pid} className="text-right! leading-5" />}
+                label="网关地址"
+                value={<CopyText subtle wrap value={epay.public_origin} className="text-right! leading-5" />}
               />
-            </div>
-            {!demoReadOnly && (
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                className="shrink-0"
-                disabled={busyKey !== null || changingPid}
-                onClick={openPidDialog}
-              >
-                <PencilIcon data-icon="inline-start" aria-hidden="true" />
-                修改商户 PID
-              </Button>
             )}
+            <MetaRow
+              wrap
+              label="商户 PID"
+              value={
+                <span className="inline-flex max-w-full items-start justify-end gap-1.5">
+                  <CopyText subtle wrap value={epay.pid} className="text-right! leading-5" />
+                  {!demoReadOnly && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      className="size-6 shrink-0 text-muted-foreground hover:text-foreground"
+                      disabled={busyKey !== null || changingPid}
+                      aria-label="修改商户 PID"
+                      title="修改商户 PID"
+                      onClick={openPidDialog}
+                    >
+                      <PencilIcon className="size-3.5" aria-hidden="true" />
+                    </Button>
+                  )}
+                </span>
+              }
+            />
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5">
             <div className="flex items-center gap-2">
@@ -949,34 +952,37 @@ export function SiteIntegrationPanel({
               onCheckedChange={(c) => void handleToggleEpay("v2_enabled", Boolean(c))}
             />
           </div>
-          <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border/70 px-5 py-3">
-            <div className="min-w-0 flex-1">
-              {epay.public_origin && (
-                <MetaRow
-                  wrap
-                  label="网关地址"
-                  value={<CopyText subtle wrap value={epay.public_origin} className="text-right! leading-5" />}
-                />
-              )}
+          <div className="border-b border-border/70 px-5 py-3">
+            {epay.public_origin && (
               <MetaRow
                 wrap
-                label="商户 PID"
-                value={<CopyText subtle wrap value={epay.pid} className="text-right! leading-5" />}
+                label="网关地址"
+                value={<CopyText subtle wrap value={epay.public_origin} className="text-right! leading-5" />}
               />
-            </div>
-            {!demoReadOnly && (
-              <Button
-                type="button"
-                variant="outline"
-                size="xs"
-                className="shrink-0"
-                disabled={busyKey !== null || changingPid}
-                onClick={openPidDialog}
-              >
-                <PencilIcon data-icon="inline-start" aria-hidden="true" />
-                修改商户 PID
-              </Button>
             )}
+            <MetaRow
+              wrap
+              label="商户 PID"
+              value={
+                <span className="inline-flex max-w-full items-start justify-end gap-1.5">
+                  <CopyText subtle wrap value={epay.pid} className="text-right! leading-5" />
+                  {!demoReadOnly && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-xs"
+                      className="size-6 shrink-0 text-muted-foreground hover:text-foreground"
+                      disabled={busyKey !== null || changingPid}
+                      aria-label="修改商户 PID"
+                      title="修改商户 PID"
+                      onClick={openPidDialog}
+                    >
+                      <PencilIcon className="size-3.5" aria-hidden="true" />
+                    </Button>
+                  )}
+                </span>
+              }
+            />
           </div>
           <div className="divide-y divide-border/70">
             {(
