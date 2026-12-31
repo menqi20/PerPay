@@ -61,7 +61,7 @@
 4. **配置原生凭据**　首次生成用 `POST /api/admin/v1/sites/:clientId/secrets/api_secret/actions/rotate` 和 `POST /api/admin/v1/sites/:clientId/secrets/webhook_secret/actions/rotate`。再次调用将更换密钥。查看已有通知密钥用 `POST /api/admin/v1/sites/:clientId/secrets/webhook_secret/actions/view`。
 5. **启用回调**　用 `PUT /api/admin/v1/sites/:clientId` 保存 `notification_origin`、`notifications_enabled` 和可选的 `return_origin`。使用最新的 `revision`，路径中的 `:clientId` 取[稳定网站编号](docs/multi-site.md#创建与接入)。
 
-当前最新数据库结构版本（schema）为 54，升级与回滚规则见 [维护、升级与恢复](docs/maintenance.md#固定版本与回滚)。
+当前最新数据库结构版本（schema）为 56，升级与回滚规则见 [维护、升级与恢复](docs/maintenance.md#固定版本与回滚)。
 
 ---
 
@@ -91,6 +91,7 @@
 
 - **作用**：订单结束后，该订单占用的完整应付金额（如 `10.03` 元）在冷却期内不会分配给新订单，以降低迟付错配风险。
 - **原价支付**　默认从加 1 分起，按金额从低到高选择可用金额。开启「优先按原价收款」后会先尝试原价。若同时将最大加价设为 0，同一账号的同一价格只有一个可用金额。
+- **减价策略**　「最多减价（分）」默认 0（不减价），范围 0–99。同价订单的原价与加价槽位都不可用时，按 -1 分、-2 分……依次尝试减价，应付金额最低为 1 分。未开启原价优先时，可将最大加价设为 0，但最大减价至少为 1 分。
 - **计算方式**：主动关闭自关闭时间起算，自然过期自到期时间起算；已付款订单不提前释放；换码或重启不清空；冷却状态按**支付宝收款账号**共享。
 - **并发容量**：冷却时长决定同标价的持续接单上限。例如存在 99 个可用加价槽位、收银台有效期 5 分钟、冷却 10 分钟时，同标价持续峰值约为 `99 ÷ (5 + 10) ≈ 6.6` 单/分钟。槽位耗尽时返回 `503 / amount_slots_exhausted` 及 `Retry-After`。
 - **截止时间**　系统按流水中的付款时间判断。截止前付的款，即使稍后才查到，仍有机会自动确认。冷却期只控制金额何时可以再用，不延长原订单的付款时间。

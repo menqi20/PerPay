@@ -13,6 +13,7 @@ import {
 import { cn } from "cn";
 import { api, ApiError, queryClient, result, type Site } from "@/api/client";
 import {
+  changeSiteEpayPid,
   exportSiteIntegration,
   getSiteEpay,
   rotateEpaySecret,
@@ -252,6 +253,12 @@ export function SiteIntegrationPanel({
   const [renameError, setRenameError] = useState<string | null>(null);
   const [renaming, setRenaming] = useState(false);
 
+  const [pidOpen, setPidOpen] = useState(false);
+  const [pidBaseRevision, setPidBaseRevision] = useState<number | null>(null);
+  const [nextPid, setNextPid] = useState("");
+  const [pidError, setPidError] = useState<string | null>(null);
+  const [changingPid, setChangingPid] = useState(false);
+
   const [notifyUrl, setNotifyUrl] = useState(
     site.configuration.notification_origin
       ? `${site.configuration.notification_origin}/webhooks/perpay`
@@ -449,6 +456,51 @@ export function SiteIntegrationPanel({
       });
     } finally {
       setBusyKey(null);
+    }
+  };
+
+  const openPidDialog = () => {
+    if (!epay) return;
+    setNextPid(epay.pid);
+    setPidError(null);
+    setPidBaseRevision(epay.revision);
+    setPidOpen(true);
+  };
+
+  const handleChangePid = async () => {
+    if (!epay) return;
+    const trimmed = nextPid.trim();
+    if (!/^[1-9]\d*$/.test(trimmed) || !Number.isSafeInteger(Number(trimmed))) {
+      setPidError("须为 1–9007199254740991 的正整数，不含前导零。");
+      return;
+    }
+    if (trimmed === epay.pid) {
+      setPidError("新商户 PID 与当前值相同。");
+      return;
+    }
+    setChangingPid(true);
+    setPidError(null);
+    try {
+      const previousRevision = pidBaseRevision ?? epay.revision;
+      const updated = await changeSiteEpayPid(
+        site.client_id,
+        { revision: previousRevision, pid: trimmed },
+        new AbortController().signal,
+      );
+      queryClient.setQueryData(siteEpayKey(site.client_id), updated);
+      toast.add({
+        title: "商户 PID 已更新",
+        description: "请同步更新业务后端的 EPAY_PID。",
+        type: "success",
+      });
+      setPidOpen(false);
+      setPidBaseRevision(null);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "修改失败。";
+      setPidError(message);
+      toast.add({ title: "修改失败", description: message, type: "error" });
+    } finally {
+      setChangingPid(false);
     }
   };
 
@@ -804,19 +856,34 @@ export function SiteIntegrationPanel({
               onCheckedChange={(c) => void handleToggleEpay("v1_enabled", Boolean(c))}
             />
           </div>
-          <div className="border-b border-border/70 px-5 py-3">
-            {epay.public_origin && (
+          <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border/70 px-5 py-3">
+            <div className="min-w-0 flex-1">
+              {epay.public_origin && (
+                <MetaRow
+                  wrap
+                  label="网关地址"
+                  value={<CopyText subtle wrap value={epay.public_origin} className="text-right! leading-5" />}
+                />
+              )}
               <MetaRow
                 wrap
-                label="网关地址"
-                value={<CopyText subtle wrap value={epay.public_origin} className="text-right! leading-5" />}
+                label="商户 PID"
+                value={<CopyText subtle wrap value={epay.pid} className="text-right! leading-5" />}
               />
+            </div>
+            {!demoReadOnly && (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                className="shrink-0"
+                disabled={busyKey !== null || changingPid}
+                onClick={openPidDialog}
+              >
+                <PencilIcon data-icon="inline-start" aria-hidden="true" />
+                修改商户 PID
+              </Button>
             )}
-            <MetaRow
-              wrap
-              label="商户 PID"
-              value={<CopyText subtle wrap value={epay.pid} className="text-right! leading-5" />}
-            />
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5">
             <div className="flex items-center gap-2">
@@ -882,19 +949,34 @@ export function SiteIntegrationPanel({
               onCheckedChange={(c) => void handleToggleEpay("v2_enabled", Boolean(c))}
             />
           </div>
-          <div className="border-b border-border/70 px-5 py-3">
-            {epay.public_origin && (
+          <div className="flex flex-wrap items-start justify-between gap-2 border-b border-border/70 px-5 py-3">
+            <div className="min-w-0 flex-1">
+              {epay.public_origin && (
+                <MetaRow
+                  wrap
+                  label="网关地址"
+                  value={<CopyText subtle wrap value={epay.public_origin} className="text-right! leading-5" />}
+                />
+              )}
               <MetaRow
                 wrap
-                label="网关地址"
-                value={<CopyText subtle wrap value={epay.public_origin} className="text-right! leading-5" />}
+                label="商户 PID"
+                value={<CopyText subtle wrap value={epay.pid} className="text-right! leading-5" />}
               />
+            </div>
+            {!demoReadOnly && (
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                className="shrink-0"
+                disabled={busyKey !== null || changingPid}
+                onClick={openPidDialog}
+              >
+                <PencilIcon data-icon="inline-start" aria-hidden="true" />
+                修改商户 PID
+              </Button>
             )}
-            <MetaRow
-              wrap
-              label="商户 PID"
-              value={<CopyText subtle wrap value={epay.pid} className="text-right! leading-5" />}
-            />
           </div>
           <div className="divide-y divide-border/70">
             {(
@@ -1220,6 +1302,61 @@ export function SiteIntegrationPanel({
               </Button>
               <Button type="submit" disabled={renaming}>
                 <ButtonBusyContent pending={renaming}>保存修改</ButtonBusyContent>
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog open={pidOpen} onOpenChange={(o) => !changingPid && setPidOpen(o)}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader className="min-w-0 pr-8">
+            <DialogTitle className="leading-snug">修改商户 PID</DialogTitle>
+            <DialogDescription>
+              易支付 V1 和 V2 共用同一商户 PID。修改后请同步更新业务后端的 EPAY_PID，仅在该业务网站没有订单数据时可修改。
+              <span className="mt-2 block">当前商户 PID</span>
+              <span className="block font-mono text-xs text-balance break-all">{epay?.pid}</span>
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleChangePid();
+            }}
+            className="flex flex-col gap-4"
+          >
+            <Field data-invalid={Boolean(pidError) || undefined}>
+              <FieldLabel htmlFor="change-pid">新的商户 PID</FieldLabel>
+              <Input
+                id="change-pid"
+                value={nextPid}
+                inputMode="numeric"
+                spellCheck={false}
+                autoComplete="off"
+                className="font-mono"
+                disabled={changingPid}
+                aria-invalid={Boolean(pidError) || undefined}
+                onChange={(e) => {
+                  setNextPid(e.target.value.replace(/\s/g, ""));
+                  if (pidError) setPidError(null);
+                }}
+              />
+              <FieldDescription>
+                1–9007199254740991 的正整数，不含前导零；修改后旧 PID 立即停止识别。
+              </FieldDescription>
+              {pidError && <FieldError>{pidError}</FieldError>}
+            </Field>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={changingPid}
+                onClick={() => setPidOpen(false)}
+              >
+                取消
+              </Button>
+              <Button type="submit" disabled={changingPid}>
+                <ButtonBusyContent pending={changingPid}>保存修改</ButtonBusyContent>
               </Button>
             </DialogFooter>
           </form>

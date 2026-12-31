@@ -49,6 +49,7 @@ export interface CollectionSettings {
   readonly orderTtlSeconds: number;
   readonly allowZeroAmountOffset?: boolean;
   readonly amountOffsetMaximumCents: number;
+  readonly amountReductionMaximumCents?: number;
   readonly amountReuseCooldownSeconds: number;
 }
 

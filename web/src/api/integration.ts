@@ -35,6 +35,11 @@ export async function saveSiteEpay(clientId: string, body: Pick<SiteEpayConfigur
   return requireSiteEpay(response.data, clientId);
 }
 
+export async function changeSiteEpayPid(clientId: string, body: Pick<SiteEpayConfiguration, "revision" | "pid">, signal: AbortSignal) {
+  const response = await result(api.changeSiteEpayPid({ path: { clientId }, body, signal }));
+  return requireSiteEpay(response.data, clientId);
+}
+
 export async function viewEpaySecret(clientId: string, purpose: EpaySecret, signal: AbortSignal) {
   const response = await result(secretViewers[purpose]({ path: { clientId }, body: {}, signal }));
   return response.data;

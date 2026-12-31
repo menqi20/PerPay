@@ -143,3 +143,59 @@ it("defaults to +0.01 offset and starts from 0.00 only when allow_zero_amount_of
     );
   } finally { f.close(); }
 });
+
+it("falls back to configured amount reductions when markup slots are occupied", async () => {
+  const f = await fixture();
+  try {
+    const site = f.createSite("减价站点");
+    const config = structuredClone(site.configuration);
+    config.policy.orders.allow_zero_amount_offset = true;
+    config.policy.orders.amount_offset_maximum_cents = 1;
+    config.policy.orders.amount_reduction_maximum_cents = 2;
+    f.sites.update(site.clientId, { revision: site.revision, configuration: config }, audit, f.now());
+    const scoped = f.orders.forSite(site.clientId);
+
+    const payables: number[] = [];
+    for (let index = 0; index < 4; index += 1) {
+      const created = scoped.create(request(`reduce-${index}`)).order;
+      payables.push(created.payableAmountCents);
+      assert.equal(created.requestedAmountCents, 10000);
+    }
+    assert.deepEqual(payables, [10000, 10001, 9999, 9998]);
+    assert.throws(
+      () => scoped.create(request("reduce-exhausted")),
+      (error: unknown) => typeof error === "object" && error !== null && "code" in error && (error as { code: unknown }).code === "amount_slots_exhausted",
+    );
+    const stored = f.database.read((connection) =>
+      connection.prepare("SELECT allocation_offset_max_cents, allocation_reduction_max_cents FROM payment_orders WHERE api_client_id = ? ORDER BY payable_amount_cents LIMIT 1").get(site.clientId),
+    );
+    assert.equal(Number(stored?.allocation_offset_max_cents), 1);
+    assert.equal(Number(stored?.allocation_reduction_max_cents), 2);
+  } finally { f.close(); }
+});
+
+it("allows reduction-only policies and rejects reduction below one cent", async () => {
+  const f = await fixture();
+  try {
+    const site = f.createSite("只减价");
+    const config = structuredClone(site.configuration);
+    config.policy.orders.allow_zero_amount_offset = false;
+    config.policy.orders.amount_offset_maximum_cents = 0;
+    config.policy.orders.amount_reduction_maximum_cents = 1;
+    f.sites.update(site.clientId, { revision: site.revision, configuration: config }, audit, f.now());
+    const scoped = f.orders.forSite(site.clientId);
+    const first = scoped.create(request("reduction-only-1")).order;
+    assert.equal(first.payableAmountCents, 9999);
+
+    // A one-cent order cannot be reduced further; the request fails with no negative payable amount.
+    const tiny = structuredClone(config);
+    tiny.policy.orders.amount_offset_maximum_cents = 0;
+    tiny.policy.orders.amount_reduction_maximum_cents = 5;
+    f.sites.update(site.clientId, { revision: site.revision + 1, configuration: tiny }, audit, f.now());
+    assert.throws(
+      () => scoped.create(createOrderRequestSchema.parse({ merchant_order_no: "tiny-reduce", idempotency_key: "tiny-reduce", amount_cents: 1, product_name: "test product" })),
+      (error: unknown) => typeof error === "object" && error !== null && "code" in error && (error as { code: unknown }).code === "amount_slots_exhausted",
+    );
+    assert.equal(f.orders.forSite(site.clientId).create(request("reduction-only-2")).order.payableAmountCents, 9998);
+  } finally { f.close(); }
+});

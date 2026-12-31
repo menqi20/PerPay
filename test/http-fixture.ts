@@ -101,6 +101,7 @@ export async function createConfiguredHttpServices(options: ConfiguredHttpOption
         order_ttl_seconds: 300,
         allow_zero_amount_offset: false,
         amount_offset_maximum_cents: 99,
+        amount_reduction_maximum_cents: 0,
         amount_reuse_cooldown_seconds: 600,
         pending_order_limit: null,
       },

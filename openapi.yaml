@@ -1,7 +1,7 @@
 openapi: 3.1.1
 info:
   title: PerPay Native API
-  version: 1.2.1
+  version: 1.3.0
   summary: Self-hosted collection-code payment and reconciliation API
   license:
     name: MIT
@@ -4751,6 +4751,69 @@ paths:
                 $ref: "#/components/schemas/ErrorEnvelope"
         "409":
           $ref: "#/components/responses/SettingsConflict"
+        "413":
+          $ref: "#/components/responses/TooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "422":
+          $ref: "#/components/responses/SettingsValidationFailed"
+        "503":
+          $ref: "#/components/responses/SettingsUnavailable"
+  /api/admin/v1/sites/{clientId}/epay/actions/change-pid:
+    post:
+      tags:
+        - Admin Settings
+      operationId: changeSiteEpayPid
+      summary: Change a website's EasyPay merchant PID
+      description: "The PID is shared by EasyPay V1 and V2. Changing it requires that the website has no order data, including archived orders. On success the previous PID stops resolving and future orders, callbacks and exports use the new PID."
+      security:
+        - AdminSessionCookie: []
+          AdminCsrfCookie: []
+          AdminCsrfHeader: []
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+        - $ref: "#/components/parameters/AdminOrigin"
+        - name: clientId
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: ^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$
+      x-perpay-requires-same-origin: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ChangeSiteEpayPidRequest"
+      responses:
+        "200":
+          description: Updated website EasyPay configuration
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SiteEpayEnvelope"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/AdminUnauthorized"
+        "403":
+          $ref: "#/components/responses/FinancialWriteForbidden"
+        "404":
+          description: Website does not exist.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
+        "409":
+          description: "The Easypay configuration revision is stale or the website already has order data (epay_pid_change_blocked)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorEnvelope"
         "413":
           $ref: "#/components/responses/TooLarge"
         "415":
@@ -12650,6 +12713,7 @@ components:
         - epay_revision_conflict
         - epay_secret_missing
         - epay_not_configured
+        - epay_pid_change_blocked
         - audit_event_not_found
         - audit_query_unavailable
         - alipay_account_not_found
@@ -12807,12 +12871,18 @@ components:
             allow_zero_amount_offset:
               type: boolean
               default: false
-              description: 关闭时从 +0.01 起加价以避开个人日常整数收款；开启后允许首笔订单按原价（+0.00）收款，并在并发时依次递增。
+              description: 关闭时从 +0.01 起加价以避开个人日常整数收款；开启后允许首笔订单按原价（+0.00）收款，并在并发时依次递增，加价槽位用尽后再尝试减价。
             amount_offset_maximum_cents:
               type: integer
               minimum: 0
               maximum: 99
-              description: 未开启 allow_zero_amount_offset 时至少为 1；开启后允许设为 0（仅原价单槽位）。
+              description: 加价的最大金额（分）。未开启 allow_zero_amount_offset 且未设置减价时至少为 1；开启 allow_zero_amount_offset 或设置减价后可设为 0。
+            amount_reduction_maximum_cents:
+              type: integer
+              minimum: 0
+              maximum: 99
+              default: 0
+              description: 减价的最大金额（分），默认 0 表示不减价。同价订单的 0 与加价槽位都不可用时，按 -0.01、-0.02…依次尝试，最低应付金额为 0.01 元。
             amount_reuse_cooldown_seconds:
               type: integer
               minimum: 60
@@ -13345,7 +13415,7 @@ components:
         pid:
           type: string
           pattern: ^[1-9][0-9]*$
-          description: Permanently reserved numeric EasyPay merchant identity.
+          description: Numeric EasyPay merchant identity shared by V1 and V2; changeable only before the website has order data.
         revision:
           type: integer
           minimum: 0
@@ -13393,6 +13463,22 @@ components:
           type: boolean
         v2_enabled:
           type: boolean
+    ChangeSiteEpayPidRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - revision
+        - pid
+      properties:
+        revision:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        pid:
+          type: string
+          pattern: ^[1-9][0-9]*$
+          description: New numeric EasyPay merchant PID (1–9007199254740991).
+          maxLength: 64
     EpaySecretEnvelope:
       type: object
       additionalProperties: false

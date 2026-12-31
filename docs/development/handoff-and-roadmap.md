@@ -2,6 +2,8 @@
 
 # 1.2.1 补丁与 2.0.0 路线图
 
+**1.3.0（当前工作区）**　业务网站订单策略新增 `amount_reduction_maximum_cents`（「最多减价（分）」，0–99，默认 0）。同一账号的原价与加价槽位都不可用时，按 -0.01、-0.02…依次尝试，应付金额最低 0.01 元。接口接入页的易支付 V1/V2 选项卡支持在网站无订单数据时修改商户 PID（否则返回 `epay_pid_change_blocked`）。数据库升级至 v56：v55 重建 `payment_orders` 约束并记录 `allocation_reduction_max_cents`，v56 放宽 `epay_sites` 的 PID 更新触发器但保留订单存在时的保护；收银台尾数提示与 `{offset}` 支持负数。候选版本 1.3.0，兼容结构版本 51—56。
+
 **1.2.1**　[补丁说明](../releases/v1.2.1.md)和[发布流程](https://github.com/Mashiro0619/PerPay/actions/workflows/release.yml?query=branch%3Av1.2.1)。基于已合并 #15 的 `e0b55ccb`，继续使用 v54。单笔查单的重复字段例外仅适用于完整一致的两份 V1 查单参数。验证时要覆盖表单、网址、分开传参及冲突拒绝，并核对原价、商户身份和订单归属。
 
 **[1.2.0 发布验收](#发布验收)**　开发分支已通过 Windows 回归和 Linux 双架构手动验收。正式版本以 [v1.2.0 发布流程](https://github.com/Mashiro0619/PerPay/actions/workflows/release.yml?query=branch%3Av1.2.0)的提交、镜像摘要和[公开附件](https://github.com/Mashiro0619/PerPay/releases/tag/v1.2.0)为准。

@@ -11,6 +11,11 @@ export const epayConfigurationInputSchema = z.object({
   v2_enabled: z.boolean(),
 }).strict();
 
+export const epayPidInputSchema = z.object({
+  revision: z.number().int().nonnegative(),
+  pid: z.string().max(64),
+}).strict();
+
 export interface EpaySiteSnapshot {
   readonly siteId: string;
   readonly clientId: string;

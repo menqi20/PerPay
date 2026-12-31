@@ -2556,7 +2556,12 @@ export function createApp(dependencies: AppDependencies): Hono<AppEnvironment> {
     if (error instanceof BackupDownloadError) return errorResponse(context, error.status, error.code, error.message);
     if (error instanceof MaintenanceError) return errorResponse(context, error.status, error.code, error.message);
     if (error instanceof EpayError) {
-      return errorResponse(context, error.code === "epay_revision_conflict" ? 409 : 422, error.code, error.message);
+      return errorResponse(
+        context,
+        error.code === "epay_revision_conflict" || error.code === "epay_pid_change_blocked" ? 409 : 422,
+        error.code,
+        error.message,
+      );
     }
     if (error instanceof AlipayAccountError) {
       return errorResponse(context, error.code === "alipay_account_not_found" ? 404 : 409, error.code, error.message);

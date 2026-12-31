@@ -103,6 +103,7 @@ const messages: Record<string, string> = {
   epay_not_configured: "请先完成该网站的回调域名及易支付配置后再操作。",
   epay_revision_conflict: "易支付配置已在其他页面更新，请刷新后重试。",
   epay_secret_missing: "易支付密钥尚未生成，请先启用并轮换密钥。",
+  epay_pid_change_blocked: "该业务网站已有订单数据，无法修改商户 PID。",
   // Maintenance / Backup / Audit / Ledger
   maintenance_in_progress: "有维护任务正在进行，请稍后重试。",
   maintenance_job_not_found: "找不到该维护任务记录。",

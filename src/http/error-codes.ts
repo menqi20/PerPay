@@ -3,6 +3,7 @@ export const HTTP_ERROR_CODES = Object.freeze([
   "epay_revision_conflict",
   "epay_secret_missing",
   "epay_not_configured",
+  "epay_pid_change_blocked",
   "audit_event_not_found",
   "audit_query_unavailable",
   "alipay_account_not_found",

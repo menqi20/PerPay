@@ -119,6 +119,8 @@ export function OrderPolicyCard({
   disabled?: boolean;
 }) {
   const allowZero = Boolean(value.allow_zero_amount_offset);
+  const maxReduction = value.amount_reduction_maximum_cents ?? 0;
+  const minMarkup = allowZero || maxReduction > 0 ? 0 : 1;
   const ttlMinutes = Math.max(1, Math.min(30, Math.round(value.order_ttl_seconds / 60)));
   const cooldownMinutes = Math.max(
     1,
@@ -238,7 +240,7 @@ export function OrderPolicyCard({
           </div>
           <IntegerInput
             id="op-max-offset"
-            min={allowZero ? 0 : 1}
+            min={minMarkup}
             max={99}
             value={value.amount_offset_maximum_cents}
             fallback={value.amount_offset_maximum_cents}
@@ -247,7 +249,7 @@ export function OrderPolicyCard({
             onCommit={(n) =>
               onChange({
                 ...value,
-                amount_offset_maximum_cents: Math.max(allowZero ? 0 : 1, Math.min(99, n)),
+                amount_offset_maximum_cents: Math.max(minMarkup, Math.min(99, n)),
               })
             }
           />
@@ -274,7 +276,56 @@ export function OrderPolicyCard({
             })}
           </div>
           <FieldDescription>
-            {allowZero ? "0" : "1"}–99 分。用不同尾数区分同价订单。
+            {minMarkup}–99 分。用不同尾数区分同价订单。
+          </FieldDescription>
+        </Field>
+
+        <Field>
+          <div className="flex items-center justify-between gap-2">
+            <FieldLabel htmlFor="op-max-reduction">最多减价（分）</FieldLabel>
+            <Badge variant="secondary" className="h-5 font-mono text-[11px] tabular-nums">
+              -{money(maxReduction)}
+            </Badge>
+          </div>
+          <IntegerInput
+            id="op-max-reduction"
+            min={0}
+            max={99}
+            value={maxReduction}
+            fallback={maxReduction}
+            disabled={disabled}
+            className="tabular-nums"
+            onCommit={(n) =>
+              onChange({
+                ...value,
+                amount_reduction_maximum_cents: Math.max(0, Math.min(99, n)),
+              })
+            }
+          />
+          <div className="flex flex-wrap gap-1.5 pt-1">
+            {OFFSET_CENT_PRESETS.map((cents) => {
+              const active = maxReduction === cents;
+              return (
+                <Button
+                  key={cents}
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  aria-pressed={active}
+                  disabled={disabled}
+                  className={cn(
+                    "tabular-nums",
+                    active && "border-foreground bg-accent font-medium text-accent-foreground",
+                  )}
+                  onClick={() => onChange({ ...value, amount_reduction_maximum_cents: cents })}
+                >
+                  {cents} 分
+                </Button>
+              );
+            })}
+          </div>
+          <FieldDescription>
+            0–99 分，0 表示不减价。原价与加价金额都不可用时，按 -1 分开始向下尝试减价。
           </FieldDescription>
         </Field>
 
@@ -340,7 +391,7 @@ export function OrderPolicyCard({
             优先按原价收款
           </FieldLabel>
           <span className="text-xs text-muted-foreground">
-            原价已被占用或暂不能复用时，才尝试加价。
+            原价已被占用或暂不能复用时，才尝试加价或减价。
           </span>
         </div>
         <Switch
@@ -353,7 +404,7 @@ export function OrderPolicyCard({
               ...value,
               allow_zero_amount_offset: nextAllow,
               amount_offset_maximum_cents:
-                !nextAllow && value.amount_offset_maximum_cents < 1
+                !nextAllow && maxReduction < 1 && value.amount_offset_maximum_cents < 1
                   ? 1
                   : value.amount_offset_maximum_cents,
             });

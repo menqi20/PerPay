@@ -105,6 +105,38 @@ test("epay administration protects credentials and enforces configuration versio
   } finally { f.close(); }
 });
 
+test("admin changes EasyPay PID only for websites without orders", async () => {
+  const f = await fixture();
+  try {
+    const path = "/api/admin/v1/sites/" + f.second.site.clientId;
+    const current = f.epay.get(f.second.site.clientId);
+    const target = String(Number(current.pid) + 500000);
+    const body = JSON.stringify({ revision: current.revision, pid: target });
+    assert.equal((await f.app.request(path + "/epay/actions/change-pid", { method: "POST", headers: f.headers, body })).status, 200);
+    const replay = await f.app.request(path + "/epay/actions/change-pid", { method: "POST", headers: f.headers, body });
+    assert.equal(replay.status, 409);
+    const updated = f.epay.get(f.second.site.clientId);
+    assert.equal(updated.pid, target);
+    assert.equal(updated.revision, current.revision + 1);
+    const oldCredentials = await f.create("epay_v1", "PID-OLD-1", { ...f.second.credentials, pid: current.pid });
+    assert.equal((await oldCredentials.json() as { code: number }).code, -1);
+    const credentials = f.epay.credential(target)!;
+    const created = await f.create("epay_v1", "PID-NEW-1", credentials);
+    assert.equal(created.status, 200);
+    assert.equal((await created.json() as { code: number }).code, 1);
+    const afterOrder = f.epay.get(f.second.site.clientId);
+    const blocked = await f.app.request(path + "/epay/actions/change-pid", {
+      method: "POST", headers: f.headers, body: JSON.stringify({ revision: afterOrder.revision, pid: String(Number(target) + 1) }),
+    });
+    assert.equal(blocked.status, 409);
+    const error = await blocked.json() as { error: { code: string; message: string } };
+    assert.equal(error.error.code, "epay_pid_change_blocked");
+    assert.match(error.error.message, /已有订单数据/);
+    assert.equal(f.epay.get(f.second.site.clientId).pid, target);
+    assert.equal(f.database.integrityCheck().ok, true);
+  } finally { f.close(); }
+});
+
 test("V1 and V2 normal entry points authenticate, replay once and isolate orders and original amounts", async () => {
   const f = await fixture();
   try {

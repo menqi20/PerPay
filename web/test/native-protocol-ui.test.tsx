@@ -13,6 +13,7 @@ import {
 import * as epayApi from "../src/api/integration";
 import { NotificationDetailView } from "../src/features/notifications/notification-detail-view";
 import { SiteIntegrationPanel } from "../src/features/sites/site-integration-panel";
+import { toast } from "../src/components/ui/toast";
 import { apiErrorMessage } from "../src/lib/api-errors";
 import * as downloads from "../src/lib/download";
 import { webhookErrorLabel } from "../src/lib/labels";
@@ -234,6 +235,51 @@ describe("1.2.0 native protocol admin UI", () => {
     await user.click(screen.getByRole("button", { name: "查看" }));
     expect(await screen.findByText("late-synthetic-secret")).toBeInTheDocument();
     expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("changes EasyPay merchant PID in V1 and V2 tabs and reports failure", async () => {
+    const user = userEvent.setup();
+    const changeSpy = vi.spyOn(epayApi, "changeSiteEpayPid").mockResolvedValue({
+      client_id: "shop_demo",
+      pid: "2002",
+      revision: 2,
+      v1_enabled: true,
+      v2_enabled: true,
+      v1_key_version: 1,
+      merchant_key_version: 1,
+      platform_key_version: 1,
+      public_origin: "https://pay.example.com",
+    });
+    const toastSpy = vi.spyOn(toast, "add");
+    render(
+      <QueryClientProvider client={appQueryClient}>
+        <MemoryRouter>
+          <SiteIntegrationPanel site={makeSite()} onSiteUpdated={() => {}} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await user.click(screen.getByText("易支付 V1"));
+    await user.click(await screen.findByRole("button", { name: "修改商户 PID" }));
+    const input = await screen.findByLabelText("新的商户 PID");
+    await user.clear(input);
+    await user.type(input, "2002");
+    await user.click(screen.getByRole("button", { name: "保存修改" }));
+    await waitFor(() => expect(changeSpy).toHaveBeenCalledOnce());
+    expect(changeSpy.mock.calls[0]![1]).toEqual({ revision: 1, pid: "2002" });
+    await waitFor(() => expect(screen.queryByLabelText("新的商户 PID")).toBeNull());
+    expect(await screen.findByText("2002")).toBeTruthy();
+
+    changeSpy.mockRejectedValueOnce(new Error("该业务网站已有订单数据，无法修改商户 PID。"));
+    await user.click(screen.getByText("易支付 V2"));
+    await user.click(await screen.findByRole("button", { name: "修改商户 PID" }));
+    const nextInput = await screen.findByLabelText("新的商户 PID");
+    await user.clear(nextInput);
+    await user.type(nextInput, "3003");
+    await user.click(screen.getByRole("button", { name: "保存修改" }));
+    await waitFor(() => expect(changeSpy).toHaveBeenCalledTimes(2));
+    expect(changeSpy.mock.calls[1]![1]).toEqual({ revision: 2, pid: "3003" });
+    expect(await screen.findByText("该业务网站已有订单数据，无法修改商户 PID。")).toBeTruthy();
+    expect(toastSpy).toHaveBeenCalledWith(expect.objectContaining({ title: "修改失败", type: "error" }));
   });
 
   it("downloads only placeholders locally for all three protocols", async () => {

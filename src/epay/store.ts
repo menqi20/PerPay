@@ -9,11 +9,13 @@ import { ensureRuntimeMasterKeyGuard } from "../settings/master-key-guard.ts";
 import { fingerprintSecret, isCanonicalSecret } from "../settings/model.ts";
 import { fingerprintApiSecret } from "../identity/service.ts";
 import type { SettingsAuditContext } from "../settings/store.ts";
+import { SettingsFieldError } from "../settings/validation.ts";
 import { SiteSecretCipher } from "../sites/crypto.ts";
 import { siteClientIdSchema, type SiteSnapshot } from "../sites/model.ts";
 import { readSite, SiteError } from "../sites/store.ts";
 import {
   epayConfigurationInputSchema,
+  epayPidInputSchema,
   type EpayCredentialPurpose,
   type EpayCredentials,
   type EpayExportInput,
@@ -48,7 +50,7 @@ interface NativeSecretRow {
   nonce: Uint8Array; ciphertext: Uint8Array; authentication_tag: Uint8Array;
 }
 
-export type EpayErrorCode = "epay_revision_conflict" | "epay_secret_missing" | "epay_not_configured";
+export type EpayErrorCode = "epay_revision_conflict" | "epay_secret_missing" | "epay_not_configured" | "epay_pid_change_blocked";
 export class EpayError extends Error {
   readonly code: EpayErrorCode;
   constructor(code: EpayErrorCode, message: string) {
@@ -125,6 +127,37 @@ export class EpayStore {
         .run(Number(parsed.v1_enabled), Number(parsed.v2_enabled), writtenAt, siteId, parsed.revision);
       recordAudit(connection, audit, siteId, "epay.configuration_updated", writtenAt,
         { revision: parsed.revision + 1, v1_enabled: parsed.v1_enabled, v2_enabled: parsed.v2_enabled });
+      return snapshot(connection, site);
+    });
+  }
+
+  changePid(siteId: string, input: unknown, audit: SettingsAuditContext, now = Date.now()): EpaySiteSnapshot {
+    siteClientIdSchema.parse(siteId);
+    const parsed = epayPidInputSchema.parse(input);
+    if (!canonicalNumber(parsed.pid)) throw new SettingsFieldError("pid", "商户 PID 须为 1–9007199254740991 的正整数，不含前导零。");
+    return this.#database.write(connection => {
+      const site = requiredSite(connection, siteId);
+      const current = requiredConfiguration(connection, siteId);
+      checkRevision(current, parsed.revision);
+      const previousPid = String(current.pid);
+      if (parsed.pid === previousPid) throw new SettingsFieldError("pid", "新商户 PID 与当前值相同。");
+      const occupied = connection.prepare("SELECT 1 FROM epay_sites WHERE pid = ? AND site_id != ?").get(parsed.pid, siteId);
+      if (occupied) throw new SettingsFieldError("pid", "该商户 PID 已被其他网站占用。");
+      const hasArchivedOrders = connection
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'archived_order_keys'")
+        .get() !== undefined;
+      if (
+        connection.prepare("SELECT 1 FROM payment_orders WHERE api_client_id = ? LIMIT 1").get(siteId) ||
+        (hasArchivedOrders && connection.prepare("SELECT 1 FROM archived_order_keys WHERE api_client_id = ? LIMIT 1").get(siteId))
+      ) {
+        throw new EpayError("epay_pid_change_blocked", "该业务网站已有订单数据，无法修改商户 PID。");
+      }
+      const writtenAt = Math.max(safeInteger(current.updated_at), validTime(now));
+      const updated = connection.prepare("UPDATE epay_sites SET pid = ?, revision = revision + 1, updated_at = ? WHERE site_id = ? AND revision = ?")
+        .run(parsed.pid, writtenAt, siteId, parsed.revision).changes;
+      if (Number(updated) !== 1) throw new EpayError("epay_revision_conflict", "易支付配置已变更，请刷新后重试。");
+      recordAudit(connection, audit, siteId, "epay.pid_changed", writtenAt,
+        { revision: parsed.revision + 1, previous_pid: previousPid, pid: parsed.pid });
       return snapshot(connection, site);
     });
   }

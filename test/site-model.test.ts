@@ -13,7 +13,7 @@ import {
 import { DEFAULT_SITE_CHECKOUT_DISPLAY_EXTRAS } from "../src/shared/checkout-display.ts";
 
 const policy = (): SitePolicy => ({
-  orders: { order_ttl_seconds: 300, allow_zero_amount_offset: false, amount_offset_maximum_cents: 99, amount_reuse_cooldown_seconds: 60, pending_order_limit: null },
+  orders: { order_ttl_seconds: 300, allow_zero_amount_offset: false, amount_offset_maximum_cents: 99, amount_reduction_maximum_cents: 0, amount_reuse_cooldown_seconds: 60, pending_order_limit: null },
   display: { checkout_name: "PerPay", checkout_help_url: null, checkout_show_product_name: true, ...DEFAULT_SITE_CHECKOUT_DISPLAY_EXTRAS },
   notification_delivery: { timeout_milliseconds: 5000, maximum_attempts: 12, retry_base_seconds: 5, retry_maximum_seconds: 3600 },
 });
@@ -76,7 +76,7 @@ describe("complete website configuration", () => {
     }
   });
   it("retains TTL, offset, cooldown and retry safety bounds", () => {
-    for (const patch of [{ order_ttl_seconds: 59 }, { order_ttl_seconds: 1801 }, { amount_offset_maximum_cents: 0 }, { amount_offset_maximum_cents: 100 }, { amount_reuse_cooldown_seconds: -1 }]) {
+    for (const patch of [{ order_ttl_seconds: 59 }, { order_ttl_seconds: 1801 }, { amount_offset_maximum_cents: 0 }, { amount_offset_maximum_cents: 100 }, { amount_reduction_maximum_cents: -1 }, { amount_reduction_maximum_cents: 100 }, { amount_reuse_cooldown_seconds: -1 }]) {
       assert.equal(sitePolicySchema.safeParse({ ...policy(), orders: { ...policy().orders, ...patch } }).success, false);
     }
     assert.equal(sitePolicySchema.safeParse({ ...policy(), notification_delivery: { ...policy().notification_delivery, retry_base_seconds: 10, retry_maximum_seconds: 9 } }).success, false);
@@ -98,6 +98,15 @@ describe("complete website configuration", () => {
       orders: { ...policy().orders, allow_zero_amount_offset: false, amount_offset_maximum_cents: 0 },
     });
     assert.equal(zeroRejectedWhenDisabled.success, false);
+
+    const reductionOnly = sitePolicySchema.parse({
+      ...policy(),
+      orders: { ...policy().orders, allow_zero_amount_offset: false, amount_offset_maximum_cents: 0, amount_reduction_maximum_cents: 5 },
+    });
+    assert.equal(reductionOnly.orders.amount_offset_maximum_cents, 0);
+    assert.equal(reductionOnly.orders.amount_reduction_maximum_cents, 5);
+    const legacyReductionDefault = sitePolicySchema.parse({ ...policy(), orders: legacyOrders });
+    assert.equal(legacyReductionDefault.orders.amount_reduction_maximum_cents, 0);
   });
   it("rejects unsafe display configuration and normalizes optional custom copy defaults", () => {
     for (const patch of [

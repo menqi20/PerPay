@@ -170,6 +170,7 @@ export interface CreateStoredOrderInput {
   readonly ttlMilliseconds: number;
   readonly allowZeroAmountOffset?: boolean | undefined;
   readonly amountOffsetMaximumCents: number;
+  readonly amountReductionMaximumCents?: number | undefined;
   readonly amountReuseCooldownSeconds?: number | undefined;
   /** Runtime checkout policy captured when this order is created. */
   readonly checkoutKeyRotationMilliseconds?: number | undefined;
@@ -388,11 +389,25 @@ export class OrderStore {
   ): CreateStoredOrderResult {
     validateWebhookTargetInput(input);
     validateReturnUrlInput(input);
-    const minOffsetMaximum = input.allowZeroAmountOffset === true ? 0 : 1;
+    const amountReductionMaximumCents = input.amountReductionMaximumCents ?? 0;
     if (
       !Number.isSafeInteger(input.amountOffsetMaximumCents) ||
-      input.amountOffsetMaximumCents < minOffsetMaximum ||
+      input.amountOffsetMaximumCents < 0 ||
       input.amountOffsetMaximumCents > 99
+    ) {
+      throw new RangeError("amount offset maximum is invalid");
+    }
+    if (
+      !Number.isSafeInteger(amountReductionMaximumCents) ||
+      amountReductionMaximumCents < 0 ||
+      amountReductionMaximumCents > 99
+    ) {
+      throw new RangeError("amount reduction maximum is invalid");
+    }
+    if (
+      input.allowZeroAmountOffset !== true &&
+      input.amountOffsetMaximumCents < 1 &&
+      amountReductionMaximumCents < 1
     ) {
       throw new RangeError("amount offset maximum is invalid");
     }
@@ -419,6 +434,8 @@ export class OrderStore {
       const now = this.#logicalNow(connection);
       expireDueOrders(connection, now, EXPIRY_SWEEP_LIMIT);
       const accountColumn = hasAccountColumn(connection);
+      const reductionColumn = (connection.prepare("PRAGMA table_info(payment_orders)").all() as { name: string }[])
+        .some(column => column.name === "allocation_reduction_max_cents");
 
       let idempotent = readAggregateByIdempotencyDigest(
         connection,
@@ -570,7 +587,8 @@ export class OrderStore {
       let retryAfterSeconds = Number.POSITIVE_INFINITY;
       for (const profile of profiles) {
         const allocation = allocateAmountSlot(connection, profile!.alipayAccountId,
-          input.request.amount_cents, input.amountOffsetMaximumCents, now, input.allowZeroAmountOffset === true);
+          input.request.amount_cents, input.amountOffsetMaximumCents, now,
+          input.allowZeroAmountOffset === true, amountReductionMaximumCents);
         if (allocation.kind === "allocated") { selected = { profile: profile!, allocation }; break; }
         retryAfterSeconds = Math.min(retryAfterSeconds, allocation.retryAfterSeconds);
       }
@@ -603,14 +621,14 @@ export class OrderStore {
              request_fingerprint, request_fingerprint_version,
              webhook_target_request_fingerprint,
              requested_amount_cents, payable_amount_cents,
-             allocation_offset_max_cents, amount_reuse_cooldown_seconds, received_amount_cents, currency,
+             allocation_offset_max_cents, ${reductionColumn ? "allocation_reduction_max_cents, " : ""}amount_reuse_cooldown_seconds, received_amount_cents, currency,
              product_name, note, note_fingerprint, note_fingerprint_version,
              return_url, return_url_fingerprint, return_url_fingerprint_version,
              collection_profile_id, checkout_status, payment_status,
              refund_status, payment_basis, eligible_from, created_at, expires_at,
              closed_at, updated_at, version
            ) VALUES (
-             ?, ?, ${accountColumn ? "?," : ""} ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 'CNY',
+             ?, ?, ${accountColumn ? "?," : ""} ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${reductionColumn ? "?," : ""}NULL, 'CNY',
              ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'UNPAID', 'NONE', 'NONE', ?, ?, ?, NULL, ?, 1
            )`,
         )
@@ -627,6 +645,7 @@ export class OrderStore {
           input.request.amount_cents,
           allocation.payableAmountCents,
           input.amountOffsetMaximumCents,
+          ...(reductionColumn ? [amountReductionMaximumCents] : []),
           amountReuseCooldownSeconds,
           input.request.product_name,
           input.request.note ?? null,
@@ -1238,13 +1257,12 @@ function allocateAmountSlot(
   maximumOffsetCents: number,
   now: number,
   allowZeroAmountOffset = false,
+  maximumReductionCents = 0,
 ): AmountAllocationResult {
   const accountColumn = hasAccountColumn(connection);
   let earliestAvailableAt: number | undefined;
-  const startOffset = allowZeroAmountOffset ? 0 : 1;
-  for (let offset = startOffset; offset <= maximumOffsetCents; offset += 1) {
-    const payableAmountCents = requestedAmountCents + offset;
-    if (payableAmountCents > MAX_PAYABLE_AMOUNT_CENTS) break;
+  const tryPayableAmount = (payableAmountCents: number): AmountAllocationResult | undefined => {
+    if (payableAmountCents < 1 || payableAmountCents > MAX_PAYABLE_AMOUNT_CENTS) return undefined;
 
     const open = connection.prepare(
       `SELECT order_id, expires_at, amount_reuse_cooldown_seconds
@@ -1263,7 +1281,7 @@ function allocateAmountSlot(
         earliestAvailableAt = minimumDefined(earliestAvailableAt, amountReuseAvailableAt(
           expiresAt, toSafeInteger(open.amount_reuse_cooldown_seconds, "amount reuse cooldown"),
         ));
-        continue;
+        return undefined;
       }
     }
 
@@ -1303,15 +1321,28 @@ function allocateAmountSlot(
     );
     if (availableAt > now) {
       earliestAvailableAt = minimumDefined(earliestAvailableAt, availableAt);
-      continue;
+      return undefined;
     }
     const generation = toSafeInteger(latest.generation, "amount slot generation") + 1;
     if (!Number.isSafeInteger(generation)) {
       throw new Error("amount slot generation is outside the safe integer range");
     }
     return { kind: "allocated", payableAmountCents, generation };
+  };
+  const startOffset = allowZeroAmountOffset ? 0 : 1;
+  for (let offset = startOffset; offset <= maximumOffsetCents; offset += 1) {
+    const result = tryPayableAmount(requestedAmountCents + offset);
+    if (result?.kind === "allocated") return result;
   }
-  if (earliestAvailableAt === undefined || earliestAvailableAt <= now) {
+  for (let reduction = 1; reduction <= maximumReductionCents; reduction += 1) {
+    if (requestedAmountCents - reduction < 1) break;
+    const result = tryPayableAmount(requestedAmountCents - reduction);
+    if (result?.kind === "allocated") return result;
+  }
+  if (earliestAvailableAt === undefined) {
+    return { kind: "exhausted", retryAfterSeconds: 1 };
+  }
+  if (earliestAvailableAt <= now) {
     throw new Error("exhausted amount slots have no future release time");
   }
   return {

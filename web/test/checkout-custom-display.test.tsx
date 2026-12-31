@@ -222,6 +222,27 @@ describe("admin-customizable checkout display and copy", () => {
     );
   });
 
+  it("renders reduced payable amounts with a negative adjustment and signed template offset", () => {
+    const order = makeOrder(
+      {
+        requested_amount_cents: 1900,
+        payment_instructions: {
+          payable_amount_cents: 1899,
+          currency: "CNY",
+          collection_code_payload: "https://qr.alipay.com/fkx123456",
+        },
+      },
+      { adjustment_hint: "已自动微调 {offset} 用于区分订单" },
+    );
+    const { container } = render(<CheckoutApp initial={makeInitial(order)} />);
+    expect(container.querySelector("[data-checkout-amount-hint]")).toHaveTextContent(
+      "已自动微调 -¥0.01 用于区分订单",
+    );
+    const breakdown = container.querySelector("[data-checkout-breakdown]");
+    expect(breakdown).not.toBeNull();
+    expect(breakdown).toHaveTextContent("-¥0.01");
+  });
+
   it("uses custom terminal copy when configured and falls back to built-in copy when null", () => {
     const expiredCustom = makeOrder(
       {

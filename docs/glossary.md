@@ -31,8 +31,8 @@
 | 规范名称 | 对应字段 / 计算公式 | 语义边界 |
 | --- | --- | --- |
 | 下单金额 | `requested_amount_cents` | 业务网站下单提交的商品原价 |
-| 加价金额 | `payable - requested` | PerPay 为区分唯一应付金额叠加的小额增量（0.01–0.99 元） |
-| 应付金额 | `payable_amount_cents` | `下单金额 + 加价金额`，付款人实际需扫码支付的金额 |
+| 加价金额 | `payable - requested` | PerPay 为区分唯一应付金额调整的小额差额（-0.99–0.99 元；正值加价，负值减价） |
+| 应付金额 | `payable_amount_cents` | `下单金额 + 加价金额`，付款人实际需扫码支付的金额，至少 0.01 元 |
 | 支付宝交易金额 | `ledger.amount_cents` | 支付宝账单返回的原始入账金额 |
 | 实收金额 | `received_amount_cents` | 从收款关联记入订单的实际收款金额 |
 | 确认金额（统计） | 按确认时间汇总 `received_amount_cents` | 所选时段内每次收款确认事件金额之和；撤销后重新确认会再次计入 |

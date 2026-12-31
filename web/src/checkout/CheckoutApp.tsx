@@ -578,9 +578,12 @@ export function CheckoutApp({
     ? order.payment_instructions.payable_amount_cents -
       order.requested_amount_cents
     : 0;
-  const formattedAdjustment = adjustmentCents > 0 ? checkoutMoney(adjustmentCents) : "";
+  const formattedAdjustment = adjustmentCents !== 0 ? checkoutMoney(Math.abs(adjustmentCents)) : "";
+  const adjustmentSign = adjustmentCents < 0 ? "-" : "+";
+  const adjustmentOffsetText =
+    adjustmentCents < 0 && formattedAdjustment ? `-${formattedAdjustment}` : formattedAdjustment;
   const showAdjustmentDetails =
-    canPay && adjustmentCents > 0 && showAmountAdjustment;
+    canPay && adjustmentCents !== 0 && showAmountAdjustment;
   const remaining = order
     ? Math.max(
         0,
@@ -932,14 +935,14 @@ export function CheckoutApp({
   const customPaymentInstructions = display.payment_instructions
     ? formatCheckoutTemplate(display.payment_instructions, {
         amount: formattedAmount,
-        offset: formattedAdjustment,
+        offset: adjustmentOffsetText,
       })
     : null;
   const customAdjustmentHint =
     showAdjustmentDetails && display.adjustment_hint
       ? formatCheckoutTemplate(display.adjustment_hint, {
           amount: formattedAmount,
-          offset: formattedAdjustment,
+          offset: adjustmentOffsetText,
         })
       : null;
 
@@ -2082,7 +2085,7 @@ export function CheckoutApp({
           <div className="checkout-breakdown-row">
             <span className="checkout-breakdown-label text-muted-foreground">{messages.summary.adjustment}</span>
             <span className="checkout-breakdown-value checkout-breakdown-adjustment tabular-nums font-medium">
-              +{formattedAdjustment}
+              {adjustmentSign}{formattedAdjustment}
             </span>
           </div>
           <div className="checkout-breakdown-row pt-0.5 font-semibold md:mt-1 md:border-t md:border-border/80 md:pt-2.5 md:text-[0.9375rem]">

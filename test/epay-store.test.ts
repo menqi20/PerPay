@@ -80,6 +80,37 @@ test("epay key material is encrypted, versioned, auditable and reloadable", asyn
   } finally { f.close(); }
 });
 
+test("epay merchant PID can change only while the website has no order data", async () => {
+  const f = await createSitePaymentFixture();
+  try {
+    const store = f.settings.epayStore()!;
+    const site = f.createSite("修改PID网站");
+    const other = f.createSite("占用PID网站");
+    const initial = store.get(site.clientId);
+    const otherPid = store.get(other.clientId).pid;
+    assert.throws(() => store.changePid(site.clientId, { revision: initial.revision, pid: "0" }, audit), /正整数/);
+    assert.throws(() => store.changePid(site.clientId, { revision: initial.revision, pid: initial.pid }, audit), /相同/);
+    assert.throws(() => store.changePid(site.clientId, { revision: initial.revision, pid: otherPid }, audit), /占用/);
+    assert.throws(() => store.changePid(site.clientId, { revision: initial.revision - 1, pid: "880001" }, audit), { code: "epay_revision_conflict" });
+    const changed = store.changePid(site.clientId, { revision: initial.revision, pid: "880001" }, audit);
+    assert.equal(changed.pid, "880001");
+    assert.equal(changed.revision, initial.revision + 1);
+    assert.equal(store.credential("880001")?.siteId, site.clientId);
+    assert.equal(store.credential(initial.pid), null);
+    const auditDetails = f.database.read(db => {
+      const row = db.prepare("SELECT details_json FROM audit_events WHERE action = 'epay.pid_changed'").get() as { details_json?: string } | undefined;
+      return row?.details_json ?? "";
+    });
+    assert.match(String(auditDetails), /880001/);
+    const metadata = { siteId: site.clientId, protocol: "epay_v1" as const, configurationRevision: changed.revision,
+      requestFingerprint: "c".repeat(64), param: null, returnUrl: null };
+    f.orders.forSite(site.clientId).create({ idempotency_key: "epay-pid-order", merchant_order_no: "PIDCHANGE1", amount_cents: 1000, product_name: "商品" }, undefined, metadata);
+    assert.throws(() => store.changePid(site.clientId, { revision: changed.revision, pid: "880002" }, audit), { code: "epay_pid_change_blocked" });
+    assert.equal(store.get(site.clientId).pid, "880001");
+    assert.equal(f.database.integrityCheck().ok, true);
+  } finally { f.close(); }
+});
+
 test("complete native and epay exports validate one versioned snapshot and audit atomically", async () => {
   const f = await createSitePaymentFixture();
   try {

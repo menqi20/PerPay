@@ -17,7 +17,7 @@ import {
   V51_SCHEMA_CATALOG_SHA256,
   V52_SCHEMA_CATALOG_SHA256,
 } from "../src/database/legacy-manifest.ts";
-import { BASELINE_V54_MIGRATION } from "../src/database/migrations.ts";
+import { BASELINE_V54_MIGRATION, UPGRADE_MIGRATIONS } from "../src/database/migrations.ts";
 import {
   conflictFingerprint,
   normalizeProviderIdentity,
@@ -521,7 +521,7 @@ describe("PerPay v1.0.0 / v1.1.0 upgrade parity and pre-v1.0.0 rejection", () =>
   for (const startVersion of [51, 52] as const) {
     const releaseLabel = startVersion === 51 ? "v1.0.0" : "v1.1.0";
 
-    it(`verifies read-only ${releaseLabel} (v${startVersion}) backup and upgrades in place to byte-identical v54 baseline`, async () => {
+    it(`verifies read-only ${releaseLabel} (v${startVersion}) backup and upgrades in place to byte-identical v56 baseline`, async () => {
       const directory = mkdtempSync(join(tmpdir(), `perpay-upgrade-v${startVersion}-`));
       const databasePath = join(directory, "perpay.sqlite3");
       try {
@@ -550,7 +550,7 @@ describe("PerPay v1.0.0 / v1.1.0 upgrade parity and pre-v1.0.0 rejection", () =>
           assert.equal(existsSync(backupPath), true);
           assert.equal(upgraded.integrityCheck().ok, true);
 
-          // 3. Verify 100% byte-identical sqlite_schema catalog vs fresh BASELINE_V54_SQL
+          // 3. Verify 100% byte-identical sqlite_schema catalog vs fresh v56 baseline
           const fresh = new DatabaseSync(":memory:", {
             enableForeignKeyConstraints: true,
             readBigInts: true,
@@ -558,16 +558,23 @@ describe("PerPay v1.0.0 / v1.1.0 upgrade parity and pre-v1.0.0 rejection", () =>
           try {
             fresh.exec(APP_LEASE_DDL);
             fresh.exec(BASELINE_V54_MIGRATION.sql);
+            fresh.exec("PRAGMA foreign_keys = OFF;");
+            fresh.exec("PRAGMA legacy_alter_table = ON;");
+            for (const migration of UPGRADE_MIGRATIONS.filter((item) => item.version > 54)) {
+              fresh.exec(migration.sql);
+            }
+            fresh.exec("PRAGMA legacy_alter_table = OFF;");
+            fresh.exec("PRAGMA foreign_keys = ON;");
             assert.equal(upgraded.read(schemaCatalog), schemaCatalog(fresh));
           } finally {
             fresh.close();
           }
 
-          // 4. Verify all business data, audit records, context, and v53/v54 transforms
+          // 4. Verify all business data, audit records, context, and v53/v54/v55/v56 transforms
           upgraded.read((db) => {
             assert.equal(
               Number((db.prepare("SELECT COUNT(*) AS c FROM schema_migrations").get() as { c: bigint }).c),
-              54,
+              56,
             );
             assert.equal(
               (db.prepare("SELECT value FROM system_metadata WHERE key = 'legacy_history_archived'").get() as { value: string } | undefined)?.value,

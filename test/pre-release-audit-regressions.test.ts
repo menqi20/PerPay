@@ -914,7 +914,7 @@ describe("pre-release audit regressions", () => {
     upgraded.close();
     restoreMigrationBackup({
       dataDirectory: migDir,
-      backupName: "perpay.sqlite3.pre-migration-v52-to-v54.sqlite3",
+      backupName: "perpay.sqlite3.pre-migration-v52-to-v55.sqlite3",
       confirmReplaceCurrentDatabase: true,
       masterKey: keyMaster,
     });

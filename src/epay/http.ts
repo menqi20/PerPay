@@ -13,7 +13,7 @@ import { siteClientIdSchema } from "../sites/model.ts";
 import type { SettingsAuditContext } from "../settings/store.ts";
 import { SettingsFieldError } from "../settings/validation.ts";
 import { EpayStore, EpayError } from "./store.ts";
-import { epayConfigurationInputSchema, type EpayCredentials, type EpayOrderMetadata, type EpaySiteSnapshot } from "./model.ts";
+import { epayConfigurationInputSchema, epayPidInputSchema, type EpayCredentials, type EpayOrderMetadata, type EpaySiteSnapshot } from "./model.ts";
 import {
   EPAY_CREATE_PARAMETERS, EpayProtocolError, appendEpayParameters, assertEpayTimestamp, buildEpayCallbackUrl,
   epayMoneyToCents, moneyFromCents, parseEpayParameters, signEpayV2,
@@ -87,6 +87,10 @@ export function registerEpayRoutes(app: Hono<AppEnvironment>, dependencies: AppD
   app.put("/api/admin/v1/sites/:clientId/epay", options.adminSession, options.financialWrite, async context => {
     const body = await options.readJson(context, epayConfigurationInputSchema, 1024);
     return context.json({ data: serializeEpay(epay.update(siteId(context), body, options.audit(context), now()), dependencies.config.publicOrigin) });
+  });
+  app.post("/api/admin/v1/sites/:clientId/epay/actions/change-pid", options.adminSession, options.financialWrite, async context => {
+    const body = await options.readJson(context, epayPidInputSchema, 1024);
+    return context.json({ data: serializeEpay(epay.changePid(siteId(context), body, options.audit(context), now()), dependencies.config.publicOrigin) });
   });
   const purposes = { epay_v1: "v1_key", epay_merchant: "v2_merchant", epay_platform: "v2_platform" } as const;
   for (const [name, purpose] of Object.entries(purposes)) {
