@@ -270,9 +270,6 @@ export interface CheckoutMessages {
     readonly syncing: string;
     readonly queryFailedOrder: string;
     readonly refreshTimeout: string;
-    readonly checkStatusIdle: string;
-    readonly checkStatusChecking: string;
-    readonly checkStatusFailed: string;
   };
   readonly rejection: {
     readonly notFoundTitle: string;
@@ -456,9 +453,6 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       syncing: "付款结果同步中，页面会自动刷新，请勿重复付款。",
       queryFailedOrder: "查询暂时失败，页面会继续自动刷新，请勿重复付款。",
       refreshTimeout: "刷新超时，页面会自动重试。",
-      checkStatusIdle: "自动查单",
-      checkStatusChecking: "查单中",
-      checkStatusFailed: "查单异常",
     },
     rejection: {
       notFoundTitle: "收银台不存在",
@@ -640,9 +634,6 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       syncing: "付款結果同步中，頁面會自動重新整理，請勿重複付款。",
       queryFailedOrder: "查詢暫時失敗，頁面會繼續自動重新整理，請勿重複付款。",
       refreshTimeout: "重新整理逾時，頁面會自動重試。",
-      checkStatusIdle: "自動查單",
-      checkStatusChecking: "查單中",
-      checkStatusFailed: "查單異常",
     },
     rejection: {
       notFoundTitle: "收銀台不存在",
@@ -824,9 +815,6 @@ const MESSAGES: Readonly<Record<ResolvedCheckoutLocale, CheckoutMessages>> = {
       syncing: "Syncing payment status automatically. Do not pay again.",
       queryFailedOrder: "Status check failed. Automatic refresh continues; do not pay again.",
       refreshTimeout: "Refresh timed out. Retrying automatically.",
-      checkStatusIdle: "Auto check",
-      checkStatusChecking: "Checking",
-      checkStatusFailed: "Check failed",
     },
     rejection: {
       notFoundTitle: "Checkout not found",

@@ -213,8 +213,6 @@ export function CheckoutApp({
         suspended: false,
         busy: false,
         reviewing: false,
-        checking: false,
-        checkFailed: false,
         unavailable: false,
         feedback: "",
         message: "",
@@ -382,10 +380,20 @@ export function CheckoutApp({
     !state.suspended &&
     !!order?.payment_instructions &&
     (!!initial.qrUrl || isPreviewLoadingQr);
+  const payableOrder = Boolean(
+    state.initialized &&
+      !state.revalidatingAfterRestore &&
+      !state.suspended &&
+      order &&
+      order.payment.status === "UNPAID" &&
+      order.checkout.status === "OPEN" &&
+      order.payment_instructions &&
+      (!!initial.qrUrl || isPreviewLoadingQr),
+  );
   const reviewing = openPayment && state.reviewing;
   const paymentPaused = openPayment && (state.unavailable || !state.qrAvailable);
   const canPay = openPayment && !reviewing && !paymentPaused;
-  const showQrBlock = canPay || (paymentPaused && expanded);
+  const showQrBlock = payableOrder;
   const directLaunchUrl = order?.payment_instructions?.collection_code_payload
     ? alipayQrLaunchUrl(order.payment_instructions.collection_code_payload)
     : null;
@@ -485,12 +493,14 @@ export function CheckoutApp({
   useEffect(() => {
     if (!canPay) {
       launchToken.current += 1;
-      if (!paymentPaused) setExpanded(false);
-      setQrFailed(false);
       setLaunchingAlipay(false);
       setLaunchAttempted(false);
       setLaunchHint("");
-      if (wasExpanded.current && !paymentPaused) heading.current?.focus();
+    }
+    if (!showQrBlock) {
+      if (!paymentPaused) setExpanded(false);
+      setQrFailed(false);
+      if (wasExpanded.current) heading.current?.focus();
     } else if (qrFailed && wasExpanded.current) {
       qrRetryButton.current?.focus();
     }
@@ -878,7 +888,7 @@ export function CheckoutApp({
       : statusDetail
     : "";
   const showOpenInstructions = Boolean(
-    canPay && !qrFailed && display.show_payment_instructions,
+    showQrBlock && !qrFailed && display.show_payment_instructions,
   );
   const sideBySideTerminalActions = Boolean(!canPay && returnUrl && retryAllowed);
 
@@ -1209,36 +1219,6 @@ export function CheckoutApp({
         isReceiptLayout),
   );
   const showTopbarBrand = showBrand && !embedsBrandInCard;
-  const checkStatusState: "checking" | "error" | "idle" =
-    state.checking || state.busy
-      ? "checking"
-      : state.checkFailed
-        ? "error"
-        : "idle";
-  const checkStatusLabel =
-    checkStatusState === "checking"
-      ? messages.controller.checkStatusChecking
-      : checkStatusState === "error"
-        ? messages.controller.checkStatusFailed
-        : messages.controller.checkStatusIdle;
-  const checkStatusIndicator =
-    state.visual !== "NOT_FOUND" ? (
-      <span
-        className="checkout-check-status"
-        data-checkout-check-status
-        data-state={checkStatusState}
-        title={checkStatusLabel}
-      >
-        {checkStatusState === "checking" ? (
-          <Spinner className="size-3.5" aria-hidden="true" />
-        ) : checkStatusState === "error" ? (
-          <AlertCircle className="size-3.5" aria-hidden="true" />
-        ) : (
-          <RefreshCw className="size-3.5" aria-hidden="true" />
-        )}
-        <span>{checkStatusLabel}</span>
-      </span>
-    ) : null;
   const topbarStatus = !order && state.visual !== "RATE_LIMITED" ? statusBadge : null;
   const hasHeader =
     showTopbarBrand || Boolean(topbarStatus) || showLocaleToggle || showThemeToggle;
@@ -1518,7 +1498,6 @@ export function CheckoutApp({
               {statusBadge}
             </div>
           )}
-          {checkStatusIndicator}
         </CardHeader>
       );
     }
@@ -1585,7 +1564,6 @@ export function CheckoutApp({
               {statusBadge}
             </div>
           )}
-          {checkStatusIndicator}
         </CardHeader>
       );
     }
@@ -1609,7 +1587,6 @@ export function CheckoutApp({
           </div>
         </div>
         {state.visual === "RATE_LIMITED" && <div data-checkout-status>{statusBadge}</div>}
-        {checkStatusIndicator}
         {statusDetail && (
           <CardDescription className="max-w-xs text-balance text-sm leading-relaxed text-muted-foreground" data-checkout-status-detail>
             {statusDetail}
@@ -1749,7 +1726,7 @@ export function CheckoutApp({
     const isStandee = display.qr_frame_style === "standee";
     return (
       <div className="flex flex-col items-center gap-2" {...studioTargetProps("qr")}>
-        {canPay && <div
+        <div
           className="checkout-qr-frame"
           data-qr-frame-style={display.qr_frame_style}
         >
@@ -1813,7 +1790,7 @@ export function CheckoutApp({
               {messages.summary.standeeFooter}
             </div>
           )}
-        </div>}
+        </div>
         <CheckoutQrDialog
           open={expanded}
           onOpenChange={setExpanded}
@@ -2053,7 +2030,7 @@ export function CheckoutApp({
                 <Button
                   type="button"
                   variant="ghost"
-                  className="group checkout-copy-trigger inline-flex items-start gap-1 h-auto min-h-0 min-w-0 max-w-full border-0 bg-transparent! p-0 text-left text-[length:inherit] leading-[inherit] font-medium break-all whitespace-normal tabular-nums hover:bg-transparent!"
+                  className="group checkout-copy-trigger inline-flex items-center gap-1 h-auto min-h-0 min-w-0 max-w-full border-0 bg-transparent! p-0 text-left text-[length:inherit] leading-[inherit] font-medium whitespace-nowrap tabular-nums hover:bg-transparent!"
                   data-merchant-order-no
                   aria-label={messages.copyOrderNoAria(order.merchant_order_no)}
                   title={messages.copyOrderNoTitle}
@@ -2065,11 +2042,13 @@ export function CheckoutApp({
                     )
                   }
                 >
-                  <span className="min-w-0 font-mono text-balance">{order.merchant_order_no}</span>
+                  <span className="min-w-0 overflow-x-auto font-mono whitespace-nowrap text-[0.75rem] md:text-[0.8125rem]">
+                    {order.merchant_order_no}
+                  </span>
                   {copiedField === "orderNo" ? (
-                    <Check className="mt-[0.2em] size-3 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                    <Check className="size-3 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
                   ) : (
-                    <Copy className="mt-[0.2em] size-3 text-muted-foreground transition-colors group-hover:text-foreground" aria-hidden="true" />
+                    <Copy className="size-3 shrink-0 text-muted-foreground transition-colors group-hover:text-foreground" aria-hidden="true" />
                   )}
                 </Button>
               </dd>

@@ -21,8 +21,6 @@ export interface CheckoutSnapshot {
   now: number;
   busy: boolean;
   reviewing: boolean;
-  checking: boolean;
-  checkFailed: boolean;
   unavailable: boolean;
   suspended: boolean;
   message: string;
@@ -56,10 +54,6 @@ export function createCheckoutController(initial: CheckoutInitial) {
     now: initial.serverTime,
     busy: false,
     reviewing: false,
-    checking: false,
-    checkFailed: Boolean(
-      initial.initialError && initial.initialError.status !== 404,
-    ),
     unavailable: false,
     suspended: false,
     message: "",
@@ -153,7 +147,7 @@ export function createCheckoutController(initial: CheckoutInitial) {
     active = undefined;
     inflight = undefined;
     manualDeadline = 0;
-    emit({ busy: false, checking: false, feedback: "" });
+    emit({ busy: false, feedback: "" });
     stopTimer();
   }
   function visibility() {
@@ -175,7 +169,6 @@ export function createCheckoutController(initial: CheckoutInitial) {
     emit({
       unavailable: true,
       qrAvailable: false,
-      checkFailed: true,
       message: copy().offline,
     });
   }
@@ -262,14 +255,7 @@ export function createCheckoutController(initial: CheckoutInitial) {
     if (manual) {
       if (reviewing) verificationId = undefined;
       manualDeadline = mono() + 30000;
-      emit({
-        busy: true,
-        reviewing: reviewing || state.reviewing,
-        checking: true,
-        feedback: reviewing ? copy().checking : "",
-      });
-    } else {
-      emit({ checking: true });
+      emit({ busy: true, reviewing: reviewing || state.reviewing, feedback: reviewing ? copy().checking : "" });
     }
     const task = (async () => {
     let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -312,8 +298,6 @@ export function createCheckoutController(initial: CheckoutInitial) {
             message: "",
             feedback: "",
             reviewing: false,
-            checking: false,
-            checkFailed: false,
             qrAvailable: false,
             suspended: false,
             revalidatingAfterRestore: false,
@@ -335,8 +319,6 @@ export function createCheckoutController(initial: CheckoutInitial) {
           );
           emit({
             qrAvailable: false,
-            checking: false,
-            checkFailed: true,
             retryAt: Date.now() + delay,
             message: copy().rateLimited,
             ...(!state.order ? { visual: "RATE_LIMITED" as const } : {}),
@@ -352,8 +334,6 @@ export function createCheckoutController(initial: CheckoutInitial) {
         );
         emit({
           qrAvailable: false,
-          checking: false,
-          checkFailed: true,
           // Manual/visibility retries may bypass local backoff, not a server deadline.
           retryAt: retryAfter === null ? 0 : Date.now() + delay,
           ...(response.status === 503
@@ -389,8 +369,6 @@ export function createCheckoutController(initial: CheckoutInitial) {
         visual,
         message: "",
         retryAt: 0,
-        checking: false,
-        checkFailed: false,
         qrAvailable: !!initial.qrUrl,
         reviewing: visual === "UNPAID" && state.reviewing,
         feedback: visual === "UNPAID" && state.reviewing ? state.feedback : "",
@@ -454,8 +432,6 @@ export function createCheckoutController(initial: CheckoutInitial) {
       }
       emit({
         qrAvailable: false,
-        checking: false,
-        checkFailed: true,
         message: wasTimedOut
           ? copy().refreshTimeout
           : copy().refreshUnavailable,
@@ -466,7 +442,6 @@ export function createCheckoutController(initial: CheckoutInitial) {
       if (active === controller) {
         active = undefined;
         inflight = undefined;
-        if (state.checking) emit({ checking: false });
         if (manual && !checking && !state.order?.verification) {
           manualDeadline = 0;
           emit({ busy: false });

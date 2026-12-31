@@ -846,39 +846,6 @@
   text-wrap: balance;
 }
 
-.checkout-check-status {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.25rem;
-  font-size: 0.6875rem;
-  line-height: 1.2;
-  font-weight: 500;
-  white-space: nowrap;
-  color: var(--muted-foreground);
-}
-.checkout-check-status > svg {
-  flex-shrink: 0;
-}
-.checkout-check-status[data-state="checking"] {
-  color: var(--foreground);
-}
-.checkout-check-status[data-state="checking"] > svg {
-  animation: checkout-check-spin 0.9s linear infinite;
-}
-.checkout-check-status[data-state="error"] {
-  color: var(--danger-foreground);
-}
-@keyframes checkout-check-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .checkout-check-status[data-state="checking"] > svg {
-    animation-duration: 2s;
-  }
-}
-
 @layer components {
   .checkout-copy-trigger {
     appearance: none;
@@ -1087,7 +1054,7 @@
   border-radius: calc(var(--checkout-radius-control) + 0.125rem);
   padding: 0.5625rem 0.75rem;
   font-size: 0.75rem;
-  line-height: 1.45;
+  line-height: 1.25;
   border: 1px solid color-mix(in oklab, var(--border) 85%, transparent);
   background-color: color-mix(in oklab, var(--card) 65%, transparent);
   color: var(--foreground);
@@ -1095,11 +1062,15 @@
   text-align: center;
 }
 .checkout-custom-notice > p {
+  display: block;
   min-width: 0;
+  margin: 0;
+  padding: 0;
   font-size: clamp(0.75rem, 2.8cqw, 0.9375rem);
-  line-height: 1.45;
+  line-height: 1.25;
   text-align: center;
   text-wrap: balance;
+  transform: translateY(0.05em);
 }
 .checkout-custom-notice[data-notice-tone="info"] {
   border-color: color-mix(in oklab, oklch(0.55 0.15 247) 26%, transparent);
@@ -2510,8 +2481,8 @@ button[data-payable-amount][data-checkout-money-digits] {
     min-width: 0;
   }
   [data-checkout-page][data-desktop-layout="cashier"] [data-checkout-summary] [data-merchant-order-no] {
-    white-space: normal;
-    word-break: break-all;
+    white-space: nowrap;
+    word-break: normal;
     text-align: left;
   }
   [data-checkout-page][data-desktop-layout="cashier"] [data-checkout-custom-notice],

@@ -308,7 +308,7 @@ describe("checkout desktop composition", () => {
       screen.getAllByRole("button", { name: "我已付款，查询状态" }),
     ).toHaveLength(1);
   });
-  it("keeps one request across resizes and lets a buyer return to the QR after a mistaken click", async () => {
+  it("keeps the QR visible during a manual check and lets a buyer return to the payment controls", async () => {
     const { fetch: read, finish } = pendingFetch();
     const { container } = render(
       createElement(CheckoutApp, { initial: initial() }),
@@ -319,7 +319,7 @@ describe("checkout desktop composition", () => {
     expect(container.querySelector("[data-qr-image]")).toBe(qr);
     fireEvent.click(query);
     fireEvent(window, new Event("resize"));
-    expect(container.querySelector("[data-qr-image]")).toBeNull();
+    expect(container.querySelector("[data-qr-image]")).toBe(qr);
     expect(screen.getByRole("button", { name: "刷新付款状态" })).toBe(query);
     expect(read).toHaveBeenCalledTimes(1);
     expect(read.mock.calls[0]?.[1]?.signal?.aborted).toBe(false);
@@ -383,6 +383,56 @@ describe("checkout desktop composition", () => {
       expect(container.querySelector("[data-payable-amount]")).toBeNull();
     },
   );
+  it("keeps the QR visible when status refresh fails and hides it after payment is confirmed", async () => {
+    const order = initial().checkout!;
+    const confirmed = {
+      ...order,
+      payment_instructions: null,
+      payment: {
+        status: "CONFIRMED" as const,
+        basis: "INFERRED" as const,
+        received_amount_cents: 1001,
+      },
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response("", { status: 503 }))
+      .mockResolvedValue(response(confirmed));
+    vi.stubGlobal("fetch", fetchMock);
+    const { container } = render(createElement(CheckoutApp, { initial: initial() }));
+    expect(container.querySelector("[data-qr-image]")).not.toBeNull();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1500);
+    });
+    expect(container.querySelector("[data-qr-image]")).not.toBeNull();
+    expect(container.querySelector("[data-payable-amount]")).toHaveTextContent("¥10.01");
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2500);
+    });
+    expect(container.querySelector("[data-qr-image]")).toBeNull();
+  });
+  it("renders the QR on an initially unavailable page while the order is still payable", () => {
+    const { container } = render(
+      createElement(CheckoutApp, {
+        initial: initial({
+          qrAvailable: false,
+          initialError: {
+            status: 503,
+            code: "reconciliation_not_ready",
+            message: "wait",
+            retryAfterSeconds: 5,
+          },
+        }),
+      }),
+    );
+    expect(
+      screen.getByRole("heading", { name: "正在确认订单状态" }),
+    ).toBeVisible();
+    expect(container.querySelector("[data-qr-image]")).not.toBeNull();
+    expect(
+      container.querySelector("[data-checkout-payment-instructions]"),
+    ).toBeInTheDocument();
+  });
 });
 
 describe("checkout compact QR and page shell", () => {
@@ -1202,51 +1252,6 @@ describe("manual verification versus background refresh", () => {
     expect(view.getSnapshot().busy).toBe(false);
     expect(view.getSnapshot().feedback).toContain("暂未查到付款");
   });
-  it("tracks check progress and failure state for the checkout indicator", async () => {
-    const pending = pendingFetch();
-    const view = controller();
-    const background = view.refresh();
-    expect(view.getSnapshot()).toMatchObject({ checking: true, checkFailed: false });
-    pending.finish(response());
-    await background;
-    expect(view.getSnapshot()).toMatchObject({ checking: false, checkFailed: false });
-
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response("", { status: 500 })),
-    );
-    await view.refresh();
-    expect(view.getSnapshot()).toMatchObject({ checking: false, checkFailed: true });
-
-    const recovered = pendingFetch();
-    vi.stubGlobal("fetch", recovered.fetch);
-    const retry = view.refresh();
-    expect(view.getSnapshot()).toMatchObject({ checking: true, checkFailed: true });
-    recovered.finish(response());
-    await retry;
-    expect(view.getSnapshot()).toMatchObject({ checking: false, checkFailed: false });
-  });
-  it("renders an animated checking icon and a red error state in the checkout header", async () => {
-    const pending = pendingFetch();
-    vi.stubGlobal("fetch", pending.fetch);
-    const { container } = render(createElement(CheckoutApp, { initial: initial() }));
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(1500);
-    });
-    const checking = container.querySelector("[data-checkout-check-status]")!;
-    expect(checking).toHaveAttribute("data-state", "checking");
-    expect(checking).toHaveTextContent("查单中");
-    expect(checking.querySelector("svg")).not.toBeNull();
-
-    await act(async () => {
-      pending.finish(new Response("", { status: 500 }));
-      await vi.advanceTimersByTimeAsync(0);
-    });
-    const failed = container.querySelector("[data-checkout-check-status]")!;
-    expect(failed).toHaveAttribute("data-state", "error");
-    expect(failed).toHaveTextContent("查单异常");
-    expect(failed.querySelector("svg")).not.toBeNull();
-  });
   it("ends the manual spinner after 30 seconds without resubmitting the operation", async () => {
     const value = {
       ...initial().checkout!,
@@ -1300,7 +1305,7 @@ describe("manual verification versus background refresh", () => {
     });
     expect(dialog).toHaveTextContent("请暂勿付款");
     expect(dialog.querySelector("[data-qr-dialog-image]")).toBeNull();
-    expect(container.querySelector("[data-qr-image]")).toBeNull();
+    expect(container.querySelector("[data-qr-image]")).toBeInTheDocument();
     act(() => {
       online = true;
       window.dispatchEvent(new Event("online"));
@@ -1538,7 +1543,7 @@ describe("mobile one-click Alipay launch", () => {
       await Promise.resolve();
     });
 
-    expect(container.querySelector("[data-qr-image]")).toBeNull();
+    expect(container.querySelector("[data-qr-image]")).not.toBeNull();
     expect(screen.queryByRole("button", { name: "打开支付宝" })).not.toBeInTheDocument();
     expect(container.querySelector("[data-checkout-action-feedback]")).not.toHaveTextContent("保存二维码");
   });
@@ -1604,7 +1609,7 @@ describe("mobile one-click Alipay launch", () => {
     });
     expect(screen.queryByRole("link", { name: "打开支付宝" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "打开支付宝" })).not.toBeInTheDocument();
-    expect(document.querySelector("[data-qr-image]")).toBeNull();
+    expect(document.querySelector("[data-qr-image]")).toBeInTheDocument();
   });
 });
 
@@ -1628,6 +1633,9 @@ describe("checkout zero-noise UX upgrades", () => {
 
     const orderNoButton = container.querySelector<HTMLButtonElement>("[data-merchant-order-no]")!;
     expect(orderNoButton.tagName).toBe("BUTTON");
+    expect(orderNoButton).toHaveClass("whitespace-nowrap");
+    expect(orderNoButton).not.toHaveClass("break-all");
+    expect(orderNoButton.querySelector("span")).toHaveClass("whitespace-nowrap");
     await act(async () => {
       fireEvent.click(orderNoButton);
       await Promise.resolve();
@@ -1973,7 +1981,7 @@ describe("checkout zero-noise UX upgrades", () => {
       await Promise.resolve();
     });
     expect(container.querySelector("[data-checkout-action-feedback]")).toHaveTextContent("付款结果同步中");
-    expect(container.querySelector("[data-qr-image]")).toBeNull();
+    expect(container.querySelector("[data-qr-image]")).toBeInTheDocument();
   });
 
   it("moves focus to return link on cancel and prevents BFCache pageshow from re-triggering auto-return", async () => {
