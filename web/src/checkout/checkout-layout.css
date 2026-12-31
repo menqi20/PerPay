@@ -2468,7 +2468,7 @@ button[data-payable-amount][data-checkout-money-digits] {
     gap: 0.875rem 1.25rem;
     align-items: start;
   }
-  [data-checkout-page][data-desktop-layout="cashier"] [data-checkout-summary] > [data-slot="card-content"] > * {
+  [data-checkout-page][data-desktop-layout="cashier"] [data-checkout-summary] > [data-slot="card-content"] > :not([data-checkout-custom-notice]) {
     border-top: 0;
     padding-top: 0;
   }
