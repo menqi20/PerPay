@@ -44,8 +44,13 @@ it("keeps GET passive, guards manual POST and scopes progress to a valid checkou
       lastErrorCode: null,
       consecutiveFailures: 0,
     };
+    const runtimeStatus = t.mock.fn(() => ({
+      configured: true, transitioning: false, paymentRevision: 1, activeProviderAccountKey: null,
+      scanIntervalMilliseconds: 10_000, maximumSuccessAgeMilliseconds: 60_000,
+    }));
     const dependencies = {
       ...services,
+      runtimeStatus,
       startedAt: new Date(),
       clock: () => now,
       ledgerHealth: () => health,
@@ -77,6 +82,7 @@ it("keeps GET passive, guards manual POST and scopes progress to a valid checkou
     const detail = t.mock.method(services.orders, "adminGet");
     const first = await app.request(url);
     assert.equal(first.status, 200);
+    assert.equal(runtimeStatus.mock.callCount(), 1);
     assert.equal((await first.text()).includes(order.orderId), false);
     assert.equal(lookup.mock.callCount(), 1);
     assert.equal(detail.mock.callCount(), 0);
@@ -107,7 +113,14 @@ it("keeps GET passive, guards manual POST and scopes progress to a valid checkou
     assert.equal(other.data.verification, undefined);
     assert.equal((await post("/api/public/v1/checkouts/invalid")).status, 404);
     assert.equal(calls, 1);
+    // A poll waiting for admission must read the order after a concurrent close.
+    const waiting = app.request(url);
     services.orders.close(order.orderId);
+    const closed = (await (await waiting).json()) as {
+      data: { checkout: { status: string }; payment_instructions: unknown };
+    };
+    assert.equal(closed.data.checkout.status, "CLOSED");
+    assert.equal(closed.data.payment_instructions, null);
     assert.equal((await post()).status, 200);
     assert.equal(calls, 1);
     const demo = createApp({ ...dependencies, demoMode: true });

@@ -1,5 +1,5 @@
-export const APP_VERSION = "1.3.0";
+export const APP_VERSION = "2.0.0-alpha.1";
 export const DATABASE_COMPATIBILITY = Object.freeze({
-  minimum: 51,
+  minimum: 54,
   maximum: 56,
 });

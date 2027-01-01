@@ -1,88 +1,38 @@
 import { createHash, randomUUID } from "node:crypto";
+import { AMOUNT_OFFSET_MODES, MAX_OFFSET_CENTS } from "../shared/amount-allocation.ts";
+import { withinCodePointLimit } from "../shared/text.ts";
 import { z } from "zod";
+import { alipayAccountIdSchema } from "../alipay-accounts/model.ts";
 import {
-  amountReuseCooldownSecondsSchema,
-  checkoutHelpUrlSchema,
-  checkoutOptionalTextSchema,
-  orderTtlSecondsSchema,
-  parseWebhookOrigin,
-  systemNameSchema,
-  webhookMaximumAttemptsSchema,
-  webhookRetryBaseSecondsSchema,
-  webhookRetryMaximumSecondsSchema,
-  webhookTimeoutMillisecondsSchema,
-} from "../settings/model.ts";
+  MIN_AMOUNT_REUSE_COOLDOWN_SECONDS,
+  MAX_AMOUNT_REUSE_COOLDOWN_SECONDS,
+} from "../orders/model.ts";
+import { checkoutOptionalTextSchema, revisionSchema, systemNameSchema } from "../settings/model.ts";
+import { checkoutHelpUrl } from "../shared/checkout-help.ts";
+import { isWebhookOrigin } from "../shared/webhook-origin.ts";
 import {
-  CHECKOUT_AMOUNT_EMPHASES,
   CHECKOUT_AUTO_RETURN_MAX_SECONDS,
   CHECKOUT_AUTO_RETURN_MIN_SECONDS,
-  CHECKOUT_BANNER_ALIGNS,
-  CHECKOUT_BANNER_HEIGHTS,
   CHECKOUT_BG_BLUR_MAX,
   CHECKOUT_BG_BLUR_MIN,
   CHECKOUT_BG_OVERLAY_MAX,
   CHECKOUT_BG_OVERLAY_MIN,
-  CHECKOUT_BRAND_ACCENTS,
-  CHECKOUT_BUTTON_STYLES,
-  CHECKOUT_CARD_STYLES,
-  CHECKOUT_CARD_WIDTHS,
   CHECKOUT_CONFIRMED_GUIDE_BODY_MAX_LENGTH,
   CHECKOUT_CONFIRMED_GUIDE_CTA_MAX_LENGTH,
   CHECKOUT_CONFIRMED_GUIDE_TITLE_MAX_LENGTH,
-  CHECKOUT_CORNER_STYLES,
   CHECKOUT_CUSTOM_CSS_MAX_LENGTH,
-  CHECKOUT_DENSITIES,
-  CHECKOUT_DESKTOP_LAYOUTS,
   CHECKOUT_FAQ_ANSWER_MAX_LENGTH,
   CHECKOUT_FAQ_MAX_COUNT,
   CHECKOUT_FAQ_QUESTION_MAX_LENGTH,
-  CHECKOUT_FONT_STYLES,
-  CHECKOUT_FOOTER_TEXT_MAX_LENGTH,
-  CHECKOUT_HELP_LABEL_MAX_LENGTH,
   CHECKOUT_HIGHLIGHT_MAX_LENGTH,
   CHECKOUT_HIGHLIGHTS_MAX_COUNT,
-  CHECKOUT_LOGO_SHAPES,
-  CHECKOUT_NOTICE_TONES,
-  CHECKOUT_PAY_HEADING_MAX_LENGTH,
   CHECKOUT_PAYMENT_BLOCKS,
-  CHECKOUT_QR_CENTER_BADGES,
-  CHECKOUT_QR_DOT_STYLES,
-  CHECKOUT_QR_FRAME_STYLES,
-  CHECKOUT_QR_SIZES,
-  CHECKOUT_QUERY_BUTTON_LABEL_MAX_LENGTH,
-  CHECKOUT_SUBTITLE_MAX_LENGTH,
   CHECKOUT_SUMMARY_BLOCKS,
-  CHECKOUT_SUPPORT_QR_LABEL_MAX_LENGTH,
-  CHECKOUT_SURFACE_STYLES,
   CHECKOUT_TEXT_PATTERN,
   CHECKOUT_THEME_ID_PATTERN,
-  CHECKOUT_THEME_MODES,
   CHECKOUT_TRUST_BADGE_MAX_LENGTH,
   CHECKOUT_TRUST_BADGES_MAX_COUNT,
-  DEFAULT_CHECKOUT_AMOUNT_EMPHASIS,
-  DEFAULT_CHECKOUT_AUTO_RETURN_SECONDS,
-  DEFAULT_CHECKOUT_BANNER_ALIGN,
-  DEFAULT_CHECKOUT_BANNER_HEIGHT,
-  DEFAULT_CHECKOUT_BG_BLUR,
-  DEFAULT_CHECKOUT_BG_OVERLAY,
-  DEFAULT_CHECKOUT_BRAND_ACCENT,
-  DEFAULT_CHECKOUT_BUTTON_STYLE,
-  DEFAULT_CHECKOUT_CARD_STYLE,
-  DEFAULT_CHECKOUT_CARD_WIDTH,
-  DEFAULT_CHECKOUT_CORNER_STYLE,
-  DEFAULT_CHECKOUT_DENSITY,
-  DEFAULT_CHECKOUT_DESKTOP_LAYOUT,
-  DEFAULT_CHECKOUT_FONT_STYLE,
-  DEFAULT_CHECKOUT_LOGO_SHAPE,
-  DEFAULT_CHECKOUT_NOTICE_TONE,
-  DEFAULT_CHECKOUT_PAYMENT_BLOCKS,
-  DEFAULT_CHECKOUT_QR_CENTER_BADGE,
-  DEFAULT_CHECKOUT_QR_DOT_STYLE,
-  DEFAULT_CHECKOUT_QR_FRAME_STYLE,
-  DEFAULT_CHECKOUT_QR_SIZE,
-  DEFAULT_CHECKOUT_SUMMARY_BLOCKS,
-  DEFAULT_CHECKOUT_SURFACE_STYLE,
-  DEFAULT_CHECKOUT_THEME_MODE,
+  CHECKOUT_FIELDS,
   normalizeCheckoutBlockOrder,
   normalizeCheckoutHexColor,
   sanitizeCheckoutCustomCss,
@@ -91,13 +41,10 @@ import {
   CHECKOUT_LOGO_MAX_BASE64_LENGTH,
 } from "../shared/checkout-logo.ts";
 import { isVerifiedCheckoutLogoPngBase64 } from "./checkout-logo.ts";
-import {
-  CHECKOUT_LOCALES,
-  DEFAULT_CHECKOUT_LOCALE,
-} from "../shared/checkout-i18n.ts";
 
 /** A website identity is independent of its credentials and collection source. */
-export const siteClientIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/);
+const siteClientIdPattern = /^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/;
+export const siteClientIdSchema = z.string().regex(siteClientIdPattern);
 export const MAX_SITE_FILTER_IDS = 100;
 export const siteClientIdListSchema = z.array(siteClientIdSchema).min(1).max(MAX_SITE_FILTER_IDS);
 
@@ -109,10 +56,7 @@ export const siteClientIdListSchema = z.array(siteClientIdSchema).min(1).max(MAX
 export function parseSiteClientIdFilter(raw: string): readonly string[] | null {
   if (!raw) return null;
   const parts = raw.split(",");
-  if (parts.length === 0 || parts.length > MAX_SITE_FILTER_IDS) return null;
-  for (const part of parts) {
-    if (!siteClientIdSchema.safeParse(part).success) return null;
-  }
+  if (parts.length > MAX_SITE_FILTER_IDS || !parts.every(part => siteClientIdPattern.test(part))) return null;
   return [...new Set(parts)].sort();
 }
 
@@ -158,13 +102,11 @@ export function buildSiteInClause(
     parameters: ids,
   };
 }
-const revisionSchema = z.number().int().nonnegative();
-const nameSchema = systemNameSchema;
 
 export const siteCollectionSchema = z.object({
   mode: z.enum(["FIXED", "RANDOM", "WEIGHTED"]),
   accounts: z.array(z.object({
-    account_id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/),
+    account_id: alipayAccountIdSchema,
     weight: z.number().int().min(1).max(1_000_000).default(1),
   }).strict()).min(1, "请选择至少一个已配置并启用的收款账号。").max(100, "每个网站最多选择 100 个收款账号。"),
 }).strict().superRefine((input, context) => {
@@ -178,25 +120,31 @@ export const siteCollectionSchema = z.object({
 export type SiteCollection = z.infer<typeof siteCollectionSchema>;
 
 export const siteOrderPolicySchema = z.object({
-  order_ttl_seconds: orderTtlSecondsSchema,
+  order_ttl_seconds: z.number().int().min(60).max(1_800),
+  amount_offset_mode: z.enum(AMOUNT_OFFSET_MODES).default("INCREASE"),
   allow_zero_amount_offset: z.boolean().default(false),
-  amount_offset_maximum_cents: z.number().int().min(0).max(99),
-  amount_reduction_maximum_cents: z.number().int().min(0).max(99).default(0),
-  amount_reuse_cooldown_seconds: amountReuseCooldownSecondsSchema,
+  amount_offset_maximum_cents: z.number().int().min(0).max(MAX_OFFSET_CENTS),
+  amount_reuse_cooldown_seconds: z.number().int()
+    .min(MIN_AMOUNT_REUSE_COOLDOWN_SECONDS)
+    .max(MAX_AMOUNT_REUSE_COOLDOWN_SECONDS),
   pending_order_limit: z.number().int().positive().nullable(),
 }).strict().superRefine((input, context) => {
-  if (
-    !input.allow_zero_amount_offset &&
-    input.amount_offset_maximum_cents < 1 &&
-    input.amount_reduction_maximum_cents < 1
-  ) {
+  if (!input.allow_zero_amount_offset && input.amount_offset_maximum_cents < 1) {
     context.addIssue({
       code: "custom",
       path: ["amount_offset_maximum_cents"],
-      message: "未开启允许原价起时，最大加价或最大减价至少为 1 分。",
+      message: "未开启原价优先时，调价上限至少为 1 分。",
     });
   }
 });
+
+const checkoutHelpUrlSchema = z
+  .string()
+  .refine(
+    (value) => checkoutHelpUrl(value) !== null,
+    "请填写有效的 HTTPS 公网帮助链接（最多 2048 字节）",
+  )
+  .nullable();
 
 export const checkoutHexColorSchema = z
   .string()
@@ -219,7 +167,7 @@ const checkoutListTextItemSchema = (maxLength: number, label: string) =>
     .transform((value) => value.trim())
     .refine((value) => value.length > 0, `${label}内容不能为空。`)
     .refine(
-      (value) => Array.from(value).length <= maxLength,
+      (value) => withinCodePointLimit(value, maxLength),
       `${label}单条最多 ${maxLength} 个字符。`,
     )
     .refine((value) => CHECKOUT_TEXT_PATTERN.test(value), `${label}不能包含控制字符。`);
@@ -243,7 +191,6 @@ export const checkoutConfirmedGuideSchema = z
 
 function checkoutBlockOrderSchema<T extends string>(
   allowed: readonly T[],
-  fallback: readonly T[],
   label: string,
 ) {
   return z
@@ -258,8 +205,7 @@ function checkoutBlockOrderSchema<T extends string>(
         return z.NEVER;
       }
       return [...normalized];
-    })
-    .default([...fallback]);
+    });
 }
 
 const checkoutCustomCssSchema = z
@@ -281,158 +227,57 @@ const checkoutCustomCssSchema = z
     return trimmed;
   });
 
-export const checkoutThemeConfigShape = {
-  checkout_theme_mode: z
-    .enum(CHECKOUT_THEME_MODES)
-    .default(DEFAULT_CHECKOUT_THEME_MODE),
-  checkout_desktop_layout: z
-    .enum(CHECKOUT_DESKTOP_LAYOUTS)
-    .default(DEFAULT_CHECKOUT_DESKTOP_LAYOUT),
-  checkout_split_reverse: z.boolean().default(false),
-  checkout_brand_accent: z
-    .enum(CHECKOUT_BRAND_ACCENTS)
-    .default(DEFAULT_CHECKOUT_BRAND_ACCENT),
-  checkout_brand_color: checkoutHexColorSchema.default(null),
-  checkout_brand_secondary_color: checkoutHexColorSchema.default(null),
-  checkout_bg_color_light: checkoutHexColorSchema.default(null),
-  checkout_bg_color_dark: checkoutHexColorSchema.default(null),
-  checkout_surface_style: z
-    .enum(CHECKOUT_SURFACE_STYLES)
-    .default(DEFAULT_CHECKOUT_SURFACE_STYLE),
-  checkout_card_style: z
-    .enum(CHECKOUT_CARD_STYLES)
-    .default(DEFAULT_CHECKOUT_CARD_STYLE),
-  checkout_card_width: z
-    .enum(CHECKOUT_CARD_WIDTHS)
-    .default(DEFAULT_CHECKOUT_CARD_WIDTH),
-  checkout_density: z
-    .enum(CHECKOUT_DENSITIES)
-    .default(DEFAULT_CHECKOUT_DENSITY),
-  checkout_corner_style: z
-    .enum(CHECKOUT_CORNER_STYLES)
-    .default(DEFAULT_CHECKOUT_CORNER_STYLE),
-  checkout_font_style: z
-    .enum(CHECKOUT_FONT_STYLES)
-    .default(DEFAULT_CHECKOUT_FONT_STYLE),
-  checkout_amount_emphasis: z
-    .enum(CHECKOUT_AMOUNT_EMPHASES)
-    .default(DEFAULT_CHECKOUT_AMOUNT_EMPHASIS),
-  checkout_button_style: z
-    .enum(CHECKOUT_BUTTON_STYLES)
-    .default(DEFAULT_CHECKOUT_BUTTON_STYLE),
-  checkout_button_pill: z.boolean().default(false),
-  checkout_logo_shape: z
-    .enum(CHECKOUT_LOGO_SHAPES)
-    .default(DEFAULT_CHECKOUT_LOGO_SHAPE),
-  checkout_qr_dot_style: z
-    .enum(CHECKOUT_QR_DOT_STYLES)
-    .default(DEFAULT_CHECKOUT_QR_DOT_STYLE),
-  checkout_qr_center_badge: z
-    .enum(CHECKOUT_QR_CENTER_BADGES)
-    .default(DEFAULT_CHECKOUT_QR_CENTER_BADGE),
-  checkout_qr_frame_style: z
-    .enum(CHECKOUT_QR_FRAME_STYLES)
-    .default(DEFAULT_CHECKOUT_QR_FRAME_STYLE),
-  checkout_qr_fg_color: checkoutHexColorSchema.default(null),
-  checkout_qr_size: z
-    .enum(CHECKOUT_QR_SIZES)
-    .default(DEFAULT_CHECKOUT_QR_SIZE),
-  checkout_bg_blur: z
-    .number()
-    .int()
-    .min(CHECKOUT_BG_BLUR_MIN)
-    .max(CHECKOUT_BG_BLUR_MAX)
-    .default(DEFAULT_CHECKOUT_BG_BLUR),
-  checkout_bg_overlay: z
-    .number()
-    .int()
-    .min(CHECKOUT_BG_OVERLAY_MIN)
-    .max(CHECKOUT_BG_OVERLAY_MAX)
-    .default(DEFAULT_CHECKOUT_BG_OVERLAY),
-  checkout_banner_height: z
-    .enum(CHECKOUT_BANNER_HEIGHTS)
-    .default(DEFAULT_CHECKOUT_BANNER_HEIGHT),
-  checkout_banner_align: z
-    .enum(CHECKOUT_BANNER_ALIGNS)
-    .default(DEFAULT_CHECKOUT_BANNER_ALIGN),
-  checkout_custom_css: checkoutCustomCssSchema.default(null),
-  checkout_support_qr_label: checkoutOptionalTextSchema(
-    CHECKOUT_SUPPORT_QR_LABEL_MAX_LENGTH,
-  ).default(null),
-  checkout_locale: z.enum(CHECKOUT_LOCALES).default(DEFAULT_CHECKOUT_LOCALE),
-  checkout_show_locale_toggle: z.boolean().default(false),
-  checkout_auto_return_seconds: z
-    .number()
+// Only the server builds Zod schemas. The buyer and editor share the field data.
+type Fields = typeof CHECKOUT_FIELDS;
+type Rule = Fields[keyof Fields];
+type FixedRule = Exclude<Rule, { kind: "choice" | "text" | "identity" | "private" }>;
+
+const validators = {
+  flag: z.boolean(),
+  color: checkoutHexColorSchema,
+  css: checkoutCustomCssSchema,
+  blur: z.number().int().min(CHECKOUT_BG_BLUR_MIN).max(CHECKOUT_BG_BLUR_MAX),
+  overlay: z.number().int().min(CHECKOUT_BG_OVERLAY_MIN).max(CHECKOUT_BG_OVERLAY_MAX),
+  return: z.number()
     .int("自动返回秒数须为整数。")
-    .min(
-      CHECKOUT_AUTO_RETURN_MIN_SECONDS,
-      `自动返回时间不能少于 ${CHECKOUT_AUTO_RETURN_MIN_SECONDS} 秒。`,
-    )
-    .max(
-      CHECKOUT_AUTO_RETURN_MAX_SECONDS,
-      `自动返回时间不能超过 ${CHECKOUT_AUTO_RETURN_MAX_SECONDS} 秒。`,
-    )
-    .nullable()
-    .default(DEFAULT_CHECKOUT_AUTO_RETURN_SECONDS),
-  checkout_subtitle: checkoutOptionalTextSchema(
-    CHECKOUT_SUBTITLE_MAX_LENGTH,
-  ).default(null),
-  checkout_help_label: checkoutOptionalTextSchema(
-    CHECKOUT_HELP_LABEL_MAX_LENGTH,
-  ).default(null),
-  checkout_show_brand: z.boolean().default(true),
-  checkout_show_merchant_order_no: z.boolean().default(true),
-  checkout_show_countdown: z.boolean().default(true),
-  checkout_show_amount_adjustment: z.boolean().default(true),
-  checkout_show_alipay_launch: z.boolean().default(true),
-  checkout_show_theme_toggle: z.boolean().default(false),
-  checkout_show_payment_instructions: z.boolean().default(true),
-  checkout_show_expired_detail: z.boolean().default(true),
-  checkout_show_disputed_detail: z.boolean().default(true),
-  checkout_show_closed_detail: z.boolean().default(true),
-  checkout_payment_instructions: checkoutOptionalTextSchema().default(null),
-  checkout_adjustment_hint: checkoutOptionalTextSchema().default(null),
-  checkout_notice: checkoutOptionalTextSchema().default(null),
-  checkout_notice_tone: z
-    .enum(CHECKOUT_NOTICE_TONES)
-    .default(DEFAULT_CHECKOUT_NOTICE_TONE),
-  checkout_trust_badges: z
-    .array(checkoutListTextItemSchema(CHECKOUT_TRUST_BADGE_MAX_LENGTH, "信任标签"))
-    .max(CHECKOUT_TRUST_BADGES_MAX_COUNT, `信任标签最多 ${CHECKOUT_TRUST_BADGES_MAX_COUNT} 条。`)
-    .default([]),
-  checkout_pay_heading: checkoutOptionalTextSchema(
-    CHECKOUT_PAY_HEADING_MAX_LENGTH,
-  ).default(null),
-  checkout_query_button_label: checkoutOptionalTextSchema(
-    CHECKOUT_QUERY_BUTTON_LABEL_MAX_LENGTH,
-  ).default(null),
-  checkout_footer_text: checkoutOptionalTextSchema(
-    CHECKOUT_FOOTER_TEXT_MAX_LENGTH,
-  ).default(null),
-  checkout_highlights: z
-    .array(checkoutListTextItemSchema(CHECKOUT_HIGHLIGHT_MAX_LENGTH, "权益说明"))
-    .max(CHECKOUT_HIGHLIGHTS_MAX_COUNT, `权益与须知最多 ${CHECKOUT_HIGHLIGHTS_MAX_COUNT} 条。`)
-    .default([]),
-  checkout_faq: z
-    .array(checkoutFaqItemSchema)
-    .max(CHECKOUT_FAQ_MAX_COUNT, `常见问题最多 ${CHECKOUT_FAQ_MAX_COUNT} 条。`)
-    .default([]),
-  checkout_confirmed_guide: checkoutConfirmedGuideSchema.default(null),
-  checkout_summary_blocks: checkoutBlockOrderSchema(
-    CHECKOUT_SUMMARY_BLOCKS,
-    DEFAULT_CHECKOUT_SUMMARY_BLOCKS,
-    "左侧信息区块排序",
-  ),
-  checkout_payment_blocks: checkoutBlockOrderSchema(
-    CHECKOUT_PAYMENT_BLOCKS,
-    DEFAULT_CHECKOUT_PAYMENT_BLOCKS,
-    "付款区块排序",
-  ),
-  checkout_confirmed_detail: checkoutOptionalTextSchema().default(null),
-  checkout_expired_detail: checkoutOptionalTextSchema().default(null),
-  checkout_disputed_detail: checkoutOptionalTextSchema().default(null),
-  checkout_closed_detail: checkoutOptionalTextSchema().default(null),
+    .min(CHECKOUT_AUTO_RETURN_MIN_SECONDS, `自动返回时间不能少于 ${CHECKOUT_AUTO_RETURN_MIN_SECONDS} 秒。`)
+    .max(CHECKOUT_AUTO_RETURN_MAX_SECONDS, `自动返回时间不能超过 ${CHECKOUT_AUTO_RETURN_MAX_SECONDS} 秒。`)
+    .nullable(),
+  badges: z.array(checkoutListTextItemSchema(CHECKOUT_TRUST_BADGE_MAX_LENGTH, "信任标签"))
+    .max(CHECKOUT_TRUST_BADGES_MAX_COUNT, `信任标签最多 ${CHECKOUT_TRUST_BADGES_MAX_COUNT} 条。`),
+  highlights: z.array(checkoutListTextItemSchema(CHECKOUT_HIGHLIGHT_MAX_LENGTH, "权益说明"))
+    .max(CHECKOUT_HIGHLIGHTS_MAX_COUNT, `权益与须知最多 ${CHECKOUT_HIGHLIGHTS_MAX_COUNT} 条。`),
+  faq: z.array(checkoutFaqItemSchema)
+    .max(CHECKOUT_FAQ_MAX_COUNT, `常见问题最多 ${CHECKOUT_FAQ_MAX_COUNT} 条。`),
+  guide: checkoutConfirmedGuideSchema,
+  summary: checkoutBlockOrderSchema(CHECKOUT_SUMMARY_BLOCKS, "左侧信息区块排序"),
+  payment: checkoutBlockOrderSchema(CHECKOUT_PAYMENT_BLOCKS, "付款区块排序"),
+} satisfies { [F in FixedRule as F["kind"]]: z.ZodType<F["initial"]> };
+
+type Validator<F extends Rule> =
+  F extends { kind: "choice"; values: readonly (infer V extends string)[] } ? z.ZodEnum<{ [K in V]: K }> :
+  F extends { kind: "text" } ? ReturnType<typeof checkoutOptionalTextSchema> :
+  F extends FixedRule ? (typeof validators)[F["kind"]] : never;
+
+type DisplayShape = {
+  [K in keyof Fields as Fields[K]["kind"] extends "identity" | "private" ? never : K]:
+    z.ZodDefault<Validator<Fields[K]>>;
 };
+
+function buildDisplayShape() {
+  const entries = [];
+  for (const [key, field] of Object.entries(CHECKOUT_FIELDS)) {
+    if (field.kind === "private" || field.kind === "identity") continue;
+    const schema: z.ZodType = field.kind === "choice" ? z.enum(field.values)
+      : field.kind === "text" ? checkoutOptionalTextSchema(field.limit)
+      : validators[field.kind];
+    const initial = field.initial;
+    entries.push([key, schema.default(Array.isArray(initial) ? [...initial] : initial)]);
+  }
+  return Object.fromEntries(entries) as DisplayShape;
+}
+
+export const checkoutThemeConfigShape = buildDisplayShape();
 
 export const siteDisplaySchema = z.object({
   checkout_theme_id: z
@@ -451,17 +296,17 @@ export const siteDisplaySchema = z.object({
     })
     .nullable()
     .default(null),
-  checkout_name: nameSchema,
+  checkout_name: systemNameSchema,
   checkout_help_url: checkoutHelpUrlSchema,
   checkout_show_product_name: z.boolean(),
   ...checkoutThemeConfigShape,
 }).strict();
 
 export const siteNotificationPolicySchema = z.object({
-  timeout_milliseconds: webhookTimeoutMillisecondsSchema,
-  maximum_attempts: webhookMaximumAttemptsSchema,
-  retry_base_seconds: webhookRetryBaseSecondsSchema,
-  retry_maximum_seconds: webhookRetryMaximumSecondsSchema,
+  timeout_milliseconds: z.number().int().min(1_000).max(30_000),
+  maximum_attempts: z.number().int().min(1).max(100),
+  retry_base_seconds: z.number().int().min(1).max(3_600),
+  retry_maximum_seconds: z.number().int().min(1).max(86_400),
 }).strict().superRefine((input, context) => {
   if (input.retry_maximum_seconds < input.retry_base_seconds) {
     context.addIssue({ code: "custom", path: ["retry_maximum_seconds"], message: "最大重试间隔不能小于首次重试间隔。" });
@@ -476,16 +321,14 @@ export const sitePolicySchema = z.object({
 }).strict();
 
 const originSchema = z.string().transform((value, context) => {
-  try {
-    return parseWebhookOrigin(value);
-  } catch {
-    context.addIssue({ code: "custom", message: "请填写有效的公网 HTTPS 域名，不包含路径、端口或通配符。" });
-    return z.NEVER;
-  }
+  const url = URL.parse(value);
+  if (url && isWebhookOrigin(url)) return url.origin;
+  context.addIssue({ code: "custom", message: "请填写有效的公网 HTTPS 域名，不包含路径、端口或通配符。" });
+  return z.NEVER;
 }).nullable();
 
 export const siteConfigurationSchema = z.object({
-  name: nameSchema,
+  name: systemNameSchema,
   accepting_orders: z.boolean(),
   notifications_enabled: z.boolean(),
   notification_origin: originSchema,
@@ -500,7 +343,7 @@ export const siteConfigurationSchema = z.object({
 });
 
 const creationClientIdSchema = z.string()
-  .refine(value => siteClientIdSchema.safeParse(value).success, {
+  .refine(value => siteClientIdPattern.test(value), {
     message: "网站 ID 须为 3–64 位英文字母、数字、点、下划线或连字符，并以字母或数字开头。",
   })
   .refine(value => !["default", "new", "defaults", "overview"].includes(value.toLowerCase()), {
@@ -547,6 +390,9 @@ export interface SiteSnapshot {
   readonly configuration: SiteConfiguration;
   readonly secrets: { readonly api_secret: boolean; readonly webhook_secret: boolean };
   readonly webhookKeyId: string | null;
+  readonly apiKeyId: string | null;
+  readonly apiPreviousExpiresAt: number | null;
+  readonly webhookPreviousExpiresAt: number | null;
   readonly createdAt: number;
   readonly updatedAt: number;
   readonly deletedAt: number | null;

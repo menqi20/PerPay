@@ -6,6 +6,9 @@ import { parseEnv } from "node:util";
 import { createApp } from "../src/http/app.ts";
 import { LedgerStore } from "../src/ledger/store.ts";
 import { ReconciliationStore } from "../src/reconciliation/store.ts";
+import { SiteWebhookProcessor } from "../src/notifications/site-processor.ts";
+import { WebhookStore } from "../src/notifications/store.ts";
+import { AdminTokens } from "../src/identity/admin-tokens.ts";
 import { signEpayV1, signEpayV2, verifyEpayV1, verifyEpayV2, type EpayProtocol } from "../src/epay/protocol.ts";
 import type { EpayCredentials } from "../src/epay/model.ts";
 import type { OrderProjection } from "../src/orders/model.ts";
@@ -105,34 +108,66 @@ test("epay administration protects credentials and enforces configuration versio
   } finally { f.close(); }
 });
 
-test("admin changes EasyPay PID only for websites without orders", async () => {
+test("both EasyPay versions keep the original price in lookup and notification after a shared-account decrease", async () => {
   const f = await fixture();
   try {
-    const path = "/api/admin/v1/sites/" + f.second.site.clientId;
-    const current = f.epay.get(f.second.site.clientId);
-    const target = String(Number(current.pid) + 500000);
-    const body = JSON.stringify({ revision: current.revision, pid: target });
-    assert.equal((await f.app.request(path + "/epay/actions/change-pid", { method: "POST", headers: f.headers, body })).status, 200);
-    const replay = await f.app.request(path + "/epay/actions/change-pid", { method: "POST", headers: f.headers, body });
-    assert.equal(replay.status, 409);
-    const updated = f.epay.get(f.second.site.clientId);
-    assert.equal(updated.pid, target);
-    assert.equal(updated.revision, current.revision + 1);
-    const oldCredentials = await f.create("epay_v1", "PID-OLD-1", { ...f.second.credentials, pid: current.pid });
-    assert.equal((await oldCredentials.json() as { code: number }).code, -1);
-    const credentials = f.epay.credential(target)!;
-    const created = await f.create("epay_v1", "PID-NEW-1", credentials);
-    assert.equal(created.status, 200);
-    assert.equal((await created.json() as { code: number }).code, 1);
-    const afterOrder = f.epay.get(f.second.site.clientId);
-    const blocked = await f.app.request(path + "/epay/actions/change-pid", {
-      method: "POST", headers: f.headers, body: JSON.stringify({ revision: afterOrder.revision, pid: String(Number(target) + 1) }),
+    const { site, credentials } = f.first;
+    const configuration = structuredClone(site.configuration);
+    configuration.policy.orders = { ...configuration.policy.orders, amount_offset_mode: "DECREASE",
+      amount_offset_maximum_cents: 5, allow_zero_amount_offset: false };
+    f.sites.update(site.clientId, { revision: site.revision, configuration }, audit);
+    const webhooks = new WebhookStore(f.database);
+    const portal = createApp({ ...f, webhookStore: webhooks, startedAt: new Date(), clock: f.now });
+    const delegated = new AdminTokens(f.database, f.now).create({ name: "核对", scopes: ["read"],
+      expires_at: f.now() + 60_000 }, audit)!;
+    const sent: string[] = [];
+    const processor = new SiteWebhookProcessor({ sites: f.sites, epay: f.epay, webhooks, clock: f.now,
+      transport: () => ({
+        async post() { throw new Error("expected an EasyPay GET"); },
+        async get(input) {
+          input.beforeSend?.();
+          sent.push(input.targetUrl);
+          const body = Buffer.from("success");
+          return { body, status: 200, contentType: "text/plain", contentEncoding: null,
+            responseFingerprint: createHash("sha256").update(body).digest("hex"),
+            resolvedAddressesFingerprint: "f".repeat(64), connectedAddress: "192.0.2.1" };
+        },
+      }),
     });
-    assert.equal(blocked.status, 409);
-    const error = await blocked.json() as { error: { code: string; message: string } };
-    assert.equal(error.error.code, "epay_pid_change_blocked");
-    assert.match(error.error.message, /已有订单数据/);
-    assert.equal(f.epay.get(f.second.site.clientId).pid, target);
+    for (const protocol of ["epay_v1", "epay_v2"] as const) {
+      const number = "discount-" + protocol;
+      const created = await f.create(protocol, number, credentials, { money: "80.00" });
+      assert.equal((await created.json() as { code: number }).code, protocol === "epay_v1" ? 1 : 0);
+      const meta = f.epay.findOrder(site.clientId, { outTradeNo: number })!;
+      const order = f.orders.forSite(site.clientId).get(meta.orderId);
+      assert.equal(order.requestedAmountCents, 8000);
+      assert.equal(order.payableAmountCents, protocol === "epay_v1" ? 7999 : 7998);
+      assert.equal(f.orders.adminGet(order.orderId).origin, "EPAY");
+      f.settle(order);
+      const query = protocol === "epay_v1"
+        ? await f.send("/api.php", { act: "order", pid: credentials.pid, key: credentials.v1Key!, trade_no: meta.tradeNo })
+        : await f.send("/api/pay/query", f.parameters(credentials, protocol, { trade_no: meta.tradeNo }));
+      const paid = await query.json() as Record<string, unknown>;
+      assert.equal(paid.status, 1);
+      assert.equal(paid.money, "80.00");
+      const result = await processor.processOne();
+      assert.equal(result.outcome, "ACKNOWLEDGED");
+      const signed = Object.fromEntries(new URL(sent.at(-1)!).searchParams);
+      assert.equal(signed.money, "80.00");
+      assert.equal(signed.out_trade_no, number);
+      assert.ok(protocol === "epay_v1" ? verifyEpayV1(signed, credentials.v1Key!)
+        : verifyEpayV2(signed, credentials.platformPublicKey!));
+      const url = "/api/admin/v1/webhooks/deliveries/" + result.deliveryId + "/attempts";
+      const attempts = async (headers: Record<string, string>) => {
+        const response = await portal.request(url, { headers });
+        assert.equal(response.status, 200);
+        return (await response.json() as { data: { request_url: string | null }[] }).data;
+      };
+      assert.equal((await attempts(f.headers))[0]!.request_url, sent.at(-1));
+      assert.equal((await attempts({ authorization: "Bearer " + delegated.token }))[0]!.request_url, null);
+    }
+    assert.equal(sent.length, 2);
+    assert.equal(f.database.read(db => db.prepare("SELECT count(*) n FROM native_event_log").get()!.n), 0n);
     assert.equal(f.database.integrityCheck().ok, true);
   } finally { f.close(); }
 });
@@ -439,6 +474,52 @@ test("V2 order lists filter payment status before applying offset and limit", as
     assert.deepEqual(open.data.map(order => [order.out_trade_no, order.status]), [["status-first-open", 0]]);
     assert.deepEqual((await query("1", "1")).data, []);
     assert.equal((await query("2", "0")).code, -1);
+  } finally { f.close(); }
+});
+
+test("EasyPay expires only the requested site's page and rolls back a partial expiry", async () => {
+  const f = await fixture();
+  try {
+    for (const name of ["oldest", "middle", "latest"]) {
+      const result = await (await f.create("epay_v2", name)).json() as { code: number };
+      assert.equal(result.code, 0);
+      f.setNow(f.now() + 1000);
+    }
+    const other = await (await f.create("epay_v1", "other", f.second.credentials)).json() as { code: number };
+    assert.equal(other.code, 1);
+    const page = f.epay.orders(f.first.site.clientId);
+    const foreign = f.epay.orders(f.second.site.clientId)[0]!;
+    const orders = f.orders.forSite(f.first.site.clientId);
+    const request = async () => {
+      const values = f.parameters(f.first.credentials, "epay_v2", { limit: "2" });
+      const body = await (await f.send("/api/merchant/orders", values)).json() as {
+        code: number; data: { out_trade_no: string }[];
+      };
+      assert.ok(verifyEpayV2(body, f.first.credentials.platformPublicKey!));
+      return body;
+    };
+    const expired = () => f.database.read(db => db.prepare(`
+      SELECT merchant_order_no AS number FROM payment_orders WHERE checkout_status = 'EXPIRED'
+      ORDER BY merchant_order_no
+    `).all().map(row => row.number));
+    f.setNow(f.now() + 3_600_000);
+    assert.throws(() => orders.getMany([page[0]!.orderId, foreign.orderId]), { code: "order_not_found" });
+    assert.deepEqual(expired(), []);
+
+    f.database.write(db => db.exec(`
+      CREATE TEMP TRIGGER stop_expiry BEFORE INSERT ON order_events
+      WHEN NEW.event_type = 'CHECKOUT_EXPIRED' AND
+           NEW.order_id = (SELECT order_id FROM payment_orders WHERE merchant_order_no = 'middle')
+      BEGIN SELECT RAISE(IGNORE); END
+    `));
+    assert.equal((await request()).code, -1);
+    assert.deepEqual(expired(), []);
+    f.database.write(db => db.exec("DROP TRIGGER temp.stop_expiry"));
+    const response = await request();
+    assert.equal(response.code, 0);
+    assert.deepEqual(response.data.map(row => row.out_trade_no), ["latest", "middle"]);
+    assert.deepEqual(expired(), ["latest", "middle"]);
+    assert.equal(f.database.integrityCheck().ok, true);
   } finally { f.close(); }
 });
 

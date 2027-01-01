@@ -9,7 +9,10 @@ import { WebhookScheduler } from "../src/notifications/scheduler.ts";
 import { SiteWebhookProcessor } from "../src/notifications/site-processor.ts";
 import { adminWorkItemSummary, ignoreAllAdminWorkItems, restoreAdminWorkItem } from "../src/http/admin-work-items.ts";
 import { WebhookTransportError } from "../src/notifications/transport.ts";
-import { webhookSignature } from "../src/notifications/model.ts";
+import { createApp } from "../src/http/app.ts";
+import { AdminTokens } from "../src/identity/admin-tokens.ts";
+import { HTTP_TEST_ADMIN_PASSWORD } from "./http-fixture.ts";
+import { verifyWebhookSignature, webhookSignature } from "../src/notifications/model.ts";
 import { createOrderRequestSchema } from "../src/orders/model.ts";
 import { countSiteDomainViolations } from "../src/sites/integrity.ts";
 import { createSitePaymentFixture } from "./site-payment-fixture.ts";
@@ -51,7 +54,7 @@ function networkFailure(): never {
 }
 
 describe("website notification processing", () => {
-  it("keeps unmaterialized events after rollback and discovers later arrivals after the queue empties", async () => {
+  it("enqueues deliveries atomically with confirmation and discovers later arrivals after rollback", async () => {
     const f = await createSitePaymentFixture();
     try {
       const site = configure(f, "Pending");
@@ -65,7 +68,7 @@ describe("website notification processing", () => {
           operation(db);
           assert.equal(Number(db.prepare("PRAGMA trusted_schema").get()!.trusted_schema), 0);
           assert.equal(Number(frontier()), 1);
-          assert.throws(nextSite, /outside a transaction/);
+          assert.equal(Number(db.prepare("SELECT count(*) n FROM webhook_deliveries").get()!.n), 1);
           throw new Error("rollback confirmation");
         }),
       });
@@ -78,14 +81,32 @@ describe("website notification processing", () => {
       assert.equal(nextSite(), site.clientId);
       f.database.write(db => db.exec(`CREATE TEMP TRIGGER fail_queue_insert
         AFTER INSERT ON webhook_deliveries BEGIN SELECT RAISE(ABORT, 'test rollback'); END`));
-      assert.throws(() => webhooks.materialize(1, f.now()), /test rollback/);
+      const count = () => f.database.read(db => Number(db.prepare("SELECT COUNT(*) n FROM outbox_events").get()!.n));
+      assert.throws(() => createEvent(f, site.clientId, "https://pending.example.com/notify"), /test rollback/);
+      assert.equal(count(), 1, "failed queue insert rolls back the money event too");
+      assert.equal(webhooks.counts().pending, 1);
       f.database.write(db => db.exec("DROP TRIGGER fail_queue_insert"));
-      assert.equal(webhooks.materialize(1, f.now()), 1);
-      assert.equal(webhooks.materialize(1, f.now()), 0);
+      f.setNow(f.now() + 3_000);
       createEvent(f, site.clientId, "https://pending.example.com/notify");
-      assert.equal(webhooks.materialize(1, f.now()), 1);
-      assert.equal(webhooks.materialize(1, f.now()), 0);
       assert.equal(webhooks.counts().pending, 2);
+
+      const leases = [0, 1].map(offset => webhooks.claimNext({
+        clientId: site.clientId, siteRevision: site.revision, now: f.now() + offset,
+        leaseMilliseconds: 1000, maximumAttempts: 3,
+      }));
+      const rows = () => leases.map(lease => webhooks.delivery(lease!.delivery.deliveryId));
+      assert.ok(leases[0] && leases[1]);
+      const leased = rows();
+      f.database.write(db => db.exec(`CREATE TEMP TRIGGER skip_last_recovery
+        BEFORE UPDATE OF status ON webhook_deliveries
+        WHEN NEW.status = 'RETRY_WAIT' AND OLD.lease_expires_at = (SELECT MAX(lease_expires_at) FROM webhook_deliveries)
+        BEGIN SELECT RAISE(IGNORE); END`));
+      assert.throws(() => webhooks.recoverExpired(f.now() + 1001), /webhook expired delivery recovery/);
+      assert.deepEqual(rows(), leased);
+      f.database.write(db => db.exec("DROP TRIGGER skip_last_recovery"));
+      assert.equal(webhooks.recoverExpired(f.now() + 1001), 2);
+      assert.deepEqual(rows().map(row => row?.attempts[0]?.outcome), ["OUTCOME_UNKNOWN", "OUTCOME_UNKNOWN"]);
+      assert.equal(f.database.integrityCheck().ok, true);
     } finally { f.close(); }
   });
 
@@ -96,15 +117,11 @@ describe("website notification processing", () => {
     const processor = new SiteWebhookProcessor({
       sites: f.sites, webhooks, clock: f.now,
       transport: () => ({
-        async post(input) {
+        async post() {
           if (failDelivery) {
             throw new WebhookTransportError({ code: "target_address_forbidden", message: "controlled terminal failure", retryable: false });
           }
-          const body = Buffer.from(JSON.stringify({
-            schema: "perpay:webhook-ack:v1", ack: true,
-            event_id: input.headers["x-perpay-webhook-event-id"],
-            delivery_id: input.headers["x-perpay-webhook-delivery-id"],
-          }));
+          const body = Buffer.from(JSON.stringify({ ack: true }));
           return {
             status: 200, contentType: "application/json", contentEncoding: null, body,
             responseFingerprint: createHash("sha256").update(body).digest("hex"),
@@ -155,6 +172,48 @@ describe("website notification processing", () => {
     }
   });
 
+  it("allows an operate token to retry a waiting delivery and records its own audit identity", async () => {
+    const f = await createSitePaymentFixture();
+    try {
+      const site = configure(f, "Retry");
+      createEvent(f, site.clientId, "https://retry.example.com/notify");
+      const webhooks = new WebhookStore(f.database);
+      const processor = new SiteWebhookProcessor({
+        sites: f.sites, webhooks, clock: f.now,
+        transport: () => ({ async post() { return networkFailure(); } }),
+      });
+      const first = await processor.processOne();
+      assert.equal(first.status, "RETRY_WAIT");
+      const deliveryId = first.deliveryId!;
+      assert.throws(() => processor.retryDelivery({ deliveryId, actorId: "token:invalid" }), /webhook actor ID/);
+
+      const pending: Promise<unknown>[] = [];
+      const app = createApp({
+        ...f, startedAt: new Date(), clock: f.now, webhookStore: webhooks,
+        retryWebhookDelivery(input) {
+          const retry = processor.retryDelivery(input);
+          pending.push(retry.execute());
+          return retry.delivery;
+        },
+      });
+      const issue = (scope: "read" | "operate") => new AdminTokens(f.database, f.now).create({
+        name: scope, scopes: [scope], expires_at: f.now() + 60_000,
+      }, audit)!;
+      const retry = (token: string) => app.request(`/api/admin/v1/webhooks/deliveries/${deliveryId}/actions/retry`, {
+        method: "POST", headers: { authorization: "Bearer " + token, "content-type": "application/json" }, body: "{}",
+      });
+      assert.equal((await retry(issue("read").token)).status, 403);
+      const operator = issue("operate");
+      assert.equal((await retry(operator.token)).status, 202);
+      await Promise.all(pending);
+      assert.equal(webhooks.delivery(deliveryId)!.delivery.attemptCount, 2);
+      const actors = f.database.read(db => db.prepare(
+        "SELECT actor_id FROM audit_events WHERE subject_id=? AND action='webhook.delivery_retried'",
+      ).all(deliveryId).map(row => row.actor_id));
+      assert.deepEqual(actors, ["token:" + operator.record.token_id]);
+    } finally { f.close(); }
+  });
+
   it("retries an initial HTTP 401 only after backoff and acknowledges the same delivery on its second attempt", async () => {
     const f = await createSitePaymentFixture();
     try {
@@ -169,9 +228,7 @@ describe("website notification processing", () => {
             const deliveryId = input.headers["x-perpay-webhook-delivery-id"]!;
             const eventId = input.headers["x-perpay-webhook-event-id"]!;
             sent.push({ deliveryId, eventId, attempt: Number(input.headers["x-perpay-webhook-attempt"]) });
-            const body = Buffer.from(sent.length === 1 ? "receiver credentials unavailable" : JSON.stringify({
-              schema: "perpay:webhook-ack:v1", ack: true, event_id: eventId, delivery_id: deliveryId,
-            }));
+            const body = Buffer.from(sent.length === 1 ? "receiver credentials unavailable" : JSON.stringify({ ack: true }));
             return {
               status: sent.length === 1 ? 401 : 200,
               contentType: "application/json", contentEncoding: null, body,
@@ -221,7 +278,7 @@ describe("website notification processing", () => {
     try {
       const a = configure(f, "A"), b = configure(f, "B");
       createEvent(f, a.clientId, "https://a.example.com/notify");
-      const webhooks = new WebhookStore(f.database); webhooks.materialize(10, f.now(), a.clientId);
+      const webhooks = new WebhookStore(f.database);
       const claim = webhooks.claimNext({ clientId: a.clientId, siteRevision: a.revision, now: f.now(), maximumAttempts: 3, leaseMilliseconds: 30000 });
       assert.ok(claim);
       const otherKey = f.database.read(db => Number(db.prepare("SELECT key_version FROM webhook_signing_keys WHERE client_id = ? AND retired_at IS NULL").get(b.clientId)?.key_version));
@@ -247,6 +304,14 @@ describe("website notification processing", () => {
       createEvent(f, a.clientId, "https://a.example.com/notify");
       createEvent(f, a.clientId, "https://a.example.com/notify");
       createEvent(f, b.clientId, "https://b.example.com/notify");
+      const [first, last] = a.clientId < b.clientId ? [a.clientId, b.clientId] : [b.clientId, a.clientId];
+      const next = (after: string | null, ...busy: string[]) => f.sites.nextNotificationSite(after, f.now(), new Set(busy));
+      assert.equal(next(null), first);
+      assert.equal(next(first), last);
+      assert.equal(next(last), first);
+      assert.equal(next(first, last), first);
+      assert.equal(next(last, first), last);
+      assert.equal(next(first, last, first), null);
       const secrets = new Map([[a.clientId, a.secret], [b.clientId, b.secret]]);
       const requests: string[] = [];
       const webhooks = new WebhookStore(f.database);
@@ -254,7 +319,7 @@ describe("website notification processing", () => {
         async post(input) {
           requests.push(clientId);
           assert.equal(new URL(input.targetUrl).origin, origin);
-          assert.equal(input.headers["x-perpay-webhook-signature"], webhookSignature({ secret: secrets.get(clientId)!, keyId: input.headers["x-perpay-webhook-key-id"]!, timestamp: Number(input.headers["x-perpay-webhook-timestamp"]), deliveryId: input.headers["x-perpay-webhook-delivery-id"]!, eventId: input.headers["x-perpay-webhook-event-id"]!, attemptNumber: Number(input.headers["x-perpay-webhook-attempt"]), body: input.body }));
+          assert.equal(input.headers["x-perpay-webhook-signature"], webhookSignature({ secret: secrets.get(clientId)!, siteId: input.headers["x-perpay-webhook-site-id"]!, timestamp: Number(input.headers["x-perpay-webhook-timestamp"]), deliveryId: input.headers["x-perpay-webhook-delivery-id"]!, eventId: input.headers["x-perpay-webhook-event-id"]!, attemptNumber: Number(input.headers["x-perpay-webhook-attempt"]), body: input.body }));
           return networkFailure();
         },
       }) });
@@ -286,19 +351,28 @@ describe("website notification processing", () => {
     try {
       const a = configure(f, "A"); createEvent(f, a.clientId, "https://a.example.com/notify");
       f.sites.update(a.clientId, { revision: a.revision, configuration: { ...a.configuration, notifications_enabled: false } }, audit, f.now());
+      const webhooks = new WebhookStore(f.database);
+      const before = webhooks.detailedCounts();
+      assert.equal(before.queued, 1);
+      assert.equal(webhooks.counts({ activePendingOnly: true }).pending, 0);
+      assert.deepEqual(webhooks.detailedCounts(), before);
       let calls = 0;
-      const processor = new SiteWebhookProcessor({ sites: f.sites, webhooks: new WebhookStore(f.database), clock: f.now, transport: () => ({ async post() { calls++; return networkFailure(); } }) });
+      const processor = new SiteWebhookProcessor({ sites: f.sites, webhooks, clock: f.now, transport: () => ({ async post() { calls++; return networkFailure(); } }) });
       assert.equal((await processor.processOne()).processed, false); assert.equal(calls, 0);
       const current = f.sites.get(a.clientId)!;
       f.sites.update(a.clientId, { revision: current.revision, configuration: { ...current.configuration, notifications_enabled: true } }, audit, f.now());
-      assert.equal((await processor.processOne()).processed, true); assert.equal(calls, 1);
+      assert.deepEqual(webhooks.detailedCounts({ activePendingOnly: true }), before);
+      assert.equal((await processor.processOne()).processed, true);
+      assert.equal(calls, 1);
+      assert.equal(webhooks.detailedCounts().retryWait, 1);
+      assert.deepEqual(webhooks.detailedCounts({ activePendingOnly: true }), webhooks.detailedCounts());
     } finally { f.close(); }
   });
   it("does not claim with a stale website configuration or mismatched signing fingerprint", async () => {
     const f = await createSitePaymentFixture();
     try {
       const a = configure(f, "A"); createEvent(f, a.clientId, "https://a.example.com/notify");
-      const webhooks = new WebhookStore(f.database); webhooks.materialize(10, f.now(), a.clientId);
+      const webhooks = new WebhookStore(f.database);
       assert.equal(webhooks.claimNext({ clientId: a.clientId, siteRevision: a.revision - 1, now: f.now(), leaseMilliseconds: 30000, maximumAttempts: 12 }), null);
       assert.equal(webhooks.claimNext({ clientId: a.clientId, siteRevision: a.revision, secretFingerprint: "0".repeat(64), now: f.now(), leaseMilliseconds: 30000, maximumAttempts: 12 }), null);
       assert.equal(f.database.read(c => c.prepare("SELECT count(*) AS total FROM webhook_attempts").get()?.total), 0n);
@@ -312,7 +386,7 @@ describe("website notification processing", () => {
       const webhooks = new WebhookStore(f.database);
       const processor = new SiteWebhookProcessor({ sites: f.sites, webhooks, clock: f.now, transport: () => ({
         async post(input) {
-          sent.push(input.headers["x-perpay-webhook-key-id"]!);
+          sent.push(input.headers["x-perpay-webhook-signature"]!);
           if (!rotated) {
             f.sites.rotateSecret(a.clientId, "webhook_secret", a.revision, audit, f.now());
             rotated = true;
@@ -323,7 +397,7 @@ describe("website notification processing", () => {
       await processor.processOne();
       f.setNow(f.now() + 10000);
       await processor.processOne();
-      assert.equal(sent.length, 2); assert.notEqual(sent[0], sent[1]);
+      assert.equal(sent.length, 2); assert.equal(sent[0]!.split(",").length, 1); assert.equal(sent[1]!.split(",").length, 2);
       const attempts = f.database.read(c => c.prepare("SELECT key_version FROM webhook_attempts ORDER BY attempt_number").all());
       assert.deepEqual(attempts.map(row => row.key_version), [1n, 2n]);
       assert.equal(f.database.read(countSiteDomainViolations), 0);
@@ -336,7 +410,7 @@ describe("website notification processing", () => {
       createEvent(f, a.clientId, "https://a.example.com/notify");
       createEvent(f, b.clientId, "https://b.example.com/notify");
       const webhooks = new WebhookStore(f.database);
-      webhooks.materialize(10, f.now(), a.clientId); webhooks.materialize(10, f.now(), b.clientId);
+
       const claimed = webhooks.claimNext({ clientId: b.clientId, siteRevision: b.revision, now: f.now(), leaseMilliseconds: 30000, maximumAttempts: 10 });
       assert.ok(claimed);
       webhooks.completeAttempt({ deliveryId: claimed.delivery.deliveryId, attemptId: claimed.attempt.attemptId, leaseToken: claimed.attempt.leaseToken, outcome: "RETRYABLE_FAILURE", now: f.now(), maximumAttempts: 10, retryBaseMilliseconds: 1000, retryMaximumMilliseconds: 1000, errorCode: "transport_network" });
@@ -352,7 +426,7 @@ describe("website notification processing", () => {
       const a = configure(f, "A"), b = configure(f, "B");
       createEvent(f, a.clientId, "https://a.example.com/notify");
       const webhooks = new WebhookStore(f.database);
-      webhooks.materialize(10, f.now(), a.clientId);
+
       const claimed = webhooks.claimNext({ clientId: a.clientId, siteRevision: a.revision, now: f.now(), leaseMilliseconds: 30000, maximumAttempts: 1 });
       assert.ok(claimed);
       webhooks.completeAttempt({ deliveryId: claimed.delivery.deliveryId, attemptId: claimed.attempt.attemptId, leaseToken: claimed.attempt.leaseToken, outcome: "PERMANENT_FAILURE", now: f.now(), maximumAttempts: 1, retryBaseMilliseconds: 1000, retryMaximumMilliseconds: 1000, errorCode: "transport_network" });
@@ -366,10 +440,28 @@ describe("website notification processing", () => {
       assert.equal(result.replayed, false);
       f.sites.update(a.clientId, { revision: restored.revision, configuration: { ...a.configuration, notifications_enabled: false } }, audit, f.now());
       assert.equal(webhooks.replay(request).replayed, true);
+
+      const match = f.database.read(db => db.prepare(
+        "SELECT payment_match_id FROM payment_matches WHERE order_id = ? AND status = 'SETTLED'",
+      ).get(claimed.event.orderId));
+      assert.ok(match);
+      new ReconciliationStore(f.database).reverseSettlement({
+        financialOperationId: randomUUID(), paymentMatchId: String(match.payment_match_id),
+        actorId: "admin", reason: "撤销认款", now: f.now() + 1,
+      });
+      const history = () => webhooks.listDeliveriesForOrder({ orderId: claimed.event.orderId, limit: 10 });
+      const before = history();
+      const receipt = webhooks.replay(request);
+      assert.equal(receipt.replayed, true);
+      assert.equal(receipt.delivery.deliveryId, result.delivery.deliveryId);
+      assert.throws(() => webhooks.replay({ ...request, redeliveryId: randomUUID() }),
+        { code: "webhook_payment_confirmation_revoked" });
+      assert.deepEqual(history(), before);
+      assert.equal(webhooks.isPaymentConfirmationActive(claimed.event.eventId), false);
     } finally { f.close(); }
   });
 
-  it("refuses manual retry when a native website's signing secret is missing instead of signing with an empty secret", async (t) => {
+  it("refuses manual retry when a native website's signing secret is missing instead of signing with an empty secret", async () => {
     const f = await createSitePaymentFixture();
     try {
       const site = configure(f, "MissingSecret");
@@ -390,7 +482,15 @@ describe("website notification processing", () => {
       assert.ok(waiting);
       assert.equal(postCalls, 1);
 
-      t.mock.method(f.sites, "notificationSecret", () => null);
+      // Simulate a missing encrypted secret while the delivery and signing key still exist.
+      f.database.write(db => {
+        db.exec("DROP TRIGGER site_secrets_no_delete");
+        const removed = db.prepare("DELETE FROM site_secrets WHERE client_id = ? AND secret_name = 'webhook_secret'")
+          .run(site.clientId);
+        assert.equal(Number(removed.changes), 1);
+      });
+      assert.equal(f.sites.notificationSecret(site.clientId), null);
+      assert.equal(f.sites.get(site.clientId)?.webhookKeyId, site.webhookKeyId);
       assert.throws(
         () => processor.retryDelivery({ deliveryId: waiting.delivery.deliveryId, actorId: "admin" }),
         { code: "webhook_signing_key_unavailable" },
@@ -463,4 +563,171 @@ describe("website notification processing", () => {
     } finally { f.close(); }
   });
 
+});
+
+function syntheticAck(value = '{"ack":true}') {
+  const body = Buffer.from(value);
+  return { status: 200, contentType: "application/json", contentEncoding: null, body,
+    responseFingerprint: createHash("sha256").update(body).digest("hex"),
+    resolvedAddressesFingerprint: "a".repeat(64), connectedAddress: "8.8.8.8" };
+}
+
+describe("webhook diagnostics and parallel dispatch", () => {
+  it("tests a paused site with the current key only and records no business events", async () => {
+    const f = await createSitePaymentFixture();
+    try {
+      const site = configure(f, "Probe");
+      const paused = f.sites.update(site.clientId, { revision: site.revision,
+        configuration: { ...site.configuration, accepting_orders: false } }, audit, f.now());
+      const rotation = f.sites.rotateSecret(site.clientId, "webhook_secret", paused.revision, audit, f.now());
+      const seen: string[] = [];
+      let mode: "ok" | "ack" | "tls_verification_failed" | "dns_failed" = "ok";
+      const processor = new SiteWebhookProcessor({ sites: f.sites, webhooks: new WebhookStore(f.database), clock: f.now,
+        transport: () => ({ async post(input) {
+          input.beforeSend?.();
+          const h = input.headers;
+          const event = JSON.parse(input.body.toString());
+          assert.equal(event.event_type, "WEBHOOK_TEST");
+          assert.deepEqual(Object.keys(event).sort(), ["event_id", "event_type", "occurred_at_ms", "schema", "site_id"]);
+          const signed = {
+            siteId: site.clientId, timestamp: Number(h["x-perpay-webhook-timestamp"]),
+            deliveryId: h["x-perpay-webhook-delivery-id"]!, eventId: event.event_id, attemptNumber: 1,
+            body: input.body, signature: h["x-perpay-webhook-signature"]!,
+          };
+          assert.equal(verifyWebhookSignature({ ...signed, secrets: [rotation.secret] }, Math.floor(f.now() / 1000)), true);
+          assert.equal(verifyWebhookSignature({ ...signed, secrets: [site.secret] }, Math.floor(f.now() / 1000)), false);
+          seen.push(event.event_id);
+          if (mode === "tls_verification_failed" || mode === "dns_failed") {
+            throw new WebhookTransportError({ code: mode, message: "simulated failure", retryable: true });
+          }
+          return syntheticAck(mode === "ok" ? '{"ack":true}' : '{"ack":true,"ack":true}');
+        } }),
+      });
+      const app = createApp({ ...f, startedAt: new Date(), testSiteWebhook: input => processor.testWebhook(input) });
+      const session = await f.identity.login(HTTP_TEST_ADMIN_PASSWORD);
+      const headers = { origin: f.config.publicOrigin, "content-type": "application/json", "x-csrf-token": session.csrfToken,
+        cookie: `perpay_session=${session.sessionToken}; perpay_csrf=${session.csrfToken}` };
+      const request = (url = "https://probe.example.com/notify?private=hidden", revision = rotation.site.revision) =>
+        app.request(`/api/admin/v1/sites/${site.clientId}/webhooks/actions/test`, {
+          method: "POST", headers, body: JSON.stringify({ revision, notify_url: url }),
+        });
+      assert.equal((await request(undefined, paused.revision)).status, 409);
+      for (const url of ["http://probe.example.com/", "https://probe.example.com/#x", "https://another.example.com/"]) {
+        assert.equal((await request(url)).status, 422);
+      }
+      assert.equal(seen.length, 0);
+      for (const [scenario, dns, tls, status, error] of [
+        ["ok", "ok", "ok", 200, null], ["ack", "ok", "ok", 200, "ack_json_invalid"],
+        ["dns_failed", "failed", "unknown", null, "dns_failed"],
+        ["tls_verification_failed", "ok", "failed", null, "tls_verification_failed"],
+      ] as const) {
+        mode = scenario;
+        const response = await request();
+        assert.equal(response.status, 200);
+        const { data } = await response.json() as { data: Record<string, unknown> };
+        assert.equal(data.event_id, seen.at(-1));
+        assert.equal(data.acknowledged, !error);
+        assert.equal(data.http_status, status);
+        assert.equal(data.dns, dns);
+        assert.equal(data.tls, tls);
+        assert.equal(data.error_code, error);
+        assert.doesNotMatch(JSON.stringify(data), /hidden|pp_wh_/);
+      }
+      assert.equal(new Set(seen).size, 4);
+      f.database.read(db => {
+        for (const table of ["payment_orders", "outbox_events", "native_event_log", "webhook_deliveries", "webhook_attempts"]) {
+          assert.equal(db.prepare("SELECT count(*) AS n FROM " + table).get()!.n, 0n);
+        }
+        const rows = db.prepare("SELECT details_json FROM audit_events WHERE action='site.webhook_tested'").all();
+        assert.equal(rows.length, 4);
+        assert.doesNotMatch(JSON.stringify(rows), /hidden|pp_wh_/);
+      });
+    } finally { f.close(); }
+  });
+
+  it("keeps eight global slots, only one per site, and refills while a slow destination is blocked", async () => {
+    const f = await createSitePaymentFixture();
+    const slow = Promise.withResolvers<void>();
+    const all = Promise.withResolvers<void>();
+    const normalDone = Promise.withResolvers<void>();
+    let dispatchedLate = false;
+    let scheduler: WebhookScheduler | undefined;
+    try {
+      const sites = Array.from({ length: 10 }, (_, i) => configure(f, "slot" + i));
+      for (const site of sites) createEvent(f, site.clientId, site.configuration.notification_origin + "/notify");
+      const late = configure(f, "Later");
+      const webhooks = new WebhookStore(f.database);
+      const busy = new Set<string>();
+      let firstId = "", peak = 0, delivered = 0;
+      const processor = new SiteWebhookProcessor({ sites: f.sites, webhooks, clock: f.now,
+        transport: siteId => ({ async post() {
+          firstId ||= siteId;
+          assert.equal(busy.has(siteId), false);
+          busy.add(siteId);
+          peak = Math.max(peak, busy.size);
+          await all.promise;
+          if (siteId === firstId) await slow.promise;
+          if (siteId === late.clientId) dispatchedLate = true;
+          if (++delivered === 9) normalDone.resolve();
+          busy.delete(siteId);
+          return syntheticAck();
+        } }),
+      });
+      // Exhaust the first trigger's entire budget while one site is still in flight.
+      scheduler = new WebhookScheduler({ service: processor, store: webhooks, clock: f.now,
+        maximumDeliveriesPerRun: sites.length });
+      const run = scheduler.trigger();
+      assert.equal(peak, 8);
+      const diagnostic = (id: string) => processor.testWebhook({ siteId: id, revision: f.sites.get(id)!.revision,
+        notifyUrl: f.sites.get(id)!.configuration.notification_origin + "/test", signal: AbortSignal.timeout(2000) });
+      await assert.rejects(diagnostic(late.clientId), { code: "webhook_unavailable" });
+      all.resolve();
+      await normalDone.promise;
+      assert.equal(busy.size, 1);
+      await assert.rejects(diagnostic(firstId), { code: "webhook_unavailable" });
+      await new Promise(resolve => setImmediate(resolve));
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok(scheduler.health().lastSuccessAt);
+      createEvent(f, firstId, f.sites.get(firstId)!.configuration.notification_origin + "/notify");
+      createEvent(f, late.clientId, late.configuration.notification_origin + "/notify");
+      const lateRun = await scheduler.trigger("new_event");
+      assert.equal(lateRun.acknowledged, 1);
+      assert.equal(dispatchedLate, true);
+      assert.equal(delivered, 10);
+      slow.resolve();
+      assert.equal((await run).acknowledged, 10);
+      assert.equal((await scheduler.trigger()).acknowledged, 1);
+      assert.equal(peak, 8);
+      assert.equal(webhooks.counts().pending, 0);
+      assert.equal(f.database.integrityCheck().ok, true);
+    } finally {
+      all.resolve();
+      slow.resolve();
+      await scheduler?.stop();
+      f.close();
+    }
+  });
+
+  it("cancels a dual signature if its previous key is revoked during DNS resolution", async () => {
+    const f = await createSitePaymentFixture();
+    try {
+      const site = configure(f, "Revoked");
+      const rotated = f.sites.rotateSecret(site.clientId, "webhook_secret", site.revision, audit, f.now());
+      createEvent(f, site.clientId, "https://revoked.example.com/notify");
+      const webhooks = new WebhookStore(f.database);
+      const signatures: number[] = [];
+      const processor = new SiteWebhookProcessor({ sites: f.sites, webhooks, clock: f.now,
+        transport: () => ({ async post(input) {
+          signatures.push(input.headers["x-perpay-webhook-signature"]!.split(",").length);
+          if (signatures.length === 1) f.sites.revokePrevious(site.clientId, "webhook_secret", rotated.site.revision, audit, f.now());
+          input.beforeSend?.();
+          return syntheticAck();
+        } }),
+      });
+      assert.equal((await processor.processOne()).errorCode, "transport_cancelled_before_send");
+      assert.equal((await processor.processOne()).outcome, "ACKNOWLEDGED");
+      assert.deepEqual(signatures, [2, 1]);
+      assert.equal(f.database.integrityCheck().ok, true);
+    } finally { f.close(); }
+  });
 });

@@ -1,13 +1,16 @@
 import type { DatabaseSync } from "node:sqlite";
 
 import type { AppDatabase } from "../database/database.ts";
-import { ALIPAY_ACCOUNT_GENERATION_PREFIX } from "../alipay-accounts/model.ts";
-import { paymentGroupSql, siblingProviderAccountKeysSql } from "../reconciliation/payment-identity.ts";
+import { lastStatement } from "../database/statement.ts";
+import { paymentGrouping, siblingProviderAccountKeysSql } from "../reconciliation/payment-identity.ts";
 import { listCreatedDates, listKeyset, listSearch } from "../database/list-query.ts";
-import { providerEndpoint, type ProviderEnvironment } from "../settings/model.ts";
+import {
+  ALIPAY_ACCOUNT_GENERATION_PREFIX, providerEndpoint, type ProviderEnvironment,
+} from "../infrastructure/alipay/identity.ts";
 import { CreatedDateError } from "../shared/created-dates.ts";
 import { ListQueryError, normalizeKeyword } from "../shared/list-query.ts";
 import {
+  LEDGER_ENTRY_STATES,
   parseAmountCents,
   parseDirection,
   parseOccurredAtWithPrecision,
@@ -141,9 +144,6 @@ export interface AdminLedgerPage {
 
 export type AdminLedgerDatabase = Pick<AppDatabase, "read">;
 
-const STATES: readonly LedgerEntryState[] = [
-  "UNALLOCATED", "CANDIDATE", "ALLOCATED", "CONFLICT", "ISOLATED", "IGNORED",
-];
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const FACT_KEYS = [
   "amount_cents", "occurred_at", "occurred_at_precision_milliseconds",
@@ -199,6 +199,20 @@ interface GroupRow {
   conflicts_json: string;
 }
 
+function groupsByAccount(query: AdminLedgerQuery) {
+  return query.environment === null || query.alipayAccountId !== undefined;
+}
+
+export function validLedgerPosition(query: AdminLedgerQuery, value: unknown, key: unknown): boolean {
+  const nullable = (query.sortBy ?? "occurred_at") !== "occurred_at";
+  return (value === null ? nullable : typeof value === "number" && Number.isSafeInteger(value) && value >= 0)
+    && typeof key === "string" && key.length > 0 && key.length <= (groupsByAccount(query) ? 2048 : 256)
+    && !key.includes("\0") && key.isWellFormed();
+}
+
+const pageStatement = lastStatement();
+const detailStatement = lastStatement();
+
 /** One SELECT captures the source facts, decisions and conflicts in one read snapshot. */
 export function readAdminLedgerPage(
   database: AdminLedgerDatabase,
@@ -208,8 +222,8 @@ export function readAdminLedgerPage(
   const { limit, sortBy, includeDuplicateVariants } = normalized;
   const rows = database.read(db => {
     if (includeDuplicateVariants) registerDuplicateFacts(db);
-    const statement = groupedQuery(db, normalized, limit + 1, query.environment === null || query.alipayAccountId !== undefined);
-    return db.prepare(statement.sql).all(...statement.parameters);
+    const { sql, parameters } = groupedQuery(db, normalized, limit + 1, groupsByAccount(query));
+    return pageStatement(db, sql).all(...parameters);
   }) as unknown as GroupRow[];
   const selected = rows.slice(0, limit);
   const last = selected.at(-1);
@@ -235,10 +249,10 @@ export function readAdminLedgerDetail(
   return database.read(db => {
     const statement = groupedQuery(db, {
       endpoint, where: ["entry.ledger_entry_id = ?"], parameters: [ledgerEntryId], order: "desc",
-      sortBy: "occurred_at", cursor: null, includeDuplicateVariants: false, groupWhere: [], groupParameters: [],
+      sortBy: "occurred_at", cursor: null, timeline: false, includeDuplicateVariants: false, groupWhere: [], groupParameters: [],
       includeMatchMetrics: false,
     }, 1, accounts);
-    const row = db.prepare(statement.sql).get(...statement.parameters) as unknown as GroupRow | undefined;
+    const row = detailStatement(db, statement.sql).get(...statement.parameters) as unknown as GroupRow | undefined;
     if (!row) return null;
     const { summary, sources, matches, conflicts } = summarize(row, environment);
     return { ...summary, sources, matches, conflicts };
@@ -253,6 +267,15 @@ function environmentEndpoint(environment: ProviderEnvironment | null): string | 
   return providerEndpoint(environment);
 }
 
+function dateFilter(column: string, from?: string, to?: string) {
+  try {
+    return listCreatedDates(column, from, to);
+  } catch (error) {
+    if (error instanceof CreatedDateError) throw new ListQueryError(error.message);
+    throw error;
+  }
+}
+
 function normalizeQuery(query: AdminLedgerQuery) {
   const endpoint = environmentEndpoint(query.environment);
   const limit = query.limit ?? 20;
@@ -265,9 +288,9 @@ function normalizeQuery(query: AdminLedgerQuery) {
   if (!ADMIN_LEDGER_SORT_FIELDS.includes(sortBy)) throw new ListQueryError("流水排序方式无效");
   const keyword = normalizeKeyword(query.q ?? "");
   const search = listSearch([
-    "entry.ledger_entry_id", "entry.external_provider_event_id", "entry.alipay_order_no",
+    "entry.ledger_entry_id", "entry.external_event_id", "entry.alipay_order_no",
     "entry.merchant_order_no", "entry.other_account", "entry.trans_memo",
-    "entry.provider_account_key", "binding.external_account_id",
+    "entry.provider_account_key", "entry.app_id",
   ], keyword);
   const orderSearch = listSearch([
     "linked_match.payment_match_id", "linked_order.order_id", "linked_order.merchant_order_no", "linked_order.product_name",
@@ -282,20 +305,15 @@ function normalizeQuery(query: AdminLedgerQuery) {
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{2,63}$/.test(query.alipayAccountId)) throw new ListQueryError("收款账号筛选无效");
     where.push("entry.alipay_account_id = ?"); parameters.push(query.alipayAccountId);
   }
-  try {
-    const dates = listCreatedDates("entry.occurred_at", query.occurredFrom, query.occurredTo);
-    if (dates.where) where.push(dates.where);
-    parameters.push(...dates.parameters);
-  } catch (error) {
-    if (error instanceof CreatedDateError) throw new ListQueryError(error.message);
-    throw error;
-  }
+  const occurred = dateFilter("entry.occurred_at", query.occurredFrom, query.occurredTo);
+  if (occurred.where) where.push(occurred.where);
+  parameters.push(...occurred.parameters);
   if (query.direction !== undefined) {
     if (query.direction !== "CREDIT" && query.direction !== "DEBIT") throw new ListQueryError("流水收支方向无效");
     where.push("entry.direction = ?"); parameters.push(query.direction);
   }
   if (query.state !== undefined) {
-    if (!STATES.includes(query.state)) throw new ListQueryError("流水状态无效");
+    if (!LEDGER_ENTRY_STATES.includes(query.state)) throw new ListQueryError("流水状态无效");
     where.push("entry.state = ?"); parameters.push(query.state);
   }
   for (const [value, compare] of [[query.minAmountCents, ">="], [query.maxAmountCents, "<="]] as const) {
@@ -318,34 +336,30 @@ function normalizeQuery(query: AdminLedgerQuery) {
     if (typeof query.hasReversals !== "boolean") throw new ListQueryError("关联撤销历史筛选无效");
     groupWhere.push("COALESCE(match_metrics.reversed_match_count, 0) " + (query.hasReversals ? "> 0" : "= 0"));
   }
-  try {
-    const dates = listCreatedDates("associated_match.created_at", query.associatedFrom, query.associatedTo);
-    if (dates.where) {
-      groupWhere.push(`EXISTS (SELECT 1 FROM members AS associated_member
-        CROSS JOIN payment_matches AS associated_match
-        WHERE associated_member.external_event_id = anchor.external_event_id
-          AND associated_match.ledger_entry_id = associated_member.ledger_entry_id AND ${dates.where})`);
-      groupParameters.push(...dates.parameters);
-    }
-  } catch (error) {
-    if (error instanceof CreatedDateError) throw new ListQueryError(error.message);
-    throw error;
+  const associated = dateFilter("associated_match.created_at", query.associatedFrom, query.associatedTo);
+  if (associated.where) {
+    groupWhere.push(`EXISTS (SELECT 1 FROM members AS associated_member
+      CROSS JOIN payment_matches AS associated_match
+      WHERE associated_member.group_id = anchor.group_id
+        AND associated_match.ledger_entry_id = associated_member.ledger_entry_id AND ${associated.where})`);
+    groupParameters.push(...associated.parameters);
   }
   const cursor = query.cursor ?? null;
   const cursorValue = cursor && ("sort_value" in cursor ? cursor.sort_value : cursor.occurred_at_ms);
-  if (cursor && ((cursorValue !== null && (!Number.isSafeInteger(cursorValue) || cursorValue === undefined || cursorValue < 0)) ||
-    (sortBy === "occurred_at" && cursorValue === null) ||
-    (sortBy !== "occurred_at" && !("sort_value" in cursor)) ||
-    typeof cursor.external_event_id !== "string" || cursor.external_event_id.length < 1 ||
-    cursor.external_event_id.length > (query.environment === null || query.alipayAccountId !== undefined ? 2048 : 256) || cursor.external_event_id.includes("\0") ||
-    !cursor.external_event_id.isWellFormed())) {
+  if (cursor && ((sortBy !== "occurred_at" && !("sort_value" in cursor))
+    || !validLedgerPosition(query, cursorValue, cursor.external_event_id))) {
     throw new ListQueryError("流水分页游标无效");
   }
   const includeDuplicateVariants = !!keyword || query.direction !== undefined || sortBy === "amount_cents" ||
     query.occurredFrom !== undefined || query.minAmountCents !== undefined || query.maxAmountCents !== undefined;
   const includeMatchMetrics = query.associationStatus !== undefined || query.hasReversals !== undefined ||
     sortBy === "associated_at" || sortBy === "handled_at" || sortBy === "event_sequence";
-  return { endpoint, where, parameters, limit, order, sortBy, cursor, includeDuplicateVariants, groupWhere, groupParameters, includeMatchMetrics };
+  // Only the account restriction is constant over a whole source. Association
+  // filters and disputed facts must still be evaluated before paging.
+  const timeline = endpoint === null && sortBy === "occurred_at" && !includeDuplicateVariants &&
+    !groupWhere.length && where.length === (query.alipayAccountId === undefined ? 0 : 1);
+  return { endpoint, where, parameters, limit, order, sortBy, cursor, timeline,
+    includeDuplicateVariants, groupWhere, groupParameters, includeMatchMetrics };
 }
 
 /** Connection-local scalar functions do not change persisted data or the read snapshot. */
@@ -364,6 +378,78 @@ function registerDuplicateFacts(database: DatabaseSync) {
   duplicateFactConnections.add(database);
 }
 
+// Only unfiltered chronological pages (optionally one account) have a
+// per-source index order. Find the first N anchors on each source, then merge.
+// A group beyond that prefix already has N distinct predecessors and cannot
+// enter the page. A later copy must never compete with its original anchor.
+function timelineGroups(
+  source: string,
+  sourceOrder: string,
+  filtered: boolean,
+  order: "asc" | "desc",
+  hasCursor: boolean,
+  limit: number,
+) {
+  const direction = order === "asc" ? "ASC" : "DESC";
+  const key = "json_array(binding.family, binding.provider_endpoint, probe.external_event_id)";
+  const boundary = hasCursor
+    ? `AND (probe.occurred_at, ${key}) ${order === "asc" ? ">" : "<"} (SELECT * FROM page_cursor)`
+    : "";
+  // The first binding of a family has no earlier source to displace it.
+  // Its Nth remaining event bounds every possible page, including later
+  // generations with nothing but duplicate copies. Keep all ties.
+  const cutoff = order === "asc" ? "MIN" : "MAX";
+  const within = order === "asc" ? "<=" : ">=";
+  const edge = order === "asc" ? "9223372036854775807" : "0";
+  // The JSON encoding, including escaped characters, is part of the cursor.
+  // The prefix of the encoded key is constant within one provider binding.
+  return `
+    WITH bindings AS MATERIALIZED (
+      SELECT entry.*,
+             ROW_NUMBER() OVER (PARTITION BY entry.family, entry.provider_endpoint ORDER BY ${sourceOrder}) AS precedence
+        FROM (
+          SELECT identity.provider_account_key, identity.provider_endpoint, identity.bound_at,
+                 generation.created_at AS account_generation_created_at, generation.account_id,
+                 ${source} AS family
+            FROM provider_account_bindings AS identity
+            LEFT JOIN alipay_account_generations AS generation ON generation.provider_account_key = identity.provider_account_key
+           ${filtered ? "WHERE generation.account_id = ?" : ""}
+        ) AS entry
+        LEFT JOIN provider_account_activations AS activation ON activation.provider_account_key = entry.provider_account_key
+    ), ${hasCursor ? "page_cursor AS (VALUES (?, ?))," : ""}
+    horizon AS MATERIALIZED (
+      SELECT COALESCE(${cutoff}((
+        SELECT probe.occurred_at FROM ledger_entries AS probe
+         WHERE probe.provider_account_key = binding.provider_account_key
+           ${boundary}
+         ORDER BY probe.occurred_at ${direction}
+         LIMIT 1 OFFSET ${limit - 1}
+      )), ${edge}) AS stamp
+        FROM bindings AS binding WHERE binding.precedence = 1
+    )
+    SELECT candidate.external_event_id,
+           json_array(binding.family, binding.provider_endpoint, candidate.external_event_id) AS group_id
+      FROM bindings AS binding CROSS JOIN ledger_entries AS candidate
+     WHERE candidate.rowid IN (
+       SELECT probe.rowid
+         FROM ledger_entries AS probe
+        WHERE probe.provider_account_key = binding.provider_account_key
+          AND probe.occurred_at ${within} (SELECT stamp FROM horizon)
+          ${boundary}
+          AND (binding.precedence = 1 OR NOT EXISTS (
+            SELECT 1 FROM ledger_entries AS copy
+              JOIN bindings AS prior ON prior.provider_account_key = copy.provider_account_key
+             WHERE copy.external_event_id = probe.external_event_id
+               AND prior.family IS binding.family AND prior.provider_endpoint = binding.provider_endpoint
+               AND prior.precedence < binding.precedence
+          ))
+        ORDER BY probe.occurred_at ${direction}, json_quote(probe.external_event_id) ${direction}
+        LIMIT ${limit}
+     )
+     ORDER BY candidate.occurred_at ${direction}, group_id ${direction}
+     LIMIT ${limit}`;
+}
+
 function groupedQuery(
   connection: DatabaseSync,
   options: Omit<ReturnType<typeof normalizeQuery>, "limit">,
@@ -372,25 +458,26 @@ function groupedQuery(
 ) {
   const { endpoint, where: predicates, parameters: filterParameters, order, sortBy, cursor,
     includeDuplicateVariants, groupWhere, groupParameters, includeMatchMetrics } = options;
+  const environment = endpoint === null ? "1 = 1" : "entry.provider_endpoint = ?";
+  const bindings = endpoint === null ? [] : [endpoint];
   const conflictSources = accounts ? siblingProviderAccountKeysSql(connection, "entry") : "SELECT entry.provider_account_key";
+  const grouping = accounts ? paymentGrouping(connection) : null;
   const scopedEntries = `account_entries AS NOT MATERIALIZED (
-    SELECT scoped_ledger.ledger_entry_id, scoped_ledger.provider_account_key, scoped_ledger.raw_event_id,
-           ${accounts ? paymentGroupSql(connection) : "scoped_ledger.external_event_id"} AS external_event_id,
-           scoped_ledger.external_event_id AS external_provider_event_id,
+    SELECT scoped_ledger.*, identity.external_account_id AS app_id, identity.provider_endpoint, identity.bound_at,
+           ${grouping?.id ?? "scoped_ledger.external_event_id"} AS group_id,
            ${accounts ? "generation.account_id" : "NULL"} AS alipay_account_id,
            ${accounts ? "account.name" : "NULL"} AS alipay_account_name,
-           ${accounts ? "generation.created_at" : "NULL"} AS account_generation_created_at,
-           scoped_ledger.semantic_fingerprint, scoped_ledger.occurred_at, scoped_ledger.occurred_at_precision_ms, scoped_ledger.amount_cents,
-           scoped_ledger.direction, scoped_ledger.currency, scoped_ledger.alipay_order_no, scoped_ledger.merchant_order_no,
-           scoped_ledger.trans_memo, scoped_ledger.other_account, scoped_ledger.state, scoped_ledger.created_at, scoped_ledger.updated_at
+           ${accounts ? "generation.created_at" : "NULL"} AS account_generation_created_at
       FROM ledger_entries AS scoped_ledger
-      ${accounts ? "LEFT JOIN alipay_account_generations AS generation ON generation.provider_account_key = scoped_ledger.provider_account_key LEFT JOIN alipay_accounts AS account ON account.account_id = generation.account_id JOIN provider_account_bindings AS identity ON identity.provider_account_key = scoped_ledger.provider_account_key" : ""}
+      JOIN provider_account_bindings AS identity ON identity.provider_account_key = scoped_ledger.provider_account_key
+      ${accounts ? `LEFT JOIN alipay_account_generations AS generation ON generation.provider_account_key = scoped_ledger.provider_account_key
+        LEFT JOIN alipay_accounts AS account ON account.account_id = generation.account_id` : ""}
   ), `;
-  const seek = listKeyset("sort_at", ["external_event_id"], order, cursor ? {
+  const seek = listKeyset("sort_at", ["group_id"], order, cursor ? {
     value: "sort_value" in cursor ? cursor.sort_value! : cursor.occurred_at_ms!, keys: [cursor.external_event_id],
   } : null, sortBy !== "occurred_at");
   const matchMetrics = includeMatchMetrics ? `match_metrics AS MATERIALIZED (
-    SELECT member.external_event_id,
+    SELECT member.group_id,
            SUM(match.status = 'SETTLED') AS active_match_count,
            SUM(match.status = 'REVERSED') AS reversed_match_count,
            MAX(match.created_at) AS last_associated_at,
@@ -400,21 +487,20 @@ function groupedQuery(
       LEFT JOIN payment_match_events AS match_event
         ON match_event.payment_match_id = match.payment_match_id AND match_event.status = match.status
      WHERE match.ledger_entry_id = member.ledger_entry_id
-     GROUP BY member.external_event_id
+     GROUP BY member.group_id
   ), ` : "";
   // A numerical sort must use the same agreed fact exposed in the response.
   // Invalid or disagreeing duplicate versions belong in the explicit null bucket.
   const amountMetrics = sortBy === "amount_cents" ? `amount_metrics AS MATERIALIZED (
-    SELECT external_event_id,
+    SELECT group_id,
            CASE WHEN COUNT(amount_cents) = COUNT(*) AND MIN(amount_cents) = MAX(amount_cents)
                 THEN MIN(amount_cents) ELSE NULL END AS amount_cents
       FROM (
-        SELECT external_event_id, amount_cents FROM members
+        SELECT group_id, amount_cents FROM members
         UNION ALL
-        SELECT duplicate.external_event_id, json_extract(duplicate.facts, '$.amount_cents') AS amount_cents
+        SELECT duplicate.group_id, json_extract(duplicate.facts, '$.amount_cents') AS amount_cents
           FROM duplicate_inputs AS duplicate
-         WHERE EXISTS (SELECT 1 FROM members WHERE members.external_event_id = duplicate.external_event_id)
-      ) GROUP BY external_event_id
+      ) GROUP BY group_id
   ), ` : "";
   const sortExpression = {
     occurred_at: "anchor.occurred_at", associated_at: "match_metrics.last_associated_at",
@@ -424,12 +510,9 @@ function groupedQuery(
   // Eligibility selects event identities only. Hydration always includes every
   // source member, even when just one variant matched a date, amount or state.
   const duplicateCandidates = includeDuplicateVariants ? `duplicate_sources AS MATERIALIZED (
-    SELECT source.ledger_entry_id, source.provider_account_key, source.external_event_id, source.external_provider_event_id,
-           source.alipay_account_id, source.alipay_account_name, source.state
-      FROM provider_account_bindings AS binding
-      CROSS JOIN account_entries AS source
-     WHERE source.provider_account_key = binding.provider_account_key
-       AND ${endpoint === null ? "1 = 1" : "binding.provider_endpoint = ?"}
+    SELECT entry.ledger_entry_id, entry.provider_account_key, entry.group_id, entry.external_event_id,
+           entry.alipay_account_id, entry.app_id, entry.provider_endpoint, entry.state
+      FROM account_entries AS entry WHERE ${environment}
   ), duplicate_links AS MATERIALIZED (
     SELECT source.*, conflict.raw_event_id
       FROM duplicate_sources AS source CROSS JOIN ledger_conflicts AS conflict
@@ -439,11 +522,10 @@ function groupedQuery(
     SELECT entry.*, conflict.raw_event_id
       FROM duplicate_sources AS entry CROSS JOIN ledger_conflicts AS conflict
      WHERE conflict.provider_account_key IN (${conflictSources})
-       AND conflict.external_event_id = entry.external_provider_event_id
+       AND conflict.external_event_id = entry.external_event_id
        AND conflict.conflict_type = 'DUPLICATE_EXTERNAL_ID'
   ), duplicate_inputs AS MATERIALIZED (
-    SELECT source.ledger_entry_id, source.provider_account_key, source.external_event_id, source.external_provider_event_id,
-           source.alipay_account_id, source.alipay_account_name, source.state,
+    SELECT source.*,
            raw.alipay_order_no, raw.merchant_order_no, raw.other_account, raw.trans_memo,
            perpay_admin_ledger_duplicate_facts(raw.amount_text, raw.occurred_at_text, raw.direction_text) AS facts
       FROM duplicate_links AS source
@@ -455,14 +537,7 @@ function groupedQuery(
            json_extract(facts, '$.direction') AS direction
       FROM duplicate_inputs WHERE facts IS NOT NULL
   ), ` : "";
-  const duplicateEligibility = includeDuplicateVariants ? `
-    UNION
-    SELECT DISTINCT entry.external_event_id
-      FROM provider_account_bindings AS binding
-      CROSS JOIN duplicate_variants AS entry
-     WHERE entry.provider_account_key = binding.provider_account_key
-       AND ${endpoint === null ? "1 = 1" : "binding.provider_endpoint = ?"}${predicates.length ? " AND " + predicates.join(" AND ") : ""}` : "";
-  const newAccountSource = `binding.provider_account_key GLOB '${ALIPAY_ACCOUNT_GENERATION_PREFIX}*'`;
+  const newAccountSource = `entry.provider_account_key GLOB '${ALIPAY_ACCOUNT_GENERATION_PREFIX}*'`;
   // Preserve the complete legacy comparator, including unactivated bindings.
   // Native account generations follow that historical prefix and use their
   // persisted logical creation time, independent of the currently active app.
@@ -471,42 +546,50 @@ function groupedQuery(
        CASE WHEN NOT (${newAccountSource}) THEN activation.sequence IS NOT NULL END,
        CASE WHEN NOT (${newAccountSource}) THEN activation.sequence END,
        CASE WHEN ${newAccountSource} THEN entry.account_generation_created_at END,
-       binding.bound_at, binding.provider_account_key`
-    : "activation.sequence IS NOT NULL, activation.sequence, binding.bound_at, binding.provider_account_key";
-  const sql = `WITH ${scopedEntries}${duplicateCandidates}eligible_ids AS MATERIALIZED (
-    SELECT DISTINCT entry.external_event_id
-      FROM provider_account_bindings AS binding
-      CROSS JOIN account_entries AS entry
-     WHERE entry.provider_account_key = binding.provider_account_key
-       AND ${endpoint === null ? "1 = 1" : "binding.provider_endpoint = ?"}${predicates.length ? " AND " + predicates.join(" AND ") : ""}${duplicateEligibility}
-  ), members AS MATERIALIZED (
-    SELECT entry.*, binding.external_account_id AS app_id, binding.provider_endpoint,
+       entry.bound_at, entry.provider_account_key`
+    : "activation.sequence IS NOT NULL, activation.sequence, entry.bound_at, entry.provider_account_key";
+  // Rebound groups can have an anchor outside the filtered account.
+  const timeline = options.timeline && grouping && (!grouping.rebound || !predicates.length);
+  const filterSources = predicates.length === 0 ? [] :
+    includeDuplicateVariants ? ["account_entries", "duplicate_variants"] : ["account_entries"];
+  const eligibility = timeline
+    ? timelineGroups(grouping.source, sourceOrder, predicates.length > 0, order, cursor !== null, limit)
+    : filterSources.map(source => `
+    SELECT DISTINCT entry.external_event_id, entry.group_id
+      FROM ${source} AS entry
+     WHERE ${environment} AND ${predicates.join(" AND ")}`).join(" UNION ");
+  const eligible = eligibility ? `eligible_ids AS MATERIALIZED (${eligibility}), ` : "";
+  const members = eligibility ? `eligible_ids AS eligible CROSS JOIN account_entries AS entry
+        ON entry.external_event_id = eligible.external_event_id
+       AND entry.group_id = eligible.group_id` : "account_entries AS entry";
+  const sql = `WITH ${scopedEntries}${duplicateCandidates}${eligible}members AS MATERIALIZED (
+    SELECT entry.ledger_entry_id, entry.group_id, entry.occurred_at, entry.amount_cents,
            ROW_NUMBER() OVER (
-             PARTITION BY entry.external_event_id
+             PARTITION BY entry.group_id
               ORDER BY ${sourceOrder}
            ) AS source_rank
-      FROM eligible_ids AS eligible
-      JOIN account_entries AS entry ON entry.external_event_id = eligible.external_event_id
-      JOIN provider_account_bindings AS binding ON binding.provider_account_key = entry.provider_account_key
-      LEFT JOIN provider_account_activations AS activation ON activation.provider_account_key = binding.provider_account_key
-     WHERE ${endpoint === null ? "1 = 1" : "binding.provider_endpoint = ?"}
+      FROM ${members}
+      LEFT JOIN provider_account_activations AS activation ON activation.provider_account_key = entry.provider_account_key
+     WHERE ${environment}
   ), ${matchMetrics}${amountMetrics}event_groups AS (
     -- Unactivated legacy bindings precede recorded generations. Generations
     -- activate once in append-only sequence order. A later source
     -- may dispute transaction facts but cannot move an existing group's anchor.
-    SELECT anchor.external_event_id, ${sortExpression} AS sort_at FROM members AS anchor
-      ${includeMatchMetrics ? "LEFT JOIN match_metrics ON match_metrics.external_event_id = anchor.external_event_id" : ""}
-      ${sortBy === "amount_cents" ? "LEFT JOIN amount_metrics ON amount_metrics.external_event_id = anchor.external_event_id" : ""}
+    SELECT anchor.group_id, ${sortExpression} AS sort_at FROM members AS anchor
+      ${includeMatchMetrics ? "LEFT JOIN match_metrics ON match_metrics.group_id = anchor.group_id" : ""}
+      ${sortBy === "amount_cents" ? "LEFT JOIN amount_metrics ON amount_metrics.group_id = anchor.group_id" : ""}
      WHERE anchor.source_rank = 1${groupWhere.length ? " AND " + groupWhere.join(" AND ") : ""}
   ), selected_groups AS MATERIALIZED (
     SELECT * FROM event_groups ${seek.where ? "WHERE " + seek.where : ""}
      ORDER BY ${seek.orderBy} LIMIT ?
   ), selected_members AS MATERIALIZED (
-    SELECT member.* FROM members AS member
-      JOIN selected_groups AS selected ON selected.external_event_id = member.external_event_id
+    SELECT entry.*, member.source_rank
+      FROM members AS member
+      JOIN selected_groups AS selected ON selected.group_id = member.group_id
+      CROSS JOIN account_entries AS entry ON entry.ledger_entry_id = member.ledger_entry_id
   ), source_payloads AS (
-    SELECT external_event_id, json_group_array(json_object(
-      'ledger_entry_id', ledger_entry_id, 'external_event_id', external_provider_event_id,
+    SELECT group_id, json_group_array(json_object(
+      'ledger_entry_id', ledger_entry_id, 'external_event_id', external_event_id,
       'provider_account_key', provider_account_key, 'app_id', app_id,
       'provider_endpoint', provider_endpoint,
       'alipay_account_id', alipay_account_id, 'alipay_account_name', alipay_account_name,
@@ -517,9 +600,9 @@ function groupedQuery(
       'other_account', other_account, 'trans_memo', trans_memo, 'created_at', created_at, 'updated_at', updated_at
     ) ORDER BY source_rank) AS sources_json
       FROM selected_members
-     GROUP BY external_event_id
+     GROUP BY group_id
   ), match_payloads AS (
-    SELECT member.external_event_id, json_group_array(json_object(
+    SELECT member.group_id, json_group_array(json_object(
       'payment_match_id', match.payment_match_id, 'ledger_entry_id', match.ledger_entry_id,
       'order_id', match.order_id, 'merchant_order_no', orders.merchant_order_no, 'product_name', orders.product_name,
       'api_client_id', orders.api_client_id, 'site_name', json_extract(site.configuration, '$.name'),
@@ -531,20 +614,20 @@ function groupedQuery(
       JOIN payment_orders AS orders ON orders.order_id = match.order_id
       LEFT JOIN sites AS site ON site.client_id = orders.api_client_id
      WHERE match.ledger_entry_id = member.ledger_entry_id
-     GROUP BY member.external_event_id
+     GROUP BY member.group_id
   ), conflict_links AS MATERIALIZED (
-    SELECT entry.external_event_id, conflict.conflict_id
+    SELECT entry.group_id, conflict.conflict_id
       FROM selected_members AS entry
       CROSS JOIN ledger_conflicts AS conflict
      WHERE conflict.provider_account_key IN (${conflictSources})
-       AND conflict.external_event_id = entry.external_provider_event_id
+       AND conflict.external_event_id = entry.external_event_id
     UNION
-    SELECT member.external_event_id, conflict.conflict_id
+    SELECT member.group_id, conflict.conflict_id
       FROM selected_members AS member
       CROSS JOIN ledger_conflicts AS conflict
      WHERE conflict.existing_ledger_entry_id = member.ledger_entry_id
   ), conflict_payloads AS (
-    SELECT link.external_event_id, json_group_array(json_object(
+    SELECT link.group_id, json_group_array(json_object(
       'conflict_id', conflict.conflict_id, 'conflict_type', conflict.conflict_type, 'status', conflict.status,
       'existing_ledger_entry_id', conflict.existing_ledger_entry_id, 'created_at', conflict.created_at, 'resolved_at', conflict.resolved_at,
       'incoming_semantic_fingerprint', conflict.incoming_semantic_fingerprint,
@@ -555,20 +638,20 @@ function groupedQuery(
       FROM conflict_links AS link CROSS JOIN ledger_conflicts AS conflict
       LEFT JOIN provider_raw_events AS raw ON raw.raw_event_id = conflict.raw_event_id
      WHERE conflict.conflict_id = link.conflict_id
-     GROUP BY link.external_event_id
+     GROUP BY link.group_id
   )
-  SELECT selected.external_event_id, selected.sort_at, sources.sources_json,
+  SELECT selected.group_id AS external_event_id, selected.sort_at, sources.sources_json,
          COALESCE(matches.matches_json, '[]') AS matches_json,
          COALESCE(conflicts.conflicts_json, '[]') AS conflicts_json
     FROM selected_groups AS selected
-    JOIN source_payloads AS sources ON sources.external_event_id = selected.external_event_id
-    LEFT JOIN match_payloads AS matches ON matches.external_event_id = selected.external_event_id
-    LEFT JOIN conflict_payloads AS conflicts ON conflicts.external_event_id = selected.external_event_id
-   ORDER BY selected.sort_at ${order === "asc" ? "ASC" : "DESC"} NULLS LAST, selected.external_event_id ${order === "asc" ? "ASC" : "DESC"}`;
+    JOIN source_payloads AS sources ON sources.group_id = selected.group_id
+    LEFT JOIN match_payloads AS matches ON matches.group_id = selected.group_id
+    LEFT JOIN conflict_payloads AS conflicts ON conflicts.group_id = selected.group_id
+   ORDER BY selected.sort_at ${order === "asc" ? "ASC" : "DESC"} NULLS LAST, selected.group_id ${order === "asc" ? "ASC" : "DESC"}`;
   return { sql, parameters: [
-    ...(includeDuplicateVariants && endpoint !== null ? [endpoint] : []), ...(endpoint !== null ? [endpoint] : []), ...filterParameters,
-    ...(includeDuplicateVariants ? [...(endpoint !== null ? [endpoint] : []), ...filterParameters] : []),
-    ...(endpoint !== null ? [endpoint] : []), ...groupParameters, ...seek.parameters, limit,
+    ...(includeDuplicateVariants ? bindings : []),
+    ...(timeline ? [...filterParameters, ...seek.parameters] : filterSources.flatMap(() => [...bindings, ...filterParameters])),
+    ...bindings, ...groupParameters, ...seek.parameters, limit,
   ] };
 }
 
@@ -624,7 +707,7 @@ function summarize(row: GroupRow, environment: ProviderEnvironment | null) {
   const summary: AdminLedgerSummary = {
     ...facts, ledger_entry_id: sources[0]!.ledger_entry_id, external_event_id: sources[0]!.external_event_id,
     alipay_account_id: sources[0]!.alipay_account_id, alipay_account_name: sources[0]!.alipay_account_name,
-    environment: sources[0]!.environment, states: STATES.filter(state => sources.some(source => source.state === state)),
+    environment: sources[0]!.environment, states: LEDGER_ENTRY_STATES.filter(state => sources.some(source => source.state === state)),
     source_record_count: sources.length, content_consistent: contentConsistent,
     has_conflicts: !contentConsistent || conflicts.length > 0 || active.length > 1,
     active_match_count: active.length, active_match: active.length === 1 ? active[0]! : null,

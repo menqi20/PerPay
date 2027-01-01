@@ -81,6 +81,59 @@ describe("Alipay account configuration",()=>{
       assert.ok(store.snapshot(first.id).provider);
     });
   });
+  it("rechecks key metadata even when the encrypted bytes and account revision stay the same", async () => {
+    await withAccounts(async ({ db, store, service }) => {
+      const { id } = await configured(service, "指纹", "metadata-check");
+      const before = store.snapshot(id);
+      for (const key of ["private_key", "public_key"]) {
+        assert.throws(() => db.write(connection => {
+          connection.prepare(`
+            UPDATE alipay_account_secrets SET secret_fingerprint = ?
+             WHERE account_id = ? AND secret_name = ?
+          `).run("0".repeat(64), id, key);
+          store.snapshots();
+        }), /fingerprint is invalid/);
+        assert.equal(store.snapshot(id), before);
+      }
+    });
+  });
+
+  it("refreshes collection timing without replacing the verified account key", async () => {
+    await withAccounts(async ({ db, store, service }) => {
+      const account = await configured(service, "计时", "updated-policy");
+      const before = store.snapshot(account.id);
+      const settings = new RuntimeSettingsStore(db, keyMaster);
+      const policy = settings.collectionPolicy();
+      const timeout = policy.timeout_milliseconds === 8_000 ? 9_000 : 8_000;
+      settings.saveCollectionPolicy({ ...policy, timeout_milliseconds: timeout }, keyAudit());
+
+      const after = store.snapshots().find(row => row.id === account.id)!;
+      assert.equal(after.provider?.timeoutMilliseconds, timeout);
+      assert.equal(before.provider?.timeoutMilliseconds, policy.timeout_milliseconds);
+      assert.equal(after.revision, before.revision);
+      assert.equal(after.applicationKey, before.applicationKey);
+      assert.equal(store.snapshotById(account.id), after);
+    });
+  });
+
+  it("revalidates a pending key when its stored ciphertext changes after a cache hit", async () => {
+    await withAccounts(async ({ db, store, service }) => {
+      const account = await configured(service, "待换钥", "pending-check");
+      await service.regenerateApplicationKey(account.id, {
+        revision: account.revision,
+        change_id: randomUUID(),
+        base_fingerprint: account.application_key_fingerprint!,
+      }, keyAudit());
+      assert.ok(store.snapshot(account.id).pendingApplicationKey);
+      db.write(connection => connection.prepare(`
+        UPDATE alipay_application_key_changes SET ciphertext = zeroblob(length(ciphertext))
+        WHERE account_id = ? AND state = 'PENDING'
+      `).run(account.id));
+      assert.throws(() => store.snapshot(account.id), /could not be decrypted/);
+      assert.throws(() => store.list(), /could not be decrypted/);
+    });
+  });
+
   it("keeps historical sandbox accounts readable without allowing checks, key changes or silent conversion",async()=>{
     await withAccounts(async({db,store,service})=>{
       const account=await configured(service,"历史账号","historic-app");

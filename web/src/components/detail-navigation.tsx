@@ -1,6 +1,6 @@
-import { createContext, useContext, type ComponentProps } from "react";
+import { createContext, useContext, useEffect, useEffectEvent, useLayoutEffect, useRef, type ComponentProps } from "react";
 import { Link, matchRoutes, parsePath, useLocation, useNavigate } from "react-router";
-import { extractSiteScope, stripSiteScope } from "@/lib/scope";
+import { detailRoutes, splitSiteScope } from "@/lib/scope";
 
 // Keep the list URL, filters and mounted page. History only stores record keys and
 // links. Each new record adds one entry, so an existing one is a history jump.
@@ -26,30 +26,92 @@ export function useDetailSelection<T = string>() {
     });
   }
 
-  return [active, select] as const;
+  // A filtered-out record must not leave the page or discard unrelated history state.
+  function forget() {
+    const { detailSelection, relatedDetails, ...rest } = state ?? {};
+    void navigate({ pathname, search, hash }, {
+      preventScrollReset: true,
+      replace: true,
+      state: Object.keys(rest).length ? rest : null,
+    });
+  }
+
+  return [active, select, forget] as const;
 }
 
-const routes = [
-  { path: "/orders/:id", kind: "order", title: "订单详情" },
-  { path: "/notifications/:id", kind: "delivery", title: "通知详情" },
-  { path: "/ledger/:id", kind: "ledger", title: "流水详情" },
-  { path: "/reconciliation/ledger/:id", kind: "evidence", title: "流水详情" },
-  { path: "/reconciliation/matches/:id", kind: "match", title: "匹配详情" },
-  { path: "/reconciliation/candidates/:id", kind: "candidate", title: "自动匹配候选项" },
-  { path: "/reconciliation/exceptions/:id", kind: "exception", title: "账务异常" },
-  { path: "/reconciliation/conflicts/:id", kind: "conflict", title: "账本冲突" },
-  { path: "/audit/:source/:id", kind: "audit", title: "审计详情" },
-] as const;
+/** Keep navigation in the current result set and remember the open row during a refetch. */
+export function useListDetailSheet<T, K = string>({
+  rows,
+  getKey,
+  toId = String,
+  disabled = false,
+  resetOn,
+  dismissMissing = false,
+}: {
+  rows: readonly T[];
+  getKey: (row: T) => K;
+  toId?: (key: K) => string;
+  disabled?: boolean;
+  resetOn?: string | null;
+  dismissMissing?: boolean;
+}) {
+  const [active, setActive, forget] = useDetailSelection<K>();
+  const getRowId = (row: T) => toId(getKey(row));
+  const activeId = active === null ? null : toId(active);
+  const activeIndex = disabled || activeId === null
+    ? -1
+    : rows.findIndex((row) => getRowId(row) === activeId);
+  const match = rows[activeIndex];
+  const last = useRef<{ owner: typeof resetOn; id: string; row: T } | null>(null);
+
+  useLayoutEffect(() => {
+    if (match && activeId !== null) last.current = { owner: resetOn, id: activeId, row: match };
+    else if (last.current?.owner !== resetOn) last.current = null;
+  }, [match, activeId, resetOn]);
+
+  const closeMissing = useEffectEvent(() => {
+    last.current = null;
+    forget();
+  });
+  useEffect(() => {
+    if (dismissMissing && !disabled && activeId !== null && activeIndex < 0) closeMissing();
+  }, [dismissMissing, disabled, activeId, activeIndex]);
+
+  const cached = last.current;
+  const previous = activeIndex > 0 ? rows[activeIndex - 1] : undefined;
+  const next = activeIndex >= 0 ? rows[activeIndex + 1] : undefined;
+  return {
+    active,
+    activeId,
+    activeRow: match ?? (cached && cached.id === activeId && cached.owner === resetOn ? cached.row : null),
+    setActive,
+    getRowId,
+    selectRow: (row: T) => setActive(getKey(row)),
+    sheetProps: {
+      open: active !== null,
+      onOpenChange: (open: boolean) => {
+        if (!open) setActive(null);
+      },
+      scrollResetKey: activeId,
+      position: activeIndex < 0 ? null : { current: activeIndex + 1, total: rows.length },
+      hasPrev: previous !== undefined,
+      hasNext: next !== undefined,
+      onPrev: () => previous !== undefined && setActive(getKey(previous)),
+      onNext: () => next !== undefined && setActive(getKey(next)),
+    },
+  };
+}
 
 export function resolveDetail(to: string) {
   const { pathname, search } = parsePath(to);
   if (!pathname) return null;
-  const siteId = extractSiteScope(pathname);
-  const match = matchRoutes([...routes], stripSiteScope(pathname))?.[0];
-  if (!match?.params.id) return null;
-  const { kind, title } = match.route;
-  if (siteId && (kind === "ledger" || kind === "conflict" || kind === "audit")) return null;
-  const { id, source } = match.params;
+  const { siteId, sub } = splitSiteScope(pathname);
+  const match = matchRoutes(detailRoutes, sub)?.[0];
+  if (!match || (siteId && match.route.scope === "global")) return null;
+  const { kind, title, parameter } = match.route;
+  const { source } = match.params;
+  const id = match.params[parameter];
+  if (!id) return null;
   if (kind === "audit" && source !== "core" && source !== "activity") return null;
   const orderId = new URLSearchParams(search).get("order_id") ?? undefined;
   return { kind, title, id, siteId, orderId, source, to };

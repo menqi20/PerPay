@@ -116,6 +116,43 @@ function requestFingerprint(url: string, keyId: string): string {
 }
 
 for (const protocol of ["epay_v1", "epay_v2"] as const) {
+  test(`${protocol} signs again after rotation during DNS without spending the last attempt`, async () => {
+    const f = await createSitePaymentFixture();
+    try {
+      const original = configure(f, protocol);
+      const epay = f.settings.epayStore()!;
+      const site = f.sites.get(original.siteId)!;
+      const { policy } = site.configuration;
+      f.sites.update(site.clientId, { revision: site.revision, configuration: { ...site.configuration,
+        policy: { ...policy, notification_delivery: { ...policy.notification_delivery, maximum_attempts: 1 } },
+      } }, audit, f.now());
+      confirmOrder(f, createOrder(f, original, protocol));
+      const webhooks = new WebhookStore(f.database);
+      const sent: string[] = [];
+      let rotated = false;
+      const service = processor(f, webhooks, async input => {
+        if (!rotated) {
+          epay.rotate(site.clientId, protocol === "epay_v1" ? "v1_key" : "v2_platform", original.revision, audit, f.now());
+          rotated = true;
+        }
+        input.beforeSend!();
+        sent.push(input.targetUrl);
+        return response();
+      });
+      const cancelled = await service.processOne();
+      assert.equal(cancelled.errorCode, "transport_cancelled_before_send");
+      assert.equal(cancelled.status, "RETRY_WAIT");
+      assert.equal(sent.length, 0);
+      const retried = await service.processOne();
+      assert.equal(retried.deliveryId, cancelled.deliveryId);
+      assert.equal(retried.status, "ACKNOWLEDGED");
+      assert.equal(sent.length, 1);
+      assert.ok(verifies(sent[0]!, protocol, epay.credentialsForSite(site.clientId)!));
+      assert.equal(verifies(sent[0]!, protocol, original), false);
+      assert.equal(f.database.integrityCheck().ok, true);
+    } finally { f.close(); }
+  });
+
   test(`${protocol} ends invalid historical callbacks permanently and continues later valid deliveries`, async () => {
     const f = await createSitePaymentFixture();
     try {
@@ -126,7 +163,7 @@ for (const protocol of ["epay_v1", "epay_v2"] as const) {
       confirmOrder(f, historical);
       const webhooks = new WebhookStore(f.database);
       // Materialize separately so the historical delivery is due before the valid delivery.
-      assert.equal(webhooks.materialize(64, f.now(), credentials.siteId), 1);
+
       f.setNow(f.now() + 1000);
       const valid = createOrder(f, credentials, protocol);
       confirmOrder(f, valid);
@@ -232,7 +269,7 @@ for (const protocol of ["epay_v1", "epay_v2"] as const) {
       assert.equal(attempt.httpStatus, 202);
       assert.equal(attempt.responseFingerprint, response(202, " \nsuccess\r\n").responseFingerprint);
       assert.equal((await service.processOne()).processed, false);
-      assert.equal(webhooks.materialize(64, f.now(), credentials.siteId), 0);
+
       assert.equal(sent.length, 1);
       new ReconciliationStore(f.database).reverseSettlement({
         financialOperationId: randomUUID(), paymentMatchId: settlement.paymentMatch.paymentMatchId,
@@ -403,7 +440,7 @@ test("cross-site credentials and modified GET evidence are rejected by claims, i
     const other = configure(f, "epay_v1", "网站二");
     confirmOrder(f, createOrder(f, first, "epay_v1"));
     const webhooks = new WebhookStore(f.database);
-    webhooks.materialize(64, f.now(), first.siteId);
+
     assert.throws(() => webhooks.claimNext({
       clientId: first.siteId, siteRevision: f.sites.get(first.siteId)!.revision,
       epayCredentials: other, now: f.now(), leaseMilliseconds: 30000, maximumAttempts: 3,

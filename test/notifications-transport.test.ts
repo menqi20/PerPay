@@ -253,7 +253,7 @@ describe("webhook outbound transport", () => {
     assert.equal(headers["content-type"], "application/json");
     assert.equal(headers["accept-encoding"], "identity");
     assert.equal(headers.connection, "close");
-    assert.equal(headers["x-perpay-webhook-version"], "1");
+    assert.equal(headers["x-perpay-webhook-site-id"], "default");
     assert.deepEqual(await invokeAllLookup(harness.options?.lookup), publicAddresses);
 
     const response = new FakeIncomingResponse({
@@ -410,6 +410,31 @@ describe("webhook outbound transport", () => {
     assert.equal(requestCalls, 1);
   });
 
+  it("releases DNS slots cancelled or expired before the resolver starts", async () => {
+    let started = 0;
+    let now = 0;
+    const transport = new NodeWebhookTransport("https://hooks.example.test", {
+      now: () => now,
+      startHostnameResolution: () => {
+        started++;
+        return resolvedResolution([]);
+      },
+    });
+    // Fill all four slots even if only one of the two failure paths leaks.
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const controller = new AbortController();
+      const cancelled = transport.post({ ...postInput(), signal: controller.signal });
+      controller.abort();
+      const expired = transport.post({ ...postInput(), timeoutMilliseconds: 100 });
+      now += 101;
+      await assert.rejects(cancelled, { code: "transport_cancelled", beforeSend: true });
+      await assert.rejects(expired, { code: "transport_timeout" });
+    }
+    assert.equal(started, 0);
+    await assert.rejects(transport.post(postInput()), { code: "dns_no_addresses" });
+    assert.equal(started, 1);
+  });
+
   it("bounds concurrent DNS work without coalescing independent attempts", async () => {
     let resolverCalls = 0;
     let activeResolvers = 0;
@@ -523,13 +548,40 @@ describe("webhook outbound transport", () => {
     assert.equal(maximumActiveResolvers, 4);
   });
 
+  it("retains DNS capacity until a cancelled resolver actually stops", async () => {
+    const pending = deferred<readonly ResolverAddress[]>();
+    let started = 0;
+    const transport = new NodeWebhookTransport("https://hooks.example.test", {
+      startHostnameResolution: () => {
+        started += 1;
+        return resolutionTask(pending.promise);
+      },
+    });
+
+    const controller = new AbortController();
+    const cancelled = Array.from({ length: 4 }, () => assert.rejects(
+      transport.post({ ...postInput(), signal: controller.signal }),
+      { code: "transport_cancelled", beforeSend: true },
+    ));
+    const waiting = assert.rejects(transport.post(postInput()), { code: "dns_no_addresses" });
+    await waitFor(() => started === 4);
+    controller.abort();
+    await Promise.all(cancelled);
+    assert.equal(started, 4);
+    pending.resolve([]);
+    await waiting;
+    assert.equal(started, 5);
+  });
+
   it("cancels or times out during DNS without opening HTTPS", async () => {
     let requestCalls = 0;
     let resolverCalls = 0;
     let cancelCalls = 0;
+    const secondStarted = Promise.withResolvers<void>();
     const transport = new NodeWebhookTransport("https://hooks.example.test", {
       startHostnameResolution: () => {
         resolverCalls += 1;
+        if (resolverCalls === 2) secondStarted.resolve();
         const pending = deferred<readonly ResolverAddress[]>();
         const timer = setTimeout(() => pending.resolve(publicAddresses), 40);
         return resolutionTask(pending.promise, () => {
@@ -554,6 +606,7 @@ describe("webhook outbound transport", () => {
 
     const controller = new AbortController();
     const cancelled = transport.post({ ...postInput(), signal: controller.signal });
+    await secondStarted.promise;
     controller.abort();
     await assert.rejects(
       cancelled,
@@ -564,6 +617,28 @@ describe("webhook outbound transport", () => {
     assert.equal(cancelCalls, 2);
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.equal(requestCalls, 0);
+  });
+
+  it("destroys a request cancelled during creation without sending any bytes", async () => {
+    for (const method of ["get", "post"] as const) {
+      const controller = new AbortController();
+      const client = new FakeClientRequest();
+      const transport = new NodeWebhookTransport("https://hooks.example.test", {
+        startHostnameResolution: () => resolvedResolution(publicAddresses),
+        request: () => {
+          controller.abort();
+          return client as unknown as ClientRequest;
+        },
+      });
+
+      await assert.rejects(transport[method]({ ...postInput(), signal: controller.signal }), {
+        code: "transport_cancelled",
+        beforeSend: true,
+      });
+      assert.equal(client.writes.length, 0);
+      assert.equal(client.endCount, 0);
+      assert.equal(client.destroyErrors.length, 1);
+    }
   });
 
   it("uses a direct pinned request even when proxy environment variables exist", async () => {
@@ -610,6 +685,7 @@ describe("webhook public-address policy", () => {
 });
 
 class FakeClientRequest extends EventEmitter {
+  endCount = 0;
   readonly writes: Buffer[] = [];
   readonly destroyErrors: Array<Error | undefined> = [];
 
@@ -619,6 +695,7 @@ class FakeClientRequest extends EventEmitter {
   }
 
   end(): this {
+    this.endCount += 1;
     return this;
   }
 
@@ -655,7 +732,7 @@ function postInput() {
   return {
     targetUrl: "https://hooks.example.test/receive?tenant=a%26b&mode=1",
     body: Buffer.from('{"event":"test"}'),
-    headers: { "x-perpay-webhook-version": "1" },
+    headers: { "x-perpay-webhook-site-id": "default" },
     timeoutMilliseconds: 1_000,
   } as const;
 }

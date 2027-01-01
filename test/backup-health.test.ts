@@ -9,8 +9,10 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
+import { setImmediate } from "node:timers/promises";
 
 import {
+  BACKUP_CONTENT_VERIFICATION_INTERVAL_MILLISECONDS,
   createAsyncBackupHealthProvider,
   DEFAULT_BACKUP_HEALTH_CACHE_TTL_MILLISECONDS,
 } from "../src/backup/health.ts";
@@ -95,6 +97,55 @@ describe("asynchronous backup health provider", () => {
 
     provider.invalidate();
     await assert.rejects(provider(), /backup state is unreadable/u);
+  });
+
+  it("ignores errors from a stopped check after restart", async () => {
+    const backupDirectory = mkdtempSync(join(tmpdir(), "perpay-health-stale-error-"));
+    directories.push(backupDirectory);
+    const errors: string[] = [];
+    let calls = 0;
+    const provider = createAsyncBackupHealthProvider({ backupDirectory }, {
+      clock: () => {
+        if (++calls === 1) throw new Error("first-check-failed");
+        return NOW;
+      },
+    });
+    try {
+      provider.start(error => errors.push(`first:${String(error)}`));
+      const stopping = provider.stop();
+      provider.start(error => errors.push(`second:${String(error)}`));
+      await stopping;
+      await setImmediate();
+      assert.deepEqual(errors, []);
+    } finally {
+      await provider.stop();
+    }
+  });
+
+  it("keeps one hourly timer when restarted before the previous stop settles", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const backupDirectory = mkdtempSync(join(tmpdir(), "perpay-health-restart-"));
+    directories.push(backupDirectory);
+    let probes = 0;
+    const provider = createAsyncBackupHealthProvider({ backupDirectory }, {
+      clock: () => {
+        probes++;
+        return NOW;
+      },
+    });
+    provider.start(error => assert.fail(String(error)));
+    const stopping = provider.stop();
+    provider.start(error => assert.fail(String(error)));
+    await stopping;
+    await setImmediate();
+    assert.equal(probes, 2);
+    t.mock.timers.tick(BACKUP_CONTENT_VERIFICATION_INTERVAL_MILLISECONDS);
+    await setImmediate();
+    assert.equal(probes, 3);
+    await provider.stop();
+    t.mock.timers.tick(BACKUP_CONTENT_VERIFICATION_INTERVAL_MILLISECONDS);
+    await setImmediate();
+    assert.equal(probes, 3);
   });
 
   it("rejects an unbounded cache policy", () => {

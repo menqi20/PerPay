@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: MIT
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { describe, it } from "node:test";
 
 import { createPreviewDemo, DEMO_QR_TEXT } from "../scripts/preview-demo.ts";
+import { AppDatabase } from "../src/database/database.ts";
+import { OrderService } from "../src/orders/service.ts";
 import { renderCollectionCodeSvg } from "../src/http/web/collection-code.ts";
 import { PRODUCTION_PROVIDER_ENDPOINT } from "../src/settings/model.ts";
 
@@ -58,7 +61,7 @@ describe("isolated documentation preview", () => {
       }
       assert.equal((await app.request("/api/admin/v1/orders")).status, 401);
       const blockedRequests = [
-        ["POST", "/api/v1/orders"],
+        ["POST", "/api/v2/orders"],
         ["PUT", "/api/admin/v1/settings/provider"],
         ["POST", "/api/admin/v1/sites"],
         ["POST", "/api/admin/v1/settings/provider/verify"],
@@ -209,7 +212,7 @@ describe("isolated documentation preview", () => {
     } finally { await demo.dispose(); }
   });
 
-  it("edits only disposable administrator data with real guards, audit and honest offline checks", async () => {
+  it("edits only disposable administrator data with real guards, audit and honest offline checks", async (t) => {
     const originalFetch = globalThis.fetch;
     let fetchAttempts = 0;
     globalThis.fetch = async () => { fetchAttempts++; throw new Error("Interactive preview must stay offline"); };
@@ -249,10 +252,26 @@ describe("isolated documentation preview", () => {
       const checked = await check.json() as { data: { ok: boolean; message: string } };
       assert.equal(checked.data.ok, false);
       assert.match(checked.data.message, /本地演示未连接支付宝/);
-      assert.equal((await app.request("/api/v1/orders", { method: "POST", headers, body: "{}" })).status, 403);
+      assert.equal((await app.request("/api/v2/orders", { method: "POST", headers, body: "{}" })).status, 403);
       assert.equal((await app.request("/api/public/v1/checkouts/" + demo.checkout + "/check", { method: "POST", headers, body: "{}" })).status, 403);
       assert.equal(await (await app.request("/api/public/v1/checkouts/" + demo.checkout + "/qr.svg")).text(), renderCollectionCodeSvg(DEMO_QR_TEXT));
       assert.doesNotMatch(await (await app.request("/admin/")).text(), /data-perpay-demo="readonly"/);
+      const id = demo.scenarios.notifications.deliveries.retrying;
+      const path = "/api/admin/v1/webhooks/deliveries/" + id;
+      const retry = await app.request(origin + path + "/actions/retry", { method: "POST", headers, body: "{}" });
+      assert.equal(retry.status, 202);
+      const result = await t.waitFor(async () => {
+        const response = await app.request(origin + path + "/attempts", { headers });
+        const { data } = await response.json() as {
+          data: Array<{ outcome: string; response_bytes: number; response_fingerprint: string }>;
+        };
+        const attempt = data.find(item => item.outcome === "ACKNOWLEDGED");
+        assert.ok(attempt);
+        return attempt;
+      }, { interval: 100, timeout: 5_000 });
+      const ack = '{"ack":true}';
+      assert.equal(result.response_bytes, Buffer.byteLength(ack));
+      assert.equal(result.response_fingerprint, createHash("sha256").update(ack).digest("hex"));
       assert.ok(demo.database.integrityCheck().ok);
       assert.equal(fetchAttempts, 0);
     } finally {
@@ -261,6 +280,25 @@ describe("isolated documentation preview", () => {
     }
     assert.ok(demo);
     assert.equal(existsSync(demo.directory), false);
+  });
+
+  it("rolls back the whole morning if generating a later order fails", async t => {
+    const create = OrderService.prototype.create;
+    const close = AppDatabase.prototype.close;
+    let created = 0;
+    let retained: number | undefined;
+    t.mock.method(OrderService.prototype, "create", function (this: OrderService, ...args: Parameters<typeof create>) {
+      const result = create.apply(this, args);
+      if (++created === 3) throw new Error("preview interrupted");
+      return result;
+    });
+    t.mock.method(AppDatabase.prototype, "close", function (this: AppDatabase) {
+      retained = this.read(db => Number(db.prepare("SELECT count(*) AS n FROM payment_orders").get()?.n));
+      return close.call(this);
+    });
+    await assert.rejects(createPreviewDemo({ now: midnight }), /preview interrupted/);
+    assert.equal(created, 3);
+    assert.equal(retained, 0);
   });
 
   it("rejects invalid ports and clocks before allocating a database", async () => {

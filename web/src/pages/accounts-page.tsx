@@ -50,6 +50,7 @@ import { toast } from "@/components/ui/toast";
 import { useAuth } from "@/context/auth";
 import { accountsKey, statusKey } from "@/context/workspace";
 import { compactDateTime, preciseDateTime } from "@/lib/format";
+import { usePendingAction } from "@/hooks/use-pending-action";
 import { useOperationKey } from "@/lib/idempotency";
 import { accountCollectionStatus, ALIPAY_ENV_LABEL, HEALTH_STATE_META } from "@/lib/labels";
 import { siteBasePath } from "@/lib/scope";
@@ -71,6 +72,129 @@ export function accountReadinessItems(acc: AlipayAccount) {
       anchor: "ac-pub",
     },
   ] as const;
+}
+
+export function invalidateAccountQueries() {
+  return Promise.all([
+    queryClient.invalidateQueries({ queryKey: accountsKey }),
+    queryClient.invalidateQueries({ queryKey: statusKey }),
+  ]);
+}
+
+export function validateAlipayAppId(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return /^[A-Za-z0-9._-]{1,64}$/.test(trimmed)
+    ? null
+    : "AppID 只能包含字母、数字、点、下划线和连字符（1–64 位）。";
+}
+
+export function AccountAppIdField({ id, label, value, disabled, error, onChange }: {
+  id: string;
+  label: string;
+  value: string;
+  disabled?: boolean;
+  error: string | null;
+  onChange: (value: string) => void;
+}) {
+  const trimmed = value.trim();
+  return (
+    <Field data-invalid={Boolean(error) || undefined}>
+      <FieldLabel htmlFor={id}>{label}</FieldLabel>
+      <Input
+        id={id}
+        value={value}
+        disabled={disabled}
+        aria-invalid={Boolean(error) || undefined}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder="202100…"
+        className="font-mono"
+      />
+      {error ? (
+        <FieldError>{error}</FieldError>
+      ) : trimmed && !/^\d{14,20}$/.test(trimmed) ? (
+        <FieldDescription className="text-warning-foreground">
+          支付宝开放平台正式 AppID 通常为 16 位数字（如 202100…），请核对后再连接测试。
+        </FieldDescription>
+      ) : null}
+    </Field>
+  );
+}
+
+export function AccountReadinessList({ items, linked = false }: {
+  items: ReturnType<typeof accountReadinessItems>;
+  linked?: boolean;
+}) {
+  return (
+    <div className={cn("flex flex-wrap gap-1.5", linked && "items-center")}>
+      {items.map((item) => {
+        const icon = item.done ? (
+          <CheckCircle2Icon className="size-3 text-success-foreground" aria-hidden="true" />
+        ) : (
+          <CircleDashedIcon
+            className={cn("size-3", linked && "text-warning-foreground")}
+            aria-hidden="true"
+          />
+        );
+        const linkStyle = item.done
+          ? "border-border/70 bg-background/80 text-muted-foreground"
+          : "border-warning-foreground/35 bg-background font-medium text-foreground hover:bg-muted";
+        const labelStyle = item.done
+          ? "border-border/70 bg-background text-foreground"
+          : "border-dashed border-warning-foreground/35 bg-warning/15 text-warning-foreground";
+        const cls = cn(
+          "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px]",
+          linked ? cn("transition-colors", linkStyle) : labelStyle,
+        );
+        return linked ? (
+          <a key={item.key} href={`#${item.anchor}`} className={cls}>
+            {icon}
+            {item.label}
+          </a>
+        ) : (
+          <span key={item.key} className={cls}>
+            {icon}
+            {item.label}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+export function AccountQrZoomDialog({ open, onOpenChange, accountName, description, payload, qrLabel }: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  accountName?: string;
+  description: string;
+  payload: string | null;
+  qrLabel: string;
+}) {
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent data-private-surface="" className="sm:max-w-xs">
+        <DialogHeader className="min-w-0 pr-8">
+          <DialogTitle className="truncate leading-snug">{accountName} · 收款码</DialogTitle>
+          <DialogDescription>{description}</DialogDescription>
+        </DialogHeader>
+        {payload && (
+          <div className="flex flex-col items-center gap-3">
+            <div className="rounded-xl border bg-white p-3.5 shadow-xs">
+              <QrCode value={payload} className="size-52" label={qrLabel} />
+            </div>
+            <CopyText
+              subtle
+              value={payload}
+              label="收款码链接"
+              truncate
+              className="max-w-full text-xs text-muted-foreground"
+            />
+          </div>
+        )}
+        <DialogFooter showCloseButton />
+      </DialogContent>
+    </Dialog>
+  );
 }
 
 function BoundSites({ sites, single }: { sites: AlipayAccount["sites"]; single: boolean }) {
@@ -110,17 +234,119 @@ function BoundSites({ sites, single }: { sites: AlipayAccount["sites"]; single: 
   );
 }
 
+function CreateAccountDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const navigate = useNavigate();
+  const getOpKey = useOperationKey();
+  const [creating, create] = usePendingAction();
+  const [name, setName] = useState("");
+  const [appId, setAppId] = useState("");
+  const [errors, setErrors] = useState<{ name?: string; appId?: string; form?: string }>({});
+  const formatError = validateAlipayAppId(appId);
+
+  function close() {
+    onClose();
+    setName("");
+    setAppId("");
+    setErrors({});
+  }
+
+  async function submit(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (creating) return;
+    const form = event.currentTarget;
+    const trimmed = name.trim();
+    if (!trimmed || formatError) {
+      setErrors(trimmed ? {} : { name: "请输入账号备注名称。" });
+      return;
+    }
+    const payload = {
+      name: trimmed,
+      enabled: true,
+      environment: "PRODUCTION" as const,
+      ...(appId.trim() ? { app_id: appId.trim() } : {}),
+    };
+    await create(async () => {
+      setErrors({});
+      const res = await result(
+        api.createAlipayAccount({ body: { operation_id: getOpKey(payload), ...payload } }),
+      );
+      await invalidateAccountQueries();
+      if (!form.isConnected) return;
+      getOpKey.reset();
+      toast.add({ title: `已添加「${res.data.name}」`, type: "success" });
+      close();
+      void navigate(`/accounts/${encodeURIComponent(res.data.id)}`);
+    }, (err) => {
+      if (err instanceof ApiError) {
+        const appId = err.fields.app_id || (err.code === "alipay_account_app_conflict" ? err.message : undefined);
+        if (appId || err.fields.name) {
+          setErrors({ name: err.fields.name, appId });
+          return;
+        }
+      }
+      setErrors({ form: err instanceof Error ? err.message : "添加失败。" });
+    });
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => !next && !creating && close()}>
+      <DialogContent data-private-surface="" className="sm:max-w-md">
+        <DialogHeader className="min-w-0 pr-8">
+          <DialogTitle className="leading-snug">添加支付宝收款账号</DialogTitle>
+          <DialogDescription>
+            先填写备注名称，下一步配置收款码和密钥。
+          </DialogDescription>
+        </DialogHeader>
+        <form onSubmit={(e) => void submit(e)} className="flex flex-col gap-4">
+          <FieldGroup>
+            <Field data-invalid={Boolean(errors.name) || undefined}>
+              <FieldLabel htmlFor="na-name">账号备注名称 *</FieldLabel>
+              <Input
+                id="na-name"
+                aria-invalid={Boolean(errors.name) || undefined}
+                maxLength={80}
+                autoFocus
+                value={name}
+                disabled={creating}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  setErrors({ appId: errors.appId });
+                }}
+                placeholder="例如：主收款支付宝"
+              />
+              {errors.name && <FieldError>{errors.name}</FieldError>}
+            </Field>
+            <AccountAppIdField
+              id="na-appid"
+              label="开放平台 AppID（可选）"
+              value={appId}
+              disabled={creating}
+              error={formatError ?? errors.appId ?? null}
+              onChange={(next) => {
+                setAppId(next);
+                setErrors({ name: errors.name });
+              }}
+            />
+          </FieldGroup>
+          {errors.form && <FieldError>{errors.form}</FieldError>}
+          <DialogFooter>
+            <Button type="button" variant="outline" disabled={creating} onClick={close}>
+              取消
+            </Button>
+            <Button type="submit" disabled={creating}>
+              <ButtonBusyContent pending={creating}>创建并配置</ButtonBusyContent>
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
 export function AccountsPage() {
   const navigate = useNavigate();
   const { demoReadOnly } = useAuth();
-  const getOpKey = useOperationKey();
-
   const [createOpen, setCreateOpen] = useState(false);
-  const [name, setName] = useState("");
-  const [appId, setAppId] = useState("");
-  const [createError, setCreateError] = useState<string | null>(null);
-  const [appIdError, setAppIdError] = useState<string | null>(null);
-  const [creating, setCreating] = useState(false);
   const [zoomQr, setZoomQr] = useState<{ name: string; payload: string } | null>(null);
 
   const query = useQuery({
@@ -130,68 +356,11 @@ export function AccountsPage() {
 
   const accounts: readonly AlipayAccount[] = query.data?.data ?? [];
 
-  const validateAppIdInput = (raw: string): string | null => {
-    const trimmed = raw.trim();
-    if (!trimmed) return null;
-    if (!/^[A-Za-z0-9._-]{1,64}$/.test(trimmed)) {
-      return "AppID 只能包含字母、数字、点、下划线和连字符（1–64 位）。";
-    }
-    return null;
-  };
-
-  const handleCreate = async (event: React.FormEvent) => {
-    event.preventDefault();
-    const trimmed = name.trim();
-    const nextAppIdError = validateAppIdInput(appId);
-    setAppIdError(nextAppIdError);
-    if (!trimmed) {
-      setCreateError("请输入账号备注名称。");
-      return;
-    }
-    if (nextAppIdError) {
-      setCreateError(null);
-      return;
-    }
-    setCreating(true);
-    setCreateError(null);
-    setAppIdError(null);
-    try {
-      const payload = {
-        name: trimmed,
-        enabled: true,
-        environment: "PRODUCTION" as const,
-        ...(appId.trim() ? { app_id: appId.trim() } : {}),
-      };
-      const opId = getOpKey(payload);
-      const res = await result(
-        api.createAlipayAccount({ body: { operation_id: opId, ...payload } }),
-      );
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: accountsKey }),
-        queryClient.invalidateQueries({ queryKey: statusKey }),
-      ]);
-      toast.add({ title: `已添加「${res.data.name}」`, type: "success" });
-      setCreateOpen(false);
-      setName("");
-      setAppId("");
-      setAppIdError(null);
-      void navigate(`/accounts/${encodeURIComponent(res.data.id)}`);
-    } catch (err) {
-      if (err instanceof ApiError && err.fields.app_id) {
-        setAppIdError(err.fields.app_id);
-      } else {
-        setCreateError(err instanceof Error ? err.message : "添加失败。");
-      }
-    } finally {
-      setCreating(false);
-    }
-  };
-
   const isSingle = accounts.length === 1;
-  const production = accounts.filter((account) => account.environment === "PRODUCTION");
-  const states = production.map(accountCollectionStatus);
-  const readyCount = states.filter((state) => state.tone === "success").length;
-  const failedCount = states.filter((state) => state.tone === "danger").length;
+  const rows = accounts.map((acc) => ({ acc, readyMeta: accountCollectionStatus(acc) }));
+  const production = rows.filter(({ acc }) => acc.environment === "PRODUCTION");
+  const readyCount = production.filter(({ readyMeta }) => readyMeta.tone === "success").length;
+  const failedCount = production.filter(({ readyMeta }) => readyMeta.tone === "danger").length;
 
   return (
     <PageShell width="xl">
@@ -204,17 +373,7 @@ export function AccountsPage() {
                 (failedCount ? ` · ${failedCount} 个异常` : "")}
           </p>
           {!demoReadOnly && (
-            <Button
-              type="button"
-              className={TOOLBAR_CONTROL_CLS}
-              onClick={() => {
-                setName("");
-                setAppId("");
-                setCreateError(null);
-                setAppIdError(null);
-                setCreateOpen(true);
-              }}
-            >
+            <Button type="button" className={TOOLBAR_CONTROL_CLS} onClick={() => setCreateOpen(true)}>
               <PlusIcon data-icon="inline-start" aria-hidden="true" />
               添加收款账号
             </Button>
@@ -242,16 +401,7 @@ export function AccountsPage() {
               </EmptyHeader>
               {!demoReadOnly && (
                 <EmptyContent>
-                  <Button
-                    size="sm"
-                    onClick={() => {
-                      setName("");
-                      setAppId("");
-                      setCreateError(null);
-                      setAppIdError(null);
-                      setCreateOpen(true);
-                    }}
-                  >
+                  <Button size="sm" onClick={() => setCreateOpen(true)}>
                     <PlusIcon data-icon="inline-start" aria-hidden="true" />
                     添加第一个账号
                   </Button>
@@ -270,14 +420,10 @@ export function AccountsPage() {
                   : "@3xl/main:grid-cols-2",
             )}
           >
-            {accounts.map((acc) => {
-              const readyMeta = accountCollectionStatus(acc);
+            {rows.map(({ acc, readyMeta }) => {
               const hMeta = acc.health && HEALTH_STATE_META[acc.health.state];
               const detailTo = `/accounts/${encodeURIComponent(acc.id)}`;
-              const readiness = accountReadinessItems(acc);
-              const doneCount = readiness.filter((r) => r.done).length;
-              const showReadiness = !acc.configured;
-              const hasSidePanel = showReadiness || acc.sites.length > 0;
+              const readiness = acc.configured ? null : accountReadinessItems(acc);
 
               return (
                 <Card
@@ -296,11 +442,11 @@ export function AccountsPage() {
                   >
                     <div
                       className={cn(
-                        "flex items-start justify-between gap-3 p-4 sm:p-5",
+                        "@container/account flex items-start justify-between gap-3 p-4 sm:p-5",
                         isSingle && "@3xl/main:flex-1",
                       )}
                     >
-                      <div className="flex min-w-0 items-start gap-3.5">
+                      <div className="flex min-w-0 items-start gap-3.5 @max-[15rem]/account:flex-col @max-[15rem]/account:gap-2">
                         {acc.code_payload ? (
                           <Button
                             type="button"
@@ -332,7 +478,7 @@ export function AccountsPage() {
                             <CreditCardIcon className="size-5" aria-hidden="true" />
                           </div>
                         )}
-                        <div className="flex min-w-0 flex-1 flex-col gap-1">
+                        <div className="flex min-w-0 max-w-full flex-1 flex-col gap-1">
                           <div className="flex min-w-0 flex-wrap items-center gap-2">
                             <h2 className="min-w-0 text-base font-semibold tracking-tight text-foreground">
                               <Link
@@ -359,7 +505,7 @@ export function AccountsPage() {
                                 subtle
                                 value={acc.app_id}
                                 label="AppID"
-                        wrap
+                                wrap
                                 className="min-h-6 text-xs text-muted-foreground"
                               />
                             ) : (
@@ -367,7 +513,7 @@ export function AccountsPage() {
                             )}
                           </div>
                           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-xs text-muted-foreground tabular-nums">
-                      <StatusPill spec={readyMeta} size="xs" className="sm:hidden" />
+                            <StatusPill spec={readyMeta} size="xs" className="sm:hidden" />
                             {hMeta && (
                               <StatusDot
                                 label={`查账${hMeta.label}`}
@@ -408,7 +554,7 @@ export function AccountsPage() {
                     </div>
 
                     {/* Readiness & bound sites panel (side column on wide single-account hero) */}
-                    {hasSidePanel && (
+                    {(readiness || acc.sites.length > 0) && (
                       <div
                         className={cn(
                           "flex flex-col gap-3 px-4 pb-4 sm:px-5",
@@ -416,37 +562,15 @@ export function AccountsPage() {
                             "@3xl/main:w-96 @3xl/main:shrink-0 @3xl/main:justify-center @3xl/main:border-l @3xl/main:border-border/70 @3xl/main:bg-muted/15 @3xl/main:py-5",
                         )}
                       >
-                        {showReadiness && (
+                        {readiness && (
                           <div className="flex flex-col gap-1.5">
                             <div className="flex items-center justify-between text-[11px] text-muted-foreground tabular-nums">
                               <span>待完成配置</span>
                               <span className="font-mono">
-                                {doneCount}/{readiness.length}
+                                {readiness.filter((r) => r.done).length}/{readiness.length}
                               </span>
                             </div>
-                            <div className="flex flex-wrap gap-1.5">
-                              {readiness.map((item) => (
-                                <span
-                                  key={item.key}
-                                  className={cn(
-                                    "inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px]",
-                                    item.done
-                                      ? "border-border/70 bg-background text-foreground"
-                                      : "border-dashed border-warning-foreground/35 bg-warning/15 text-warning-foreground",
-                                  )}
-                                >
-                                  {item.done ? (
-                                    <CheckCircle2Icon
-                                      className="size-3 text-success-foreground"
-                                      aria-hidden="true"
-                                    />
-                                  ) : (
-                                    <CircleDashedIcon className="size-3" aria-hidden="true" />
-                                  )}
-                                  {item.label}
-                                </span>
-                              ))}
-                            </div>
+                            <AccountReadinessList items={readiness} />
                           </div>
                         )}
 
@@ -460,96 +584,16 @@ export function AccountsPage() {
           </div>
         )}
 
-        <Dialog open={zoomQr !== null} onOpenChange={(o) => !o && setZoomQr(null)}>
-          <DialogContent data-private-surface="" className="sm:max-w-xs">
-            <DialogHeader className="min-w-0 pr-8">
-              <DialogTitle className="truncate leading-snug">{zoomQr?.name} · 收款码</DialogTitle>
-              <DialogDescription>请核对扫码显示的收款人。</DialogDescription>
-            </DialogHeader>
-            {zoomQr && (
-              <div className="flex flex-col items-center gap-3">
-                <div className="rounded-xl border bg-white p-3.5 shadow-xs">
-                  <QrCode value={zoomQr.payload} className="size-52" label={`${zoomQr.name} 收款码`} />
-                </div>
-                <CopyText
-                  subtle
-                  value={zoomQr.payload}
-                  label="收款码链接"
-                  truncate
-                  className="max-w-full text-xs text-muted-foreground"
-                />
-              </div>
-            )}
-            <DialogFooter showCloseButton />
-          </DialogContent>
-        </Dialog>
+        <AccountQrZoomDialog
+          open={zoomQr !== null}
+          onOpenChange={(o) => !o && setZoomQr(null)}
+          accountName={zoomQr?.name}
+          description="请核对扫码显示的收款人。"
+          payload={zoomQr?.payload ?? null}
+          qrLabel={`${zoomQr?.name ?? ""} 收款码`}
+        />
 
-        <Dialog open={createOpen} onOpenChange={(o) => !creating && setCreateOpen(o)}>
-          <DialogContent className="sm:max-w-md">
-            <DialogHeader className="min-w-0 pr-8">
-              <DialogTitle className="leading-snug">添加支付宝收款账号</DialogTitle>
-              <DialogDescription>
-                先填写备注名称，下一步配置收款码和密钥。
-              </DialogDescription>
-            </DialogHeader>
-            <form onSubmit={(e) => void handleCreate(e)} className="flex flex-col gap-4">
-              <FieldGroup>
-                <Field data-invalid={Boolean(createError) || undefined}>
-                  <FieldLabel htmlFor="na-name">账号备注名称 *</FieldLabel>
-                  <Input
-                    id="na-name"
-                    maxLength={80}
-                    autoFocus
-                    value={name}
-                    disabled={creating}
-                    onChange={(e) => {
-                      setName(e.target.value);
-                      if (createError) setCreateError(null);
-                    }}
-                    placeholder="例如：主收款支付宝"
-                  />
-                  {createError && <FieldError>{createError}</FieldError>}
-                </Field>
-                <Field data-invalid={Boolean(appIdError) || undefined}>
-                  <FieldLabel htmlFor="na-appid">开放平台 AppID（可选）</FieldLabel>
-                  <Input
-                    id="na-appid"
-                    value={appId}
-                    disabled={creating}
-                    aria-invalid={Boolean(appIdError) || undefined}
-                    onChange={(e) => {
-                      const next = e.target.value;
-                      setAppId(next);
-                      setAppIdError(validateAppIdInput(next));
-                    }}
-                    placeholder="202100…"
-                    className="font-mono"
-                  />
-                  {appIdError ? (
-                    <FieldError>{appIdError}</FieldError>
-                  ) : appId.trim() && !/^\d{14,20}$/.test(appId.trim()) ? (
-                    <FieldDescription className="text-warning-foreground">
-                      支付宝开放平台正式 AppID 通常为 16 位数字（如 202100…），请核对后再连接测试。
-                    </FieldDescription>
-                  ) : null}
-                </Field>
-              </FieldGroup>
-              <DialogFooter>
-                <Button
-                  type="button"
-                  variant="outline"
-                  disabled={creating}
-                  onClick={() => setCreateOpen(false)}
-                >
-                  取消
-                </Button>
-                <Button type="submit" disabled={creating}>
-                  <ButtonBusyContent pending={creating}>创建并配置</ButtonBusyContent>
-                </Button>
-              </DialogFooter>
-            </form>
-          </DialogContent>
-        </Dialog>
+        {!demoReadOnly && <CreateAccountDialog open={createOpen} onClose={() => setCreateOpen(false)} />}
       </div>
     </PageShell>
   );

@@ -1,43 +1,35 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { EpayStore } from "../epay/store.ts";
-import { indexPendingWebhooks, LIVE_NOTIFICATION_TARGET } from "../notifications/live-target.ts";
+import { deleteOwnerAssets } from "../checkout-themes/store.ts";
+import { nextDispatchSite } from "../notifications/dispatch-index.ts";
 import type { DatabaseSync } from "node:sqlite";
 import type { AppDatabase } from "../database/database.ts";
 import { appendAuditEvent, IdentityTransaction } from "../database/identity-store.ts";
+import { assertChangedOnce, statementFor } from "../database/statement.ts";
 import { auditChanges, auditSiteContext, redactedAuditChange, type AuditChange } from "../audit/context.ts";
-import { fingerprintApiSecret } from "../identity/service.ts";
-import { fingerprintSecret, isCanonicalSecret } from "../settings/model.ts";
 import type { SiteSecretPurpose } from "../settings/crypto.ts";
 import type { SettingsAuditContext } from "../settings/store.ts";
-import { SiteSecretCipher } from "./crypto.ts";
+import { SiteSecretCipher, merchantSecret } from "./crypto.ts";
+import { apiKeyId } from "../security/api-signature.ts";
+import { CHECKOUT_FIELDS } from "../shared/checkout-display.ts";
 import { checkoutLogoVersion } from "../shared/checkout-logo.ts";
 import {
   changeSiteClientIdInputSchema, fingerprintSiteClientIdChange,
   fingerprintSiteCreationPayload,
-  createSiteInputSchema, generateSiteClientId, siteClientIdSchema, siteConfigurationSchema,
+  createSiteInputSchema, generateSiteClientId, siteClientIdSchema,
   sitePolicySchema, updateSiteDefaultsInputSchema, updateSiteInputSchema,
   type SiteConfiguration, type SitePolicy, type SiteSnapshot,
 } from "./model.ts";
+import {
+  decryptSiteSecret, readPrevious, readSecret, readSite, readSitePage, recordedSite,
+  requiredSite, secretFingerprint, siteByPublicId, SiteError, siteInteger, type SecretRow,
+} from "./records.ts";
+
+export { exportSiteSecret, readSite, requiredSite, SiteError, type SiteErrorCode } from "./records.ts";
 
 type DatabaseOwner = Pick<AppDatabase, "read" | "write" | "instanceId">;
-const SITE_POLICY_AUDIT_FIELDS = ["orders.order_ttl_seconds", "orders.allow_zero_amount_offset", "orders.amount_offset_maximum_cents", "orders.amount_reduction_maximum_cents", "orders.amount_reuse_cooldown_seconds", "orders.pending_order_limit",
-  "display.checkout_theme_id", "display.checkout_theme_mode", "display.checkout_desktop_layout", "display.checkout_split_reverse",
-  "display.checkout_brand_accent", "display.checkout_brand_color", "display.checkout_brand_secondary_color", "display.checkout_bg_color_light", "display.checkout_bg_color_dark",
-  "display.checkout_surface_style", "display.checkout_card_style", "display.checkout_card_width", "display.checkout_density", "display.checkout_corner_style", "display.checkout_font_style", "display.checkout_amount_emphasis",
-  "display.checkout_button_style", "display.checkout_button_pill", "display.checkout_logo_png_base64", "display.checkout_logo_shape",
-  "display.checkout_qr_dot_style", "display.checkout_qr_center_badge", "display.checkout_qr_frame_style", "display.checkout_qr_fg_color", "display.checkout_qr_size",
-  "display.checkout_bg_blur", "display.checkout_bg_overlay", "display.checkout_banner_height", "display.checkout_banner_align", "display.checkout_custom_css", "display.checkout_support_qr_label",
-  "display.checkout_locale", "display.checkout_show_locale_toggle", "display.checkout_auto_return_seconds",
-  "display.checkout_name", "display.checkout_subtitle", "display.checkout_help_url", "display.checkout_help_label",
-  "display.checkout_show_brand", "display.checkout_show_product_name",
-  "display.checkout_show_merchant_order_no", "display.checkout_show_countdown", "display.checkout_show_amount_adjustment",
-  "display.checkout_show_alipay_launch", "display.checkout_show_theme_toggle",
-  "display.checkout_show_payment_instructions", "display.checkout_show_expired_detail", "display.checkout_show_disputed_detail", "display.checkout_show_closed_detail",
-  "display.checkout_payment_instructions", "display.checkout_adjustment_hint", "display.checkout_notice", "display.checkout_notice_tone",
-  "display.checkout_trust_badges", "display.checkout_pay_heading", "display.checkout_query_button_label", "display.checkout_footer_text",
-  "display.checkout_highlights", "display.checkout_faq", "display.checkout_confirmed_guide",
-  "display.checkout_summary_blocks", "display.checkout_payment_blocks",
-  "display.checkout_confirmed_detail", "display.checkout_expired_detail", "display.checkout_disputed_detail", "display.checkout_closed_detail",
+const SITE_POLICY_AUDIT_FIELDS = ["orders.order_ttl_seconds", "orders.amount_offset_mode", "orders.allow_zero_amount_offset", "orders.amount_offset_maximum_cents", "orders.amount_reuse_cooldown_seconds", "orders.pending_order_limit",
+  ...Object.keys(CHECKOUT_FIELDS).map((key) => `display.${key}`),
   "notification_delivery.timeout_milliseconds",
   "notification_delivery.maximum_attempts", "notification_delivery.retry_base_seconds", "notification_delivery.retry_maximum_seconds"];
 const SITE_AUDIT_FIELDS = ["name", "accepting_orders", "notifications_enabled", "notification_origin", "return_origin", "collection.mode", "collection.accounts",
@@ -60,33 +52,49 @@ function summarizeConfigurationForAudit(configuration: SiteConfiguration): SiteC
     policy: summarizePolicyForAudit(configuration.policy),
   };
 }
-interface SiteRow {
-  client_id: string; api_client_id: string; revision: number | bigint; configuration: string;
-  has_api_secret: number | bigint; has_webhook_secret: number | bigint;
-  webhook_key_id?: string | null;
-  created_at: number | bigint; updated_at: number | bigint; deleted_at: number | bigint | null;
-}
-interface SecretRow {
-  secret_version: number | bigint; cipher_version: number | bigint; nonce: Uint8Array;
-  ciphertext: Uint8Array; authentication_tag: Uint8Array; secret_fingerprint: string;
-}
-export type SiteErrorCode = "site_not_found" | "site_revision_conflict" | "site_operation_conflict" | "site_client_id_conflict" | "site_has_history" | "site_paused" | "site_order_limit_exceeded" | "site_secret_missing" | "site_collection_required" | "site_collection_invalid";
-export class SiteError extends Error {
-  readonly code: SiteErrorCode;
-  readonly retryAfterSeconds: number | undefined;
-  constructor(code: SiteErrorCode, message: string, retryAfterSeconds?: number) {
-    super(message); this.name = "SiteError"; this.code = code; this.retryAfterSeconds = retryAfterSeconds;
-  }
+const currentRevision = statementFor("SELECT 1 FROM sites WHERE client_id=? AND revision=? AND deleted_at IS NULL");
+const advanceRevision = statementFor(`
+  UPDATE sites SET revision = revision + 1, updated_at = ?
+   WHERE client_id = ? AND revision = ? AND deleted_at IS NULL
+`);
+const clearGrace = statementFor("DELETE FROM site_secret_grace WHERE client_id = ? AND secret_name = ?");
+const keepGrace = statementFor(`
+  INSERT INTO site_secret_grace(
+    client_id, secret_name, secret_version, key_version, key_id, cipher_version,
+    nonce, ciphertext, authentication_tag, secret_fingerprint, expires_at
+  )
+  SELECT client_id, secret_name, secret_version, ?, ?, cipher_version,
+         nonce, ciphertext, authentication_tag, secret_fingerprint, ?
+    FROM site_secrets WHERE client_id = ? AND secret_name = ?
+`);
+const storeSecret = statementFor(`
+  INSERT INTO site_secrets(
+    client_id, secret_name, secret_version, cipher_version, nonce, ciphertext,
+    authentication_tag, secret_fingerprint, updated_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(client_id, secret_name) DO UPDATE SET
+    secret_version = excluded.secret_version, cipher_version = excluded.cipher_version,
+    nonce = excluded.nonce, ciphertext = excluded.ciphertext,
+    authentication_tag = excluded.authentication_tag,
+    secret_fingerprint = excluded.secret_fingerprint, updated_at = excluded.updated_at
+`);
+
+function clearPrevious(connection: DatabaseSync, site: SiteSnapshot, purpose: SiteSecretPurpose): boolean {
+  const expires = purpose === "api_secret" ? site.apiPreviousExpiresAt : site.webhookPreviousExpiresAt;
+  const { changes } = clearGrace(connection).run(site.clientId, purpose);
+  if (expires === null && !changes) return false;
+  assertChangedOnce(changes, "site secret grace removal");
+  return true;
 }
 
 export class SiteStore {
   readonly #database: DatabaseOwner;
   readonly #cipher: SiteSecretCipher;
-  readonly #epay: EpayStore;
+  readonly epay: EpayStore;
   constructor(database: DatabaseOwner, masterKey: Uint8Array) {
     this.#database = database;
     this.#cipher = new SiteSecretCipher(masterKey, database.instanceId());
-    this.#epay = new EpayStore(database, masterKey);
+    this.epay = new EpayStore(database, masterKey);
   }
 
   get(clientId: string): SiteSnapshot | null {
@@ -98,15 +106,7 @@ export class SiteStore {
     if (typeof search !== "string" || search.length > 128) throw new RangeError("website search is invalid");
     if (afterClientId !== null) siteClientIdSchema.parse(afterClientId);
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new RangeError("website page limit is invalid");
-    return this.#database.read(connection => {
-      const publicId = hasApiClientIds(connection) ? "public.api_client_id" : "site.client_id";
-      return (connection.prepare(siteSelect(connection) +
-        ` WHERE site.deleted_at IS NULL AND (? IS NULL OR site.client_id > ?)
-          AND (? = '' OR instr(lower(site.client_id), lower(?)) > 0 OR instr(lower(${publicId}), lower(?)) > 0
-            OR instr(lower(json_extract(site.configuration, '$.name')), lower(?)) > 0)
-          ORDER BY site.client_id LIMIT ?`,
-      ).all(afterClientId, afterClientId, search, search, search, search, limit) as unknown as SiteRow[]).map(row => mapSite(row, connection));
-    });
+    return this.#database.read(connection => readSitePage(connection, afterClientId, limit, search));
   }
 
   checkOrderAdmission(clientId: string, now = Date.now()): void {
@@ -146,22 +146,26 @@ export class SiteStore {
         if (previous.request_fingerprint !== fingerprint) {
           throw new SiteError("site_operation_conflict", "创建请求已用于其他网站配置。");
         }
-        const row = connection.prepare(siteSelect(connection) + " WHERE site.client_id = ?").get(previous.client_id) as unknown as SiteRow | undefined;
-        if (!row) throw new Error("website creation record has no website");
-        return mapSite(row);
+        return recordedSite(connection, previous.client_id, "website creation record has no website");
       }
       const clientId = parsed.client_id ?? generateSiteClientId();
       requireUnusedClientId(connection, clientId);
       const configuration = resolveSiteCollection(connection, parsed.configuration);
       new IdentityTransaction(connection).ensureApiClientIdentity(clientId, now);
       connection.prepare("INSERT INTO sites(client_id, revision, configuration, created_at, updated_at, deleted_at) VALUES (?, 0, ?, ?, ?, NULL)").run(clientId, JSON.stringify(configuration), now, now);
-      if (hasApiClientIds(connection)) {
-        connection.prepare("INSERT INTO site_api_client_ids(api_client_id, client_id, is_current, created_at) VALUES (?, ?, 1, ?)").run(clientId, clientId, now);
-      }
-      this.#epay.initializeSite(connection, clientId, audit, now);
-      connection.prepare("INSERT INTO site_creation_requests(operation_id, request_fingerprint, client_id, created_at) VALUES (?, ?, ?, ?)").run(parsed.operation_id, fingerprint, clientId, now);
-      auditSite(connection, audit, "site.created", clientId, now, { revision: 0 }, auditChanges(null, summarizeConfigurationForAudit(requiredSite(connection, clientId).configuration), SITE_AUDIT_FIELDS));
-      return requiredSite(connection, clientId);
+      connection.prepare(
+        "INSERT INTO site_api_client_ids(api_client_id, client_id, is_current, created_at) VALUES (?, ?, 1, ?)",
+      ).run(clientId, clientId, now);
+      this.epay.initializeSite(connection, clientId, audit, now);
+      const recorded = connection.prepare(`
+        INSERT INTO site_creation_requests(operation_id, request_fingerprint, client_id, created_at)
+        VALUES (?, ?, ?, ?)
+      `).run(parsed.operation_id, fingerprint, clientId, now);
+      assertChangedOnce(recorded.changes, "site creation request");
+      const created = requiredSite(connection, clientId);
+      auditSite(connection, audit, "site.created", clientId, now, { revision: 0 },
+        auditChanges(null, summarizeConfigurationForAudit(created.configuration), SITE_AUDIT_FIELDS));
+      return created;
     });
   }
 
@@ -176,27 +180,25 @@ export class SiteStore {
         if (previous.client_id !== clientId || previous.request_fingerprint !== fingerprint) {
           throw new SiteError("site_operation_conflict", "操作编号已用于其他客户端 ID 修改请求。");
         }
-        const row = connection.prepare(siteSelect(connection) + " WHERE site.client_id = ?").get(clientId) as unknown as SiteRow | undefined;
-        if (!row) throw new Error("client ID change record has no website");
-        return mapSite(row);
+        return recordedSite(connection, clientId, "client ID change record has no website");
       }
       const current = requiredSite(connection, clientId);
       checkRevision(current.revision, parsed.revision);
       const didChange = current.apiClientId !== parsed.client_id;
       const latest = connection.prepare("SELECT max(created_at) AS at FROM site_client_id_changes WHERE client_id=?").get(clientId)?.at;
-      const writtenAt = integer(Math.max(now, current.updatedAt + 1, latest == null ? 0 : Number(latest) + 1));
+      const writtenAt = siteInteger(Math.max(now, current.updatedAt + 1, latest == null ? 0 : Number(latest) + 1));
       if (didChange) {
         requireUnusedClientId(connection, parsed.client_id);
         changed(connection.prepare("UPDATE site_api_client_ids SET is_current = 0, retired_at = ? WHERE client_id = ? AND is_current = 1 AND retired_at IS NULL")
           .run(writtenAt, clientId).changes);
         connection.prepare("INSERT INTO site_api_client_ids(api_client_id, client_id, is_current, created_at) VALUES (?, ?, 1, ?)")
           .run(parsed.client_id, clientId, writtenAt);
-        changed(connection.prepare("UPDATE sites SET revision = revision + 1, updated_at = ? WHERE client_id = ? AND revision = ? AND deleted_at IS NULL")
-          .run(writtenAt, clientId, parsed.revision).changes);
+        changed(advanceRevision(connection).run(writtenAt, clientId, parsed.revision).changes);
       }
-      connection.prepare(`INSERT INTO site_client_id_changes(operation_id, client_id, request_fingerprint,
+      const recorded = connection.prepare(`INSERT INTO site_client_id_changes(operation_id, client_id, request_fingerprint,
         previous_api_client_id, next_api_client_id, revision, changed, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
         .run(parsed.operation_id, clientId, fingerprint, current.apiClientId, parsed.client_id, parsed.revision, Number(didChange), writtenAt);
+      assertChangedOnce(recorded.changes, "site client ID change");
       auditSite(connection, audit, "site.client_id_changed", clientId, writtenAt, {
         operation_id: parsed.operation_id, request_fingerprint: fingerprint,
         previous_api_client_id: current.apiClientId, next_api_client_id: parsed.client_id,
@@ -214,15 +216,17 @@ export class SiteStore {
       checkRevision(current.revision, parsed.revision);
       const configuration = resolveSiteCollection(connection, { ...parsed.configuration, collection: parsed.configuration.collection ?? current.configuration.collection });
       if (parsed.configuration.notifications_enabled && !readSecret(connection, clientId, "webhook_secret")) {
-        const epayAvailable = connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'epay_credentials'").get();
-        const epayKey = epayAvailable && connection.prepare(`SELECT 1 FROM epay_credentials
+        const epayKey = connection.prepare(`SELECT 1 FROM epay_credentials
           WHERE site_id = ? AND purpose IN ('v1_key', 'v2_platform') AND retired_at IS NULL LIMIT 1`).get(clientId);
         if (!epayKey) throw new SiteError("site_secret_missing", "开启通知前请先生成通知签名密钥或易支付通知密钥。");
       }
       changed(connection.prepare("UPDATE sites SET configuration = ?, revision = revision + 1, updated_at = max(updated_at, ?) WHERE client_id = ? AND revision = ? AND deleted_at IS NULL")
         .run(JSON.stringify(configuration), now, clientId, parsed.revision).changes);
-      auditSite(connection, audit, "site.updated", clientId, now, { revision: parsed.revision + 1 }, auditChanges(summarizeConfigurationForAudit(current.configuration), summarizeConfigurationForAudit(requiredSite(connection, clientId).configuration), SITE_AUDIT_FIELDS));
-      return requiredSite(connection, clientId);
+      const updated = requiredSite(connection, clientId);
+      auditSite(connection, audit, "site.updated", clientId, now, { revision: parsed.revision + 1 },
+        auditChanges(summarizeConfigurationForAudit(current.configuration),
+          summarizeConfigurationForAudit(updated.configuration), SITE_AUDIT_FIELDS));
+      return updated;
     });
   }
 
@@ -231,27 +235,20 @@ export class SiteStore {
     return this.#database.write(connection => {
       const current = requiredSite(connection, clientId);
       checkRevision(current.revision, revision);
-      if (hasApiClientIds(connection)) {
-        const latest = connection.prepare("SELECT max(created_at) AS at FROM site_client_id_changes WHERE client_id=?").get(clientId)?.at;
-        now = integer(Math.max(now, current.updatedAt, latest == null ? 0 : Number(latest)));
-      }
-      const hasArchivedOrders = connection
-        .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'archived_order_keys'")
-        .get() !== undefined;
-      if (
-        connection.prepare("SELECT 1 FROM payment_orders WHERE api_client_id = ? LIMIT 1").get(clientId) ||
-        (hasArchivedOrders &&
-          connection.prepare("SELECT 1 FROM archived_order_keys WHERE api_client_id = ? LIMIT 1").get(clientId))
-      ) {
-        throw new SiteError("site_has_history", "有历史订单的网站不能删除，请使用暂停接单。");
-      }
-      connection.prepare("UPDATE api_client_config SET enabled = 0, updated_at = max(updated_at, ?) WHERE client_id = ?").run(now, clientId);
-      if (hasApiClientIds(connection)) {
-        changed(connection.prepare("UPDATE site_api_client_ids SET retired_at = max(created_at, ?) WHERE client_id = ? AND is_current = 1 AND retired_at IS NULL")
-          .run(Math.max(now, current.updatedAt), clientId).changes);
-      }
+      const latest = connection.prepare("SELECT max(created_at) AS at FROM site_client_id_changes WHERE client_id=?").get(clientId)?.at;
+      now = siteInteger(Math.max(now, current.updatedAt, latest == null ? 0 : Number(latest)));
+      const history = connection.prepare(
+        `SELECT 1 FROM payment_orders WHERE api_client_id = ?
+         UNION ALL SELECT 1 FROM archived_order_keys WHERE api_client_id = ? LIMIT 1`,
+      ).get(clientId, clientId);
+      if (history) throw new SiteError("site_has_history", "有历史订单的网站不能删除，请使用暂停接单。");
+      const disabled = connection.prepare("UPDATE api_client_config SET enabled = 0, updated_at = max(updated_at, ?) WHERE client_id = ?")
+        .run(now, clientId);
+      assertChangedOnce(disabled.changes, "site credential deactivation");
+      changed(connection.prepare("UPDATE site_api_client_ids SET retired_at = max(created_at, ?) WHERE client_id = ? AND is_current = 1 AND retired_at IS NULL")
+        .run(now, clientId).changes);
       if (connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'checkout_assets'").get()) {
-        connection.prepare("DELETE FROM checkout_assets WHERE owner_type = 'site' AND owner_id = ?").run(clientId);
+        deleteOwnerAssets(connection, "site", clientId);
       }
       changed(connection.prepare("UPDATE sites SET deleted_at = max(updated_at, ?), updated_at = max(updated_at, ?), revision = revision + 1 WHERE client_id = ? AND revision = ? AND deleted_at IS NULL")
         .run(now, now, clientId, revision).changes);
@@ -259,30 +256,79 @@ export class SiteStore {
     });
   }
 
-  rotateSecret(clientId: string, purpose: SiteSecretPurpose, revision: number, audit: SettingsAuditContext, now = Date.now()): { site: SiteSnapshot; secret: string; keyId?: string | null } {
+  /** Run only after validating the master key. A failed exchange leaves every old seed and the marker intact. */
+  finishNativeUpgrade(connection: DatabaseSync, now = Date.now()): void {
+    if (!connection.prepare("SELECT 1 FROM system_metadata WHERE key='native_key_upgrade_pending'").get()) return;
+    const rows = connection.prepare(`SELECT s.* FROM site_secrets s JOIN sites site ON site.client_id = s.client_id
+      WHERE site.deleted_at IS NULL ORDER BY s.client_id, s.secret_name`).all() as unknown as
+      Array<SecretRow & {client_id: string; secret_name: SiteSecretPurpose}>;
+    for (const row of rows) {
+      decryptSiteSecret(this.#cipher, row.client_id, row.secret_name, row);
+      const current = requiredSite(connection, row.client_id);
+      this.#replaceSecret(connection, current, row.secret_name, now, 0);
+      appendAuditEvent(connection, { actorType: "SYSTEM", action: "site.native_key_upgraded", outcome: "SUCCESS",
+        subjectType: "website", subjectId: row.client_id, occurredAt: Math.max(current.updatedAt, now),
+        details: { purpose: row.secret_name, version: siteInteger(row.secret_version) + 1 } });
+    }
+    const cleared = connection.prepare("DELETE FROM system_metadata WHERE key='native_key_upgrade_pending'").run();
+    assertChangedOnce(cleared.changes, "native key upgrade completion");
+  }
+
+  rotateSecret(clientId: string, purpose: SiteSecretPurpose, revision: number, audit: SettingsAuditContext, now = Date.now(), graceSeconds = 86_400) {
     siteClientIdSchema.parse(clientId);
+    if (!Number.isInteger(graceSeconds) || graceSeconds < 0 || graceSeconds > 2_592_000) throw new RangeError("invalid grace period");
     if (purpose !== "api_secret" && purpose !== "webhook_secret") throw new RangeError("invalid website secret purpose");
     return this.#database.write(connection => {
       const current = requiredSite(connection, clientId);
       checkRevision(current.revision, revision);
-      const previous = readSecret(connection, clientId, purpose);
-      const version = previous ? integer(previous.secret_version) + 1 : 1;
-      const secret = randomBytes(32).toString("base64url");
-      const fingerprint = secretFingerprint(purpose, secret);
-      const encrypted = this.#cipher.encrypt(clientId, purpose, version, secret);
-      const writtenAt = Math.max(now, current.updatedAt);
-      connection.prepare(
-        "INSERT INTO site_secrets(client_id, secret_name, secret_version, cipher_version, nonce, ciphertext, authentication_tag, secret_fingerprint, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(client_id, secret_name) DO UPDATE SET secret_version = excluded.secret_version, cipher_version = excluded.cipher_version, nonce = excluded.nonce, ciphertext = excluded.ciphertext, authentication_tag = excluded.authentication_tag, secret_fingerprint = excluded.secret_fingerprint, updated_at = excluded.updated_at",
-      ).run(clientId, purpose, version, encrypted.cipherVersion, encrypted.nonce, encrypted.ciphertext, encrypted.authenticationTag, fingerprint, writtenAt);
-      let keyId: string | undefined;
-      if (purpose === "api_secret") new IdentityTransaction(connection).syncApiClient(clientId, fingerprint, writtenAt);
-      else keyId = syncSiteSigningKey(connection, clientId, fingerprint, writtenAt);
-      changed(connection.prepare("UPDATE sites SET revision = revision + 1, updated_at = ? WHERE client_id = ? AND revision = ? AND deleted_at IS NULL").run(writtenAt, clientId, revision).changes);
-      auditSite(connection, audit, "site.secret_rotated", clientId, writtenAt, { purpose, revision: revision + 1, version });
-      const updated = requiredSite(connection, clientId);
-      return purpose === "webhook_secret"
-        ? { site: updated, secret, keyId: keyId ?? updated.webhookKeyId }
-        : { site: updated, secret };
+      const result = this.#replaceSecret(connection, current, purpose, now, graceSeconds);
+      auditSite(connection, audit, "site.secret_rotated", clientId, result.site.updatedAt,
+        { purpose, revision: revision + 1, version: result.version, grace_seconds: graceSeconds });
+      return { site: result.site, secret: result.secret, keyId: result.keyId };
+    });
+  }
+
+  #replaceSecret(connection: DatabaseSync, current: SiteSnapshot, purpose: SiteSecretPurpose, now: number, graceSeconds: number) {
+    const { clientId, revision } = current;
+    const previous = readSecret(connection, clientId, purpose);
+    const version = previous ? siteInteger(previous.secret_version) + 1 : 1;
+    const secret = randomBytes(32).toString("base64url");
+    const fingerprint = secretFingerprint(purpose, secret);
+    const encrypted = this.#cipher.encrypt(clientId, purpose, version, secret);
+    const writtenAt = Math.max(now, current.updatedAt);
+    clearPrevious(connection, current, purpose);
+    if (previous && graceSeconds > 0) {
+      const prior = purpose === "api_secret"
+        ? new IdentityTransaction(connection).activeApiClient(clientId)
+        : connection.prepare("SELECT key_version AS keyVersion FROM webhook_signing_keys WHERE client_id=? AND retired_at IS NULL")
+          .get(clientId) as { keyVersion: number | bigint } | undefined;
+      const priorId = purpose === "api_secret" ? current.apiKeyId : current.webhookKeyId;
+      if (!prior || !priorId) throw new Error("missing active site key");
+      const retained = keepGrace(connection).run(prior.keyVersion, priorId, writtenAt + graceSeconds * 1000, clientId, purpose);
+      assertChangedOnce(retained.changes, "site secret grace insertion");
+    }
+    const saved = storeSecret(connection).run(
+      clientId, purpose, version, encrypted.cipherVersion, encrypted.nonce,
+      encrypted.ciphertext, encrypted.authenticationTag, fingerprint, writtenAt,
+    );
+    assertChangedOnce(saved.changes, "site secret replacement");
+    if (purpose === "api_secret") new IdentityTransaction(connection).syncApiClient(clientId, fingerprint, writtenAt);
+    else syncSiteSigningKey(connection, clientId, fingerprint, writtenAt);
+    changed(advanceRevision(connection).run(writtenAt, clientId, revision).changes);
+    const updated = requiredSite(connection, clientId);
+    return { site: updated, secret: merchantSecret(purpose, secret), version,
+      keyId: purpose === "webhook_secret" ? updated.webhookKeyId : updated.apiKeyId };
+  }
+
+  revokePrevious(clientId: string, purpose: SiteSecretPurpose, revision: number, audit: SettingsAuditContext, now = Date.now()) {
+    return this.#database.write(connection => {
+      const current = requiredSite(connection, clientId);
+      checkRevision(current.revision, revision);
+      if (!clearPrevious(connection, current, purpose)) return current;
+      const at = Math.max(now, current.updatedAt);
+      changed(advanceRevision(connection).run(at, clientId, revision).changes);
+      auditSite(connection, audit, "site.secret_previous_revoked", clientId, at, { purpose, revision: revision + 1 });
+      return requiredSite(connection, clientId);
     });
   }
 
@@ -292,221 +338,145 @@ export class SiteStore {
       requiredSite(connection, clientId);
       const row = readSecret(connection, clientId, purpose);
       if (!row) throw new SiteError("site_secret_missing", "尚未生成该网站的密钥。");
-      const secret = this.#decrypt(clientId, purpose, row);
+      const secret = decryptSiteSecret(this.#cipher, clientId, purpose, row);
       auditSite(connection, audit, "site.secret_viewed", clientId, now, { purpose });
       return secret;
     });
   }
 
-  credential(apiClientId: string): { clientId: string; apiClientId: string; keyVersion: number; secretFingerprint: string; secret: string } | null {
+  credential(apiClientId: string, keyId?: string, now = Date.now()) {
     if (!siteClientIdSchema.safeParse(apiClientId).success) return null;
     return this.#database.read(connection => {
-      const mapping = hasApiClientIds(connection)
-        ? connection.prepare("SELECT client_id FROM site_api_client_ids WHERE api_client_id = ? AND retired_at IS NULL").get(apiClientId) as { client_id: string } | undefined
-        : { client_id: apiClientId };
-      if (!mapping) return null;
-      const clientId = mapping.client_id;
-      if (!readSite(connection, clientId)) return null;
+      const site = siteByPublicId(connection, apiClientId);
+      if (!site) return null;
+      const { clientId } = site;
       const active = new IdentityTransaction(connection).activeApiClient(clientId);
       if (!active?.enabled) return null;
+      if (keyId && apiKeyId(active.secretFingerprint) !== keyId) {
+        const previous = readPrevious(connection, clientId, "api_secret", now);
+        if (!previous || previous.key_id !== keyId || apiKeyId(previous.secret_fingerprint) !== keyId) return null;
+        return { clientId, apiClientId, keyVersion: siteInteger(previous.key_version), secretFingerprint: previous.secret_fingerprint,
+          secret: decryptSiteSecret(this.#cipher, clientId, "api_secret", previous) };
+      }
       const row = readSecret(connection, clientId, "api_secret");
       if (!row || row.secret_fingerprint !== active.secretFingerprint) throw new Error("website API credential is inconsistent");
-      return { clientId, apiClientId, keyVersion: active.keyVersion, secretFingerprint: active.secretFingerprint, secret: this.#decrypt(clientId, "api_secret", row) };
+      return { clientId, apiClientId, keyVersion: active.keyVersion, secretFingerprint: active.secretFingerprint, secret: decryptSiteSecret(this.#cipher, clientId, "api_secret", row) };
     });
   }
 
-  indexNotificationPage(): boolean {
-    return this.#database.read(connection => indexPendingWebhooks(connection, true));
-  }
-
-  nextNotificationSite(afterClientId: string | null, now: number): string | null {
+  nextNotificationSite(afterClientId: string | null, now: number, busy: ReadonlySet<string> = new Set()): string | null {
     if (afterClientId !== null) siteClientIdSchema.parse(afterClientId);
-    return this.#database.read(connection => {
-      indexPendingWebhooks(connection);
-      const row = connection.prepare(
-        `SELECT site.client_id FROM sites AS site WHERE site.deleted_at IS NULL
-          AND json_extract(site.configuration, '$.notifications_enabled') = 1
-          AND (EXISTS (
-            SELECT 1 FROM pending_webhooks AS pending
-             WHERE pending.client_id = site.client_id
-               AND pending.allowed_origin = json_extract(site.configuration, '$.notification_origin'))
-          OR EXISTS (
-            SELECT 1 FROM webhook_deliveries AS delivery CROSS JOIN webhook_targets AS target
-            WHERE delivery.status IN ('PENDING', 'RETRY_WAIT', 'LEASED')
-              AND target.target_id = delivery.target_id AND target.api_client_id = site.client_id AND ${LIVE_NOTIFICATION_TARGET}
-              AND json_extract(site.configuration, '$.notification_origin') = target.allowed_origin
-              AND (
-              (delivery.status IN ('PENDING', 'RETRY_WAIT') AND delivery.next_attempt_at <= ?) OR
-              (delivery.status = 'LEASED' AND delivery.lease_expires_at <= ?))))
-          ORDER BY CASE WHEN ? IS NULL OR site.client_id > ? THEN 0 ELSE 1 END, site.client_id LIMIT 1`,
-      ).get(now, now, afterClientId, afterClientId) as { client_id: string } | undefined;
-      return row?.client_id ?? null;
-    });
+    return this.#database.read(connection => nextDispatchSite(connection, afterClientId, now, busy));
+  }
+
+  isCurrentRevision(clientId: string, revision: number): boolean {
+    return this.#database.read(db => currentRevision(db).get(clientId, revision) !== undefined);
+  }
+
+  recordWebhookTest(clientId: string, result: { event_id: string; acknowledged: boolean; http_status: number | null;
+    error_code: string | null; elapsed_ms: number }, audit: SettingsAuditContext, now: number) {
+    this.#database.write(db => appendAuditEvent(db, {
+      actorType: "ADMIN", actorId: audit.actorId, action: "site.webhook_tested", occurredAt: now,
+      subjectType: "website", subjectId: clientId, outcome: result.acknowledged ? "SUCCESS" : "FAILURE",
+      requestId: audit.requestId, remoteAddressHash: audit.remoteAddressHash, context: auditSiteContext(db, clientId),
+      details: { event_id: result.event_id, acknowledged: result.acknowledged, http_status: result.http_status,
+        error_code: result.error_code, elapsed_ms: result.elapsed_ms },
+    }));
   }
 
   notificationSecret(clientId: string): string | null {
+    return this.#readNotificationSite(clientId)?.secret ?? null;
+  }
+
+  notificationSite(clientId: string, requireEnabled: boolean) {
+    siteClientIdSchema.parse(clientId);
+    return this.#readNotificationSite(clientId, requireEnabled);
+  }
+
+  #readNotificationSite(clientId: string, requireEnabled = false) {
     return this.#database.read(connection => {
-      if (!readSite(connection, clientId)) return null;
+      const site = readSite(connection, clientId);
+      if (!site || (requireEnabled && !site.configuration.notifications_enabled)) return null;
       const row = readSecret(connection, clientId, "webhook_secret");
-      return row ? this.#decrypt(clientId, "webhook_secret", row) : null;
+      const secret = row ? decryptSiteSecret(this.#cipher, clientId, "webhook_secret", row) : null;
+      return { site, secret };
     });
   }
 
-  #decrypt(clientId: string, purpose: SiteSecretPurpose, row: SecretRow): string {
-    const plaintext = this.#cipher.decrypt(clientId, purpose, integer(row.secret_version), {
-      cipherVersion: integer(row.cipher_version) as 1, nonce: Buffer.from(row.nonce), ciphertext: Buffer.from(row.ciphertext), authenticationTag: Buffer.from(row.authentication_tag),
+  previousNotificationSecret(clientId: string, now: number) {
+    return this.#database.read(connection => {
+      const row = readPrevious(connection, clientId, "webhook_secret", now);
+      return row ? { keyId: row.key_id, secret: decryptSiteSecret(this.#cipher, clientId, "webhook_secret", row), expiresAt: siteInteger(row.expires_at) } : null;
     });
-    try {
-      const value = plaintext.toString("utf8");
-      if (!isCanonicalSecret(value) || secretFingerprint(purpose, value) !== row.secret_fingerprint) throw new Error("website secret fingerprint is invalid");
-      return value;
-    } finally { plaintext.fill(0); }
   }
 }
 
-export function readSite(connection: DatabaseSync, clientId: string): SiteSnapshot | null {
-  const row = connection.prepare(siteSelect(connection) + " WHERE site.client_id = ? AND site.deleted_at IS NULL").get(clientId) as unknown as SiteRow | undefined;
-  return row ? mapSite(row, connection) : null;
-}
-export function assertSiteCanCreate(connection: DatabaseSync, clientId: string, now: number): SiteConfiguration {
-  const site = requiredSite(connection, clientId);
+// Stop at the limit. Only a full site needs the first expiry for Retry-After.
+const fullSite = statementFor(`
+  WITH pending AS NOT MATERIALIZED (
+    SELECT expires_at FROM payment_orders
+     WHERE api_client_id = ? AND checkout_status = 'OPEN' AND payment_status = 'UNPAID'
+       AND expires_at > ?
+  )
+  SELECT (SELECT MIN(expires_at) FROM pending) AS earliest_expiry
+    FROM pending LIMIT 1 OFFSET ?
+`);
+
+export function assertSiteCanCreate(
+  connection: DatabaseSync,
+  clientId: string,
+  now: number,
+  expectedRevision?: number,
+): SiteConfiguration {
+  const site = readSite(connection, clientId);
+  if (expectedRevision !== undefined && site?.revision !== expectedRevision) {
+    throw new SiteError("site_revision_conflict", "网站配置已变更，请重试下单。");
+  }
+  if (!site) throw new SiteError("site_not_found", "业务网站不存在。");
   if (!site.configuration.accepting_orders) throw new SiteError("site_paused", "该网站已暂停接收新订单。");
   const limit = site.configuration.policy.orders.pending_order_limit;
   if (limit !== null) {
-    const row = connection.prepare("SELECT count(*) AS total, min(expires_at) AS earliest_expiry FROM payment_orders WHERE api_client_id = ? AND checkout_status = 'OPEN' AND payment_status = 'UNPAID' AND expires_at > ?").get(clientId, now) as { total: number | bigint; earliest_expiry: number | bigint | null };
-    if (Number(row.total) >= limit) throw new SiteError("site_order_limit_exceeded", "该网站待付款订单已达到上限。", row.earliest_expiry === null ? undefined : Math.max(1, Math.ceil((Number(row.earliest_expiry) - now) / 1000)));
+    const full = fullSite(connection).get(clientId, now, limit - 1);
+    if (full) {
+      const seconds = Math.ceil((Number(full.earliest_expiry) - now) / 1000);
+      throw new SiteError("site_order_limit_exceeded", "该网站待付款订单已达到上限。", Math.max(1, seconds));
+    }
   }
   return site.configuration;
 }
-function requiredSite(connection: DatabaseSync, clientId: string): SiteSnapshot {
-  const site = readSite(connection, clientId);
-  if (!site) throw new SiteError("site_not_found", "业务网站不存在。");
-  return site;
-}
-const apiClientIdsTableCache = new WeakMap<DatabaseSync, boolean>();
-const scopedWebhookKeysCache = new WeakMap<DatabaseSync, boolean>();
-const parsedSiteConfigurationCache = new WeakMap<
-  DatabaseSync,
-  Map<string, { readonly revision: number; readonly raw: string; readonly configuration: SiteConfiguration }>
->();
-
-function deepFreeze<T>(value: T): T {
-  if (value !== null && typeof value === "object") {
-    Object.freeze(value);
-    for (const child of Object.values(value as Record<string, unknown>)) {
-      deepFreeze(child);
-    }
-  }
-  return value;
-}
-
-function parseCachedSiteConfiguration(
-  connection: DatabaseSync | undefined,
-  clientId: string,
-  revision: number,
-  raw: string,
-): SiteConfiguration {
-  if (!connection) return siteConfigurationSchema.parse(JSON.parse(raw));
-  let cache = parsedSiteConfigurationCache.get(connection);
-  if (!cache) {
-    cache = new Map();
-    parsedSiteConfigurationCache.set(connection, cache);
-  }
-  const existing = cache.get(clientId);
-  if (existing && existing.revision === revision && existing.raw === raw) {
-    return structuredClone(existing.configuration);
-  }
-  const parsed = deepFreeze(siteConfigurationSchema.parse(JSON.parse(raw)));
-  if (cache.size >= 512 && !cache.has(clientId)) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
-  }
-  cache.set(clientId, { revision, raw, configuration: parsed });
-  return structuredClone(parsed);
-}
-
-function mapSite(row: SiteRow, connection?: DatabaseSync): SiteSnapshot {
-  const revision = integer(row.revision);
-  return {
-    clientId: row.client_id,
-    apiClientId: siteClientIdSchema.parse(row.api_client_id),
-    revision,
-    configuration: parseCachedSiteConfiguration(connection, row.client_id, revision, row.configuration),
-    secrets: { api_secret: Boolean(row.has_api_secret), webhook_secret: Boolean(row.has_webhook_secret) },
-    webhookKeyId: typeof row.webhook_key_id === "string" ? row.webhook_key_id : null,
-    createdAt: integer(row.created_at),
-    updatedAt: integer(row.updated_at),
-    deletedAt: row.deleted_at === null ? null : integer(row.deleted_at),
-  };
-}
-function hasApiClientIds(connection: DatabaseSync): boolean {
-  if (apiClientIdsTableCache.get(connection) === true) return true;
-  const present = !!connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'site_api_client_ids'").get();
-  if (present) apiClientIdsTableCache.set(connection, true);
-  return present;
-}
-function hasScopedWebhookKeys(connection: DatabaseSync): boolean {
-  if (scopedWebhookKeysCache.get(connection) === true) return true;
-  const present = !!connection.prepare("SELECT 1 FROM pragma_table_info('webhook_signing_keys') WHERE name = 'client_id'").get();
-  if (present) scopedWebhookKeysCache.set(connection, true);
-  return present;
-}
-function siteSelect(connection: DatabaseSync): string {
-  const keyIdColumn = hasScopedWebhookKeys(connection)
-    ? "(SELECT key_id FROM webhook_signing_keys WHERE client_id = site.client_id AND retired_at IS NULL LIMIT 1) AS webhook_key_id"
-    : "NULL AS webhook_key_id";
-  const secrets = `EXISTS(SELECT 1 FROM site_secrets WHERE client_id = site.client_id AND secret_name = 'api_secret') AS has_api_secret,
-    EXISTS(SELECT 1 FROM site_secrets WHERE client_id = site.client_id AND secret_name = 'webhook_secret') AS has_webhook_secret,
-    ${keyIdColumn}`;
-  if (!hasApiClientIds(connection)) return `SELECT site.*, site.client_id AS api_client_id, ${secrets} FROM sites AS site`;
-  return `SELECT site.*, public.api_client_id, ${secrets} FROM sites AS site
-    LEFT JOIN site_api_client_ids AS public ON public.client_id = site.client_id AND public.is_current = 1`;
-}
 function requireUnusedClientId(connection: DatabaseSync, clientId: string): void {
-  const mapping = hasApiClientIds(connection);
   const occupied = connection.prepare(`SELECT 1 FROM sites WHERE client_id = ?
     UNION ALL SELECT 1 FROM api_client_config WHERE client_id = ?
     UNION ALL SELECT 1 FROM api_client_idempotency_namespaces WHERE namespace_id = ?
-    ${mapping ? "UNION ALL SELECT 1 FROM site_api_client_ids WHERE api_client_id = ?" : ""} LIMIT 1`)
-    .get(clientId, clientId, clientId, ...(mapping ? [clientId] : []));
+    UNION ALL SELECT 1 FROM site_api_client_ids WHERE api_client_id = ? LIMIT 1`)
+    .get(clientId, clientId, clientId, clientId);
   if (occupied) throw new SiteError("site_client_id_conflict", "该网站 ID 已被使用，请换一个。");
 }
 function resolveSiteCollection(connection: DatabaseSync, configuration: SiteConfiguration): SiteConfiguration {
-  if (!connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'alipay_accounts'").get()) return configuration;
-  let collection = configuration.collection;
+  const collection = configuration.collection;
   if (!collection) {
     const rows = connection.prepare("SELECT account_id FROM alipay_accounts WHERE enabled = 1 AND deleted_at IS NULL ORDER BY account_id LIMIT 2").all() as Array<{ account_id: string }>;
     if (rows.length !== 1) throw new SiteError("site_collection_required", "请为网站选择收款账号。");
-    collection = { mode: "FIXED", accounts: [{ account_id: rows[0]!.account_id, weight: 1 }] };
+    return { ...configuration, collection: { mode: "FIXED", accounts: [{ account_id: rows[0]!.account_id, weight: 1 }] } };
   }
+  const lookup = connection.prepare("SELECT 1 FROM alipay_accounts WHERE account_id = ? AND deleted_at IS NULL");
   for (const account of collection.accounts) {
-    if (!connection.prepare("SELECT 1 FROM alipay_accounts WHERE account_id = ? AND deleted_at IS NULL").get(account.account_id)) {
+    if (!lookup.get(account.account_id)) {
       throw new SiteError("site_collection_invalid", "所选收款账号不存在，请重新选择。");
     }
   }
-  return { ...configuration, collection };
+  return configuration;
 }
 function readDefaults(connection: DatabaseSync): { revision: number; policy: SitePolicy } {
   const row = connection.prepare("SELECT revision, policy FROM site_defaults WHERE singleton_key = 1").get() as { revision: number | bigint; policy: string } | undefined;
   if (!row) throw new Error("website defaults are missing");
-  return { revision: integer(row.revision), policy: sitePolicySchema.parse(JSON.parse(row.policy)) };
-}
-function readSecret(connection: DatabaseSync, clientId: string, purpose: SiteSecretPurpose): SecretRow | undefined {
-  return connection.prepare("SELECT * FROM site_secrets WHERE client_id = ? AND secret_name = ?").get(clientId, purpose) as unknown as SecretRow | undefined;
-}
-function integer(value: number | bigint): number {
-  const result = Number(value);
-  if (!Number.isSafeInteger(result) || result < 0) throw new Error("invalid website integer");
-  return result;
+  return { revision: siteInteger(row.revision), policy: sitePolicySchema.parse(JSON.parse(row.policy)) };
 }
 function checkRevision(actual: number, expected: number): void {
   if (!Number.isSafeInteger(expected) || expected < 0 || actual !== expected) throw new SiteError("site_revision_conflict", "网站配置已变更，请刷新后重试。");
 }
 function changed(changes: number | bigint): void {
   if (Number(changes) !== 1) throw new SiteError("site_revision_conflict", "网站配置已变更，请刷新后重试。");
-}
-function secretFingerprint(purpose: SiteSecretPurpose, value: string): string {
-  return purpose === "api_secret" ? fingerprintApiSecret(value) : fingerprintSecret(value, "webhook-signing-key");
 }
 function auditSite(connection: DatabaseSync, audit: SettingsAuditContext, action: string, clientId: string, now: number, details: Record<string, unknown>, changes: readonly AuditChange[] = []): void {
   appendAuditEvent(connection, { occurredAt: now, actorType: "ADMIN", actorId: audit.actorId, action, outcome: "SUCCESS", subjectType: "website", subjectId: clientId, requestId: audit.requestId, remoteAddressHash: audit.remoteAddressHash, details,
@@ -516,10 +486,21 @@ function auditSite(connection: DatabaseSync, audit: SettingsAuditContext, action
 export function syncSiteSigningKey(connection: DatabaseSync, clientId: string, fingerprint: string, now: number): string {
   const active = connection.prepare("SELECT key_version, site_key_version, key_id, secret_fingerprint, activated_at FROM webhook_signing_keys WHERE client_id = ? AND retired_at IS NULL").get(clientId) as { key_version: number | bigint; site_key_version: number | bigint; key_id: string; secret_fingerprint: string; activated_at: number | bigint } | undefined;
   if (active?.secret_fingerprint === fingerprint) return active.key_id;
-  const timestamp = Math.max(now, active ? integer(active.activated_at) : now);
-  if (active) connection.prepare("UPDATE webhook_signing_keys SET retired_at = ? WHERE key_version = ? AND client_id = ? AND retired_at IS NULL").run(timestamp, active.key_version, clientId);
+  const timestamp = Math.max(now, active ? siteInteger(active.activated_at) : now);
+  if (active) {
+    const retired = connection.prepare(`
+      UPDATE webhook_signing_keys SET retired_at = ?
+       WHERE key_version = ? AND client_id = ? AND retired_at IS NULL
+    `).run(timestamp, active.key_version, clientId);
+    assertChangedOnce(retired.changes, "site signing key retirement");
+  }
   const next = connection.prepare("SELECT coalesce(max(key_version), 0) + 1 AS version FROM webhook_signing_keys").get() as { version: number | bigint };
   const keyId = randomUUID();
-  connection.prepare("INSERT INTO webhook_signing_keys(client_id, site_key_version, key_version, key_id, secret_fingerprint, activated_at, retired_at) VALUES (?, ?, ?, ?, ?, ?, NULL)").run(clientId, active ? integer(active.site_key_version) + 1 : 1, next.version, keyId, fingerprint, timestamp);
+  const inserted = connection.prepare(`
+    INSERT INTO webhook_signing_keys(
+      client_id, site_key_version, key_version, key_id, secret_fingerprint, activated_at, retired_at
+    ) VALUES (?, ?, ?, ?, ?, ?, NULL)
+  `).run(clientId, active ? siteInteger(active.site_key_version) + 1 : 1, next.version, keyId, fingerprint, timestamp);
+  assertChangedOnce(inserted.changes, "site signing key activation");
   return keyId;
 }

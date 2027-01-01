@@ -6,9 +6,9 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { EpayClient, epayContent, readEpayConfig, signEpay, verifyEpay, verifyEpayNotification } from '../epay.mjs';
-import { readConfig, createDemoServer } from '../server.mjs';
+import { readConfig, createDemoServer, orderPayload } from '../server.mjs';
 import { DemoStore } from '../store.mjs';
-import { listenForFetch } from './http-server.mjs';
+import { beforeNextTransaction, listenForFetch } from './http-server.mjs';
 
 const merchant = generateKeyPairSync('rsa', { modulusLength: 2048 });
 const platform = generateKeyPairSync('rsa', { modulusLength: 2048 });
@@ -125,6 +125,20 @@ for (const protocol of ['epay_v1', 'epay_v2']) {
     assert.equal((await f.action('retry')).status, 200);
     assert.equal(f.store.get('SHOP-1').snapshot.checkout_status, 'CLOSED');
     assert.equal(f.store.get('SHOP-1').snapshot.checkout_url, null);
+  });
+
+  test(protocol + ' refuses a stale confirmation when a dispute commits just before the callback write', async t => {
+    const f = await orderServerFixture(t, protocol);
+    await f.create();
+    const paid = f.store.get('SHOP-1').snapshot;
+    assert.equal(paid.payment_status, 'CONFIRMED');
+    beforeNextTransaction(f.store, () => f.store.apply({ ...paid, payment_status: 'UNPAID' }, 'api'));
+    assert.equal((await f.callback()).status, 503);
+    assert.equal(f.store.get('SHOP-1').snapshot.payment_status, 'DISPUTED');
+    assert.equal(f.store.events().length, 0);
+    assert.equal(await (await f.callback()).text(), 'success');
+    assert.equal(f.store.get('SHOP-1').snapshot.payment_status, 'CONFIRMED');
+    assert.equal(f.store.events().length, 1);
   });
 
   test(protocol + ' discards a late unpaid response and reprojects verified reconfirmations once', async t => {
@@ -377,6 +391,16 @@ for (const protocol of ['epay_v1', 'epay_v2']) {
     f.state.lookupFailure = '订单不存在。';
     assert.equal((await f.action('retry')).status, 200);
     assert.deepEqual(f.state.createRequests.map(order => order.param), ['']);
+  });
+
+  test(protocol + ' treats a number bound just before the write lock as a retry', async t => {
+    const f = await orderServerFixture(t, protocol);
+    const input = { merchant_order_no: 'SHOP-1', amount: '10.00', product_name: payload.product_name, confirm_real_payment: true };
+    beforeNextTransaction(f.store, () => f.store.prepare(orderPayload(input, f.client.config)));
+    const response = await f.post('/demo/orders', input);
+    assert.equal(response.status, 200);
+    assert.equal(f.store.get('SHOP-1').snapshot.payment_status, 'CONFIRMED');
+    assert.equal(f.state.createRequests.length, 0);
   });
 
   test(protocol + ' never recreates after a callback overtakes a retry lookup', async t => {

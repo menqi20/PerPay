@@ -6,10 +6,10 @@ import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 
 import { AppDatabase } from "../src/database/database.ts";
-import { BASELINE_V54_MIGRATION, UPGRADE_MIGRATIONS, migrationChecksum } from "../src/database/migrations.ts";
+import { BASELINE_V55_MIGRATION, UPGRADE_MIGRATIONS, migrationChecksum } from "../src/database/migrations.ts";
 import { RuntimeSettingsService, RuntimeSettingsStore } from "../src/settings/index.ts";
 import { PROVIDER_TIMING_DEFAULTS } from "../src/settings/provider-defaults.ts";
-import { createV1Database } from "./v1-schema-fixture.ts";
+import { advanceV1Fixture, createV1Database } from "./v1-schema-fixture.ts";
 
 async function withDatabasePath(run: (databasePath: string) => Promise<void>): Promise<void> {
   const tempRoot = realpathSync(tmpdir());
@@ -32,27 +32,23 @@ function baselineDatabase(databasePath: string, started = false): void {
     connection.exec(
       "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, checksum TEXT, applied_at TEXT NOT NULL) STRICT",
     );
-    connection.exec(BASELINE_V54_MIGRATION.sql);
+    connection.exec(BASELINE_V55_MIGRATION.sql);
     connection.prepare(
       "INSERT INTO schema_migrations VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
     ).run(
-      BASELINE_V54_MIGRATION.version,
-      BASELINE_V54_MIGRATION.name,
-      migrationChecksum(BASELINE_V54_MIGRATION),
+      BASELINE_V55_MIGRATION.version,
+      BASELINE_V55_MIGRATION.name,
+      migrationChecksum(BASELINE_V55_MIGRATION),
     );
-    connection.exec("PRAGMA foreign_keys = OFF;");
-    connection.exec("PRAGMA legacy_alter_table = ON;");
-    for (const migration of UPGRADE_MIGRATIONS.filter((item) => item.version > 54)) {
+    for (const migration of UPGRADE_MIGRATIONS.filter((item) => item.version > BASELINE_V55_MIGRATION.version)) {
       connection.exec(migration.sql);
       connection.prepare(
         "INSERT INTO schema_migrations VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
       ).run(migration.version, migration.name, migrationChecksum(migration));
     }
-    connection.exec("PRAGMA legacy_alter_table = OFF;");
-    connection.exec("PRAGMA foreign_keys = ON;");
     if (started) {
       connection.exec(
-        "INSERT INTO system_metadata VALUES ('last_started_version', '1.2.0', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+        "INSERT INTO system_metadata VALUES ('last_started_version', '2.0.0-alpha.1', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
       );
     }
   } finally {
@@ -119,9 +115,36 @@ describe("provider timing defaults", () => {
     });
   });
 
+  it("retries first-start defaults when the timing update is silently skipped", async t => {
+    await withDatabasePath(async path => {
+      baselineDatabase(path);
+      const prepare = DatabaseSync.prototype.prepare;
+      const hook = t.mock.method(DatabaseSync.prototype, "prepare", function(this: DatabaseSync, sql: string) {
+        if (/UPDATE runtime_configuration\s+SET provider_scan_interval_milliseconds/u.test(sql)) {
+          this.exec(`CREATE TEMP TRIGGER skip_defaults BEFORE UPDATE ON main.runtime_configuration
+            BEGIN SELECT RAISE(IGNORE); END`);
+        }
+        return prepare.call(this, sql);
+      });
+      try {
+        await assert.rejects(async () => (await AppDatabase.open(path)).close(), /initial provider timings changed 0 rows/);
+      } finally {
+        hook.mock.restore();
+      }
+      const retry = await AppDatabase.open(path);
+      try {
+        assert.deepEqual(retry.read(timings), initialTimings);
+        assert.equal(retry.integrityCheck().ok, true);
+      } finally {
+        retry.close();
+      }
+    });
+  });
+
   it("preserves a previously started v1.1.0 installation's old defaults and migration checksums", async () => {
     await withDatabasePath(async (databasePath) => {
       const legacy = createV1Database(databasePath, { schemaVersion: 52, lastStartedVersion: "1.1.0" });
+      advanceV1Fixture(legacy.connection);
       legacy.owner.close();
       const database = await AppDatabase.open(databasePath);
       try {

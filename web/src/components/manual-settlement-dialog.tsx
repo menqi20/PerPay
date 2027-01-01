@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { CheckIcon, ChevronLeftIcon, ChevronRightIcon, Link2Icon, SearchIcon } from "lucide-react";
 import { cn } from "cn";
@@ -32,7 +32,7 @@ import { SegmentedControl, type SegmentedOption } from "@/components/ui/segmente
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { toast } from "@/components/ui/toast";
-import { useCursorPagination } from "@/hooks/use-cursor-pagination";
+import { usePagedList } from "@/hooks/use-cursor-pagination";
 import { money, preciseDateTime } from "@/lib/format";
 import { useOperationKey } from "@/lib/idempotency";
 import { submitManualSettlement } from "@/lib/site-api";
@@ -55,6 +55,7 @@ type Ledger = Pick<AdminLedgerSummary,
 >;
 type Source = { order: Order; relatedLedgerId?: string } | { ledger: Ledger };
 type Candidate = ManualSettlementLedgerCandidate | ManualSettlementOrderCandidate;
+type Review = { item: Candidate; reason: string; error?: string };
 
 function candidateId(item: Candidate) {
   return "ledger_entry" in item ? item.ledger_entry.ledger_entry_id : item.order.order_id;
@@ -133,6 +134,13 @@ export function ManualSettlementDialog({ open, onOpenChange, siteId = null, sour
   source: Source;
 }) {
   const [submitting, setSubmitting] = useState(false);
+  // Keep the outgoing form during the exit animation. Reopening starts a new review
+  // even if the previous content is still mounted. The write lock survives both.
+  const [visit, setVisit] = useState({ open, id: 0 });
+  if (visit.open !== open) setVisit({ open, id: open ? visit.id + 1 : visit.id });
+  const target = "order" in source
+    ? [siteId, source.order.order_id, source.relatedLedgerId]
+    : [siteId, null, source.ledger.ledger_entry_id];
   return (
     <Dialog open={open} onOpenChange={(next) => !submitting && onOpenChange(next)}>
       <DialogContent
@@ -140,7 +148,8 @@ export function ManualSettlementDialog({ open, onOpenChange, siteId = null, sour
         showCloseButton={!submitting}
       >
         <SettlementForm
-          key={`${siteId}:${"order" in source ? source.order.order_id : source.ledger.ledger_entry_id}`}
+          key={JSON.stringify([visit.id, ...target])}
+          open={open}
           source={source}
           siteId={siteId}
           submitting={submitting}
@@ -152,44 +161,46 @@ export function ManualSettlementDialog({ open, onOpenChange, siteId = null, sour
   );
 }
 
-function SettlementForm({ source, siteId, submitting, setSubmitting, onClose }: {
+interface FormProps {
+  open: boolean;
   source: Source;
   siteId: string | null;
   submitting: boolean;
   setSubmitting: (value: boolean) => void;
   onClose: () => void;
-}) {
-  const reasonId = useId();
-  const getOpKey = useOperationKey();
+}
+
+function SettlementForm(props: FormProps) {
+  const { open, source, siteId, submitting } = props;
   const fixedOrder = "order" in source ? source.order : null;
   const fixedLedger = "ledger" in source ? source.ledger : null;
   const [relatedId, setRelatedId] = useState("order" in source ? source.relatedLedgerId : undefined);
   const [view, setView] = useState<View>(relatedId ? "all" : "recommended");
   const [q, setQ] = useState("");
   const [debouncedQ, setDebouncedQ] = useState("");
-  const [selected, setSelected] = useState<Candidate | null>(null);
-  const [reason, setReason] = useState("");
-  const [submitError, setSubmitError] = useState<string | null>(null);
   const keyword = relatedId ?? debouncedQ;
-  const paging = useCursorPagination(JSON.stringify([view, keyword]));
-  const { cursor } = paging;
+  const paging = usePagedList(
+    ["manual-settlement", siteId, fixedOrder?.order_id, fixedLedger?.ledger_entry_id],
+    { view, limit: 20, ...(keyword ? { q: keyword } : {}) },
+  );
 
   useEffect(() => {
+    if (!open || q.trim() === debouncedQ) return;
     const timer = window.setTimeout(() => setDebouncedQ(q.trim()), 250);
     return () => window.clearTimeout(timer);
-  }, [q]);
+  }, [open, q, debouncedQ]);
 
   const candidates = useQuery({
-    queryKey: ["manual-settlement", siteId, fixedOrder?.order_id, fixedLedger?.ledger_entry_id, view, keyword, cursor],
+    queryKey: paging.queryKey,
+    enabled: open,
     staleTime: 0,
     refetchOnWindowFocus: false,
     queryFn: ({ signal }): Promise<{ data: Candidate[]; page: ManualSettlementPageInfo }> => {
-      const filters = { view, limit: 20, ...(keyword ? { q: keyword } : {}), cursor };
       if ("ledger" in source) {
-        const query = { ...filters, ledger_entry_id: source.ledger.ledger_entry_id };
+        const query = { ...paging.params, ledger_entry_id: source.ledger.ledger_entry_id };
         return result(api.listManualSettlementOrders({ query, signal }));
       }
-      const query = { ...filters, order_id: source.order.order_id };
+      const query = { ...paging.params, order_id: source.order.order_id };
       return siteId
         ? result(api.siteListManualSettlementLedgerEntries({ path: { clientId: siteId }, query, signal }))
         : result(api.listManualSettlementLedgerEntries({ query, signal }));
@@ -197,19 +208,149 @@ function SettlementForm({ source, siteId, submitting, setSubmitting, onClose }: 
   });
   const rows = candidates.data?.data ?? [];
   const nextCursor = candidates.data?.page.next_cursor;
-  const waiting = candidates.isFetching || q.trim() !== debouncedQ;
-
-  // Recheck the exact exception entry against the same eligibility rules as a normal selection.
+  const waiting = candidates.fetchStatus !== "idle" || q.trim() !== debouncedQ;
   const related = relatedId ? rows.find((item) => candidateId(item) === relatedId) : undefined;
-  useEffect(() => {
-    if (related && !waiting && !selected) setSelected(related);
-  }, [related, waiting, selected]);
+  const visible = relatedId ? (related ? [related] : []) : rows;
 
-  const select = (item: Candidate | null) => {
-    setSelected(item);
-    setReason("");
-    setSubmitError(null);
-  };
+  return (
+    <ReviewPanel {...props} related={related} rows={rows} available={candidates.isSuccess && !waiting}>
+      {(selected, select) => (
+        <>
+          {relatedId ? (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-sm font-medium">本次异常流水</span>
+              <Button variant="outline" size="sm" disabled={submitting} onClick={() => {
+                setRelatedId(undefined);
+                select();
+              }}>
+                改选流水
+              </Button>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <SegmentedControl
+                size="sm"
+                value={view}
+                onChange={(next) => {
+                  setView(next);
+                  setDebouncedQ(q.trim());
+                  select();
+                }}
+                disabled={submitting}
+                options={VIEW_OPTIONS}
+                ariaLabel="切换候选列表范围"
+              />
+              <InputGroup className={cn(TOOLBAR_CONTROL_CLS, "w-full sm:w-64")}>
+                <InputGroupAddon align="inline-start">
+                  <SearchIcon aria-hidden="true" />
+                </InputGroupAddon>
+                <InputGroupInput
+                  value={q}
+                  maxLength={100}
+                  disabled={submitting}
+                  onChange={(e) => {
+                    setQ(e.target.value);
+                    select();
+                  }}
+                  aria-label={fixedOrder ? "搜索候选流水" : "搜索候选订单"}
+                  placeholder={fixedOrder ? "流水号、备注、付款方或金额" : "商户单号、商品名或金额"}
+                />
+              </InputGroup>
+            </div>
+          )}
+
+          {candidates.error ? (
+            <ErrorState error={candidates.error} onRetry={() => void candidates.refetch()} />
+          ) : (
+            <div
+              key={`${view}:${keyword}:${paging.cursor}`}
+              aria-busy={waiting}
+              className={cn(
+                "flex min-w-0 flex-col gap-1 overflow-y-auto overscroll-contain rounded-lg border bg-muted/20 p-1.5",
+                relatedId ? "max-h-44 sm:max-h-48" : "max-h-44 min-h-24 sm:max-h-56 sm:min-h-28",
+              )}
+            >
+              {waiting ? (
+                <Skeleton className="h-20 w-full rounded-md" />
+              ) : visible.length === 0 ? (
+                <Empty>
+                  <EmptyDescription>
+                    {relatedId
+                      ? "这笔流水无法关联。请检查已有收款关联和账本冲突，或改选其他流水。"
+                      : view === "recommended"
+                        ? "没有金额和时间都匹配的记录，请查看「全部可选」。"
+                        : "没有符合条件的记录。"}
+                  </EmptyDescription>
+                </Empty>
+              ) : (
+                visible.map((item) => (
+                  <CandidateButton
+                    key={candidateId(item)}
+                    item={item}
+                    checked={selected === item}
+                    disabled={submitting}
+                    onSelect={() => select(item)}
+                  />
+                ))
+              )}
+            </div>
+          )}
+
+          {!relatedId && !candidates.error && (paging.hasPrev || nextCursor) && (
+            <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+              <span className="tabular-nums">第 {paging.pageIndex} 页 · {rows.length} 条</span>
+              <div className="flex gap-1.5">
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={!paging.hasPrev || waiting || submitting}
+                  onClick={() => { select(); paging.goPrev(); }}
+                >
+                  <ChevronLeftIcon data-icon="inline-start" aria-hidden="true" />
+                  上一页
+                </Button>
+                <Button
+                  variant="outline"
+                  size="xs"
+                  disabled={!nextCursor || waiting || submitting}
+                  onClick={() => { select(); paging.goNext(nextCursor); }}
+                >
+                  下一页
+                  <ChevronRightIcon data-icon="inline-end" aria-hidden="true" />
+                </Button>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </ReviewPanel>
+  );
+}
+
+function ReviewPanel({
+  open, source, siteId, submitting, setSubmitting, onClose, related, rows, available, children,
+}: FormProps & {
+  related: Candidate | undefined;
+  rows: readonly Candidate[];
+  available: boolean;
+  children: (selected: Candidate | undefined, select: (item?: Candidate) => void) => ReactNode;
+}) {
+  const reasonId = useId();
+  const getOpKey = useOperationKey();
+  const fixedOrder = "order" in source ? source.order : null;
+  const fixedLedger = "ledger" in source ? source.ledger : null;
+  const [review, setReview] = useState<Review>();
+  const selected = review?.item;
+  const controls = useMemo(() => children(selected, (item) => {
+    if (selected !== item) setReview(item ? { item, reason: "" } : undefined);
+  }), [children, selected]);
+
+  useEffect(() => {
+    if (related?.recommendation && available && !selected) {
+      setReview({ item: related, reason: "" });
+    }
+  }, [related, available, selected]);
+
   const facts = selected?.recommendation;
   const order = fixedOrder ?? (selected && "order" in selected ? selected.order : null);
   const ledger = fixedLedger ?? (selected && "ledger_entry" in selected ? selected.ledger_entry : null);
@@ -222,29 +363,32 @@ function SettlementForm({ source, siteId, submitting, setSubmitting, onClose }: 
     !rows.includes(selected) ||
     (fixedOrder?.version !== undefined && fixedOrder.version !== facts?.order_version)
   );
-  const canSubmit = !submitting && !waiting && !candidates.error && !stale &&
-    facts && order && ledger && delta !== null && (!reasonRequired || reason.trim().length > 0);
+  const reason = review?.reason.trim() || null;
+  const ready = open && available && !submitting && !stale && (!reasonRequired || reason !== null);
+  const payload = ready && facts && order && ledger && delta !== null
+    ? {
+        order_id: order.order_id,
+        order_version: facts.order_version,
+        ledger_entry_id: ledger.ledger_entry_id,
+        ledger_match_count: facts.ledger_match_count,
+        previous_refund_order_ids: previousRefunds,
+        reason,
+      }
+    : null;
 
-  const handleConfirm = async () => {
-    if (!canSubmit || !order || !ledger || !facts) return;
-    const payload = {
-      order_id: order.order_id,
-      order_version: facts.order_version,
-      ledger_entry_id: ledger.ledger_entry_id,
-      ledger_match_count: facts.ledger_match_count,
-      previous_refund_order_ids: previousRefunds,
-      reason: reason.trim() || null,
-    };
+  const handleConfirm = async (button: HTMLButtonElement) => {
+    if (!payload || !review) return;
     setSubmitting(true);
-    setSubmitError(null);
+    setReview({ ...review, error: undefined });
     try {
       await submitManualSettlement(siteId, { ...payload, financial_operation_id: getOpKey(payload) });
       toast.add({ title: disputed ? "已重新确认收款" : "已人工确认收款", type: "success" });
       getOpKey.reset();
-      onClose();
+      // The keyed form may already belong to a different review.
+      if (button.isConnected) onClose();
       void refreshOperationalData();
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : "人工关联失败，请核对后重试。");
+      setReview({ ...review, error: err instanceof Error ? err.message : "人工关联失败，请核对后重试。" });
       if (err instanceof ApiError && err.code === "match_state_conflict") {
         void refreshOperationalData();
       }
@@ -275,111 +419,7 @@ function SettlementForm({ source, siteId, submitting, setSubmitting, onClose }: 
       </DialogHeader>
 
       <FieldGroup className="min-h-0 flex-1 gap-3 overflow-y-auto overscroll-contain pr-0.5">
-        {relatedId ? (
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-sm font-medium">本次异常流水</span>
-            <Button variant="outline" size="sm" disabled={submitting} onClick={() => {
-              setRelatedId(undefined);
-              select(null);
-            }}>
-              改选流水
-            </Button>
-          </div>
-        ) : (
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-            <SegmentedControl
-              size="sm"
-              value={view}
-              onChange={(next) => {
-                setView(next);
-                select(null);
-              }}
-              disabled={submitting}
-              options={VIEW_OPTIONS}
-              ariaLabel="切换候选列表范围"
-            />
-            <InputGroup className={cn(TOOLBAR_CONTROL_CLS, "w-full sm:w-64")}>
-              <InputGroupAddon align="inline-start">
-                <SearchIcon aria-hidden="true" />
-              </InputGroupAddon>
-              <InputGroupInput
-                value={q}
-                maxLength={100}
-                disabled={submitting}
-                onChange={(e) => {
-                  setQ(e.target.value);
-                  select(null);
-                }}
-                aria-label={fixedOrder ? "搜索候选流水" : "搜索候选订单"}
-                placeholder={fixedOrder ? "流水号、备注、付款方或金额" : "商户单号、商品名或金额"}
-              />
-            </InputGroup>
-          </div>
-        )}
-
-        {candidates.error ? (
-          <ErrorState error={candidates.error} onRetry={() => void candidates.refetch()} />
-        ) : (
-          <div
-            key={`${view}:${keyword}:${cursor}`}
-            aria-busy={waiting}
-            className={cn(
-              "flex min-w-0 flex-col gap-1 overflow-y-auto overscroll-contain rounded-lg border bg-muted/20 p-1.5",
-              relatedId ? "max-h-44 sm:max-h-48" : "max-h-44 min-h-24 sm:max-h-56 sm:min-h-28",
-            )}
-          >
-            {waiting ? (
-              <Skeleton className="h-20 w-full rounded-md" />
-            ) : (relatedId ? !related : rows.length === 0) ? (
-              <Empty>
-                <EmptyDescription>
-                  {relatedId
-                    ? "这笔流水无法关联。请检查已有收款关联和账本冲突，或改选其他流水。"
-                    : view === "recommended"
-                      ? "没有金额和时间都匹配的记录，请查看「全部可选」。"
-                      : "没有符合条件的记录。"}
-                </EmptyDescription>
-              </Empty>
-            ) : (
-              (related ? [related] : rows).map((item) => (
-                <CandidateButton
-                  key={candidateId(item)}
-                  item={item}
-                  checked={selected === item}
-                  disabled={submitting}
-                  onSelect={() => selected !== item && select(item)}
-                />
-              ))
-            )}
-          </div>
-        )}
-
-        {!relatedId && !candidates.error && (paging.hasPrev || nextCursor) && (
-          <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-            <span className="tabular-nums">第 {paging.pageIndex} 页 · {rows.length} 条</span>
-            <div className="flex gap-1.5">
-              <Button
-                variant="outline"
-                size="xs"
-                disabled={!paging.hasPrev || waiting || submitting}
-                onClick={() => { select(null); paging.goPrev(); }}
-              >
-                <ChevronLeftIcon data-icon="inline-start" aria-hidden="true" />
-                上一页
-              </Button>
-              <Button
-                variant="outline"
-                size="xs"
-                disabled={!nextCursor || waiting || submitting}
-                onClick={() => { select(null); paging.goNext(nextCursor); }}
-              >
-                下一页
-                <ChevronRightIcon data-icon="inline-end" aria-hidden="true" />
-              </Button>
-            </div>
-          </div>
-        )}
-
+        {controls}
         {stale ? (
           <Alert variant="warning" role="alert">
             <AlertDescription>订单或流水已变化，请关闭弹窗并重新核对。</AlertDescription>
@@ -403,26 +443,26 @@ function SettlementForm({ source, siteId, submitting, setSubmitting, onClose }: 
           </Alert>
         )}
 
-        {facts && !stale && (
+        {review && facts && !stale && (
           <Field data-disabled={submitting}>
             <FieldLabel htmlFor={reasonId}>{reasonRequired ? "核对理由（必填）" : "备注（可选）"}</FieldLabel>
             <Input
               id={reasonId}
               required={reasonRequired}
               maxLength={512}
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
+              value={review.reason}
+              onChange={(e) => setReview({ ...review, reason: e.target.value })}
               placeholder={reasonRequired ? "填写核对依据和确认原因" : "可记录付款凭证和核对结果"}
               disabled={submitting}
             />
           </Field>
         )}
-        {submitError && <ErrorState error={new Error(submitError)} title="关联失败" />}
+        {review?.error && <ErrorState error={new Error(review.error)} title="关联失败" />}
       </FieldGroup>
 
       <DialogFooter className="shrink-0">
         <Button variant="outline" disabled={submitting} onClick={onClose}>取消</Button>
-        <Button disabled={!canSubmit} onClick={() => void handleConfirm()}>
+        <Button disabled={!payload} onClick={(event) => void handleConfirm(event.currentTarget)}>
           {submitting ? (
             <Spinner data-icon="inline-start" aria-hidden="true" />
           ) : (

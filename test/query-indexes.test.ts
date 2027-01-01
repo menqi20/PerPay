@@ -17,11 +17,11 @@ import {
   warmWorkItemsIndex,
 } from "../src/database/work-items-index.ts";
 import {
+  adminActiveIgnoredWorkItemIds,
   adminWorkItemPage,
   adminWorkItemSummary,
   ignoreAllAdminWorkItems,
   restoreAdminWorkItem,
-  searchAdminWorkItems,
   workItemsCte,
 } from "../src/http/admin-work-items.ts";
 import { siteOverview, warmSiteOverviewIndexes } from "../src/http/site-overview.ts";
@@ -175,7 +175,57 @@ describe("incremental confirmed-totals and active-work-items indexes", () => {
     }
   });
 
-  it("synchronizes active_work_items through delivery failures, redeliveries, ignores, restores, revocations, origin edits, and rollbacks", async () => {
+  it("keeps paging when the ordered prefix contains exactly one page for a site", async () => {
+    const f = await createSitePaymentFixture();
+    try {
+      await warmWorkItemsIndex(f.database);
+      // All timestamps tie. Three visible entries precede a long run from another site.
+      const insert = f.database.read(db => db.prepare(`
+        INSERT INTO active_work_items(kind, item_id, provider_account_key, status, category,
+                                     created_at, actionable_at, priority, site_id)
+        VALUES('FINANCIAL_EXCEPTION', ?, 'primary', 'OPEN', 'AMOUNT', 100, 100, 1, ?)
+      `));
+      const selected: string[] = [];
+      for (let i = 1; i <= 90; i++) {
+        const id = i.toString(16).padStart(8, "0") + "-1111-4111-9111-111111111111";
+        const site = i <= 3 || i > 50 ? "site_a" : "site_b";
+        insert.run(id, site);
+        if (site === "site_a") selected.push(id);
+      }
+      const query = { q: "", sortBy: "priority", sortOrder: "asc" } as const;
+      const input = { apiClientId: "site_a", type: "ALL", limit: 3, query } as const;
+      const first = adminWorkItemPage(f.database, { ...input, cursor: null });
+      assert.deepEqual(first.items.map(item => item.resource_id), selected.slice(0, 3));
+      assert.ok(first.nextCursor);
+      const second = adminWorkItemPage(f.database, { ...input, cursor: first.nextCursor });
+      assert.deepEqual(second.items.map(item => item.resource_id), selected.slice(3, 6));
+    } finally {
+      f.close();
+    }
+  });
+
+  it("keeps a partially indexed reminder table private and retries only the failed step", async () => {
+    const f = await createSitePaymentFixture();
+    try {
+      const db = f.database.read(connection => connection);
+      db.exec(`
+        CREATE TEMP TABLE occupied(value);
+        CREATE INDEX temp.active_work_items_count_idx ON occupied(value);
+      `);
+      await assert.rejects(warmWorkItemsIndex(f.database), /active_work_items_count_idx already exists/);
+      assert.equal(f.database.write(ensureWorkItemsIndex), false);
+      db.exec("DROP TABLE temp.occupied");
+
+      // Repeating setup or the priority-index step would now fail with a duplicate name.
+      await Promise.all([warmWorkItemsIndex(f.database), warmWorkItemsIndex(f.database)]);
+      assert.equal(f.database.write(ensureWorkItemsIndex), true);
+      assert.ok(db.prepare("SELECT 1 FROM pragma_index_list('active_work_items') WHERE name = 'active_work_items_count_idx'").get());
+    } finally {
+      f.close();
+    }
+  });
+
+  it("synchronizes active_work_items through delivery failures, redeliveries, ignores, restores, revocations, origin edits, and rollbacks", async (t) => {
     const f = await createSitePaymentFixture();
     try {
       const alpha = f.createSite("Work Alpha");
@@ -205,7 +255,17 @@ describe("incremental confirmed-totals and active-work-items indexes", () => {
       const webhooks = new WebhookStore(f.database);
 
       // Warm index before mutations so triggers must track every transition.
+      const connection = f.database.read(db => db);
+      const prepare = t.mock.method(connection, "prepare");
       await warmWorkItemsIndex(f.database);
+      const append = prepare.mock.calls.map(call => call.arguments[0]).find(sql =>
+        sql.includes("INSERT OR REPLACE INTO active_work_items") && sql.includes("active_nf_source"),
+      );
+      prepare.mock.restore();
+      assert.ok(append);
+      const plan = connection.prepare("EXPLAIN QUERY PLAN " + append).all(JSON.stringify([randomUUID()]));
+      assert.ok(plan.some(row => /SEARCH delivery .*delivery_id=/.test(String(row.detail))),
+        "loading a notification slice must not scan the full delivery status index");
       assert.equal(f.database.read((db) => ensureWorkItemsIndex(db)), true);
 
       const assertMatchesRawCte = (label: string) => {
@@ -278,7 +338,7 @@ describe("incremental confirmed-totals and active-work-items indexes", () => {
         f.setNow(f.now() + 3_000);
         const settled = reconciliation.reconcileEntry(entry.ledgerEntryId, f.now());
         assert.equal(settled.kind, "auto_settled");
-        webhooks.materialize(20, f.now());
+
         return { order, settled };
       };
 
@@ -354,10 +414,10 @@ describe("incremental confirmed-totals and active-work-items indexes", () => {
           query: { q, sortBy: "priority", sortOrder: "desc" },
         } as const;
         const first = adminWorkItemPage(f.database, input);
-        assert.deepEqual(await searchAdminWorkItems(f.database, input, signal), first, q);
+        assert.deepEqual(await adminWorkItemPage(f.database, input, signal), first, q);
         if (first.nextCursor) {
           const next = { ...input, cursor: first.nextCursor };
-          assert.deepEqual(await searchAdminWorkItems(f.database, next, signal), adminWorkItemPage(f.database, next));
+          assert.deepEqual(await adminWorkItemPage(f.database, next, signal), adminWorkItemPage(f.database, next));
         }
         const notices = { limit: 1, query: { q, sortBy: "created_at", sortOrder: "desc" } } as const;
         const page = await webhooks.searchDeliveries(notices, signal);
@@ -373,7 +433,7 @@ describe("incremental confirmed-totals and active-work-items indexes", () => {
         query: { q: "", sortBy: "priority", sortOrder: "desc" },
       });
       assert.deepEqual(
-        activePage.items.map((item) => item.itemId),
+        activePage.items.map((item) => item.resource_id),
         [claimB1.delivery.deliveryId, claimA.delivery.deliveryId],
       );
 
@@ -416,6 +476,17 @@ describe("incremental confirmed-totals and active-work-items indexes", () => {
         adminWorkItemPage(f.database, { type: "ALL", visibility: "IGNORED", apiClientId: alpha.clientId, cursor: null, limit: 10 }).items.length,
         1,
       );
+      const lookup = t.mock.method(connection, "prepare");
+      const deliveryId = claimA.delivery.deliveryId;
+      const pageIds = [deliveryId, deliveryId, claimB1.delivery.deliveryId, randomUUID()];
+      const hidden = adminActiveIgnoredWorkItemIds(f.database, "NOTIFICATION_FAILURE", pageIds);
+      const readFlags = lookup.mock.calls.map(call => call.arguments[0]).find(sql => sql.includes("json_each"));
+      lookup.mock.restore();
+      assert.deepEqual([...hidden], [deliveryId]);
+      assert.ok(readFlags);
+      const flagsPlan = connection.prepare("EXPLAIN QUERY PLAN " + readFlags).all(JSON.stringify(pageIds), "NOTIFICATION_FAILURE");
+      assert.ok(flagsPlan.some(row => /SEARCH state .*item_id=/.test(String(row.detail))),
+        "reading a page of reminder flags must not scan all ignored history");
       restoreAdminWorkItem(
         f.database,
         { operation_id: randomUUID(), type: "NOTIFICATION_FAILURE", resource_id: claimA.delivery.deliveryId },
@@ -532,7 +603,20 @@ describe("incremental confirmed-totals and active-work-items indexes", () => {
       f.setNow(f.now() + 3_000);
       const settled1 = reconciliation.reconcileEntry(credit1.ledgerEntryId, f.now());
       assert.equal(settled1.kind, "auto_settled");
-      webhooks.materialize(10, f.now());
+
+      // A failed cursor update must roll back both the aggregate and the cursor before retry.
+      f.database.read(db => {
+        const cursor = () => db.prepare(
+          "SELECT last_rowid FROM analytics_daily_cursor WHERE table_name = 'webhook_deliveries'",
+        ).get();
+        const before = cursor();
+        db.exec(`CREATE TEMP TRIGGER reject_daily_cursor AFTER UPDATE ON analytics_daily_cursor
+          BEGIN SELECT RAISE(FAIL, 'rejected daily cursor'); END`);
+        assert.throws(() => indexAnalyticsDaily(db, true), /rejected daily cursor/);
+        assert.deepEqual(cursor(), before);
+        assert.equal(db.prepare("SELECT 1 FROM notification_daily_totals").get(), undefined);
+        db.exec("DROP TRIGGER reject_daily_cursor");
+      });
       await warmAnalyticsDailyIndex(f.database);
       await warmConfirmedTotalsIndex(f.database);
       assert.equal(f.database.read((db) => ensureAnalyticsDailyIndex(db)), true);

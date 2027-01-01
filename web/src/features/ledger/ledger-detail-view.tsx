@@ -1,14 +1,13 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { DetailLink } from "@/components/detail-navigation";
 import { AlertTriangleIcon, ChevronRightIcon, Link2Icon } from "lucide-react";
 import { cn } from "cn";
 import { api, result, type AdminLedgerDetail } from "@/api/client";
 import { MAX_RECEIVED_AMOUNT_CENTS } from "../../../../src/shared/order-amount";
-import { CopyText } from "@/components/copy-text";
-import { MetaRow, MobileBackLink, SectionBlock } from "@/components/detail-layout";
+import { MetaRow, SectionBlock } from "@/components/detail-layout";
+import { CopyRow, RecordButton, RecordDot, RecordFallback, RecordLayout, type RecordView } from "@/components/record-layout";
 import { Disclosure } from "@/components/disclosure";
-import { ErrorState } from "@/components/error-state";
 import { JsonDialog } from "@/components/json-dialog";
 import { ManualSettlementDialog } from "@/components/manual-settlement-dialog";
 import { RawJsonMenu } from "@/components/raw-json-menu";
@@ -17,7 +16,6 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
-import { Skeleton } from "@/components/ui/skeleton";
 import {
   Table,
   TableBody,
@@ -27,44 +25,24 @@ import {
   TableRow,
 } from "@/components/ui/table";
 import { useAuth } from "@/context/auth";
-import { money, preciseDateTime, shortId } from "@/lib/format";
+import { ledgerAmount, money, preciseDateTime, shortId } from "@/lib/format";
 import {
-  CONFLICT_STATUS_META,
+  conflictState,
   CONFLICT_TYPE_LABEL,
   LEDGER_DIRECTION_LABEL,
-  LEDGER_STATE_META,
-  MATCH_EVIDENCE_LABEL,
-  MATCH_STATUS_META,
-  type LabelSpec,
+  ledgerStateSpec,
+  matchEvidenceLabel,
+  matchStatusSpec,
 } from "@/lib/labels";
+import { detailTarget } from "@/lib/scope";
 
-function ledgerStateSpec(state: string): LabelSpec {
-  return (
-    (LEDGER_STATE_META as Record<string, LabelSpec | undefined>)[state] ?? {
-      label: state,
-      tone: "muted",
-    }
-  );
-}
-
-export function LedgerDetailView({
-  ledgerEntryId,
-  mode = "page",
-  backTo,
-}: {
+type LedgerDetailProps = {
   ledgerEntryId: string;
   mode?: "sheet" | "page";
   backTo?: string;
-}) {
-  const { demoReadOnly } = useAuth();
-  const [manualOpen, setManualOpen] = useState(false);
-  const [jsonTarget, setJsonTarget] = useState<{ title: string; value: unknown } | null>(null);
+};
 
-  useEffect(() => {
-    setManualOpen(false);
-    setJsonTarget(null);
-  }, [ledgerEntryId]);
-
+export function LedgerDetailView({ ledgerEntryId, mode = "page", backTo }: LedgerDetailProps) {
   const detailQuery = useQuery({
     queryKey: ["ledger-detail", ledgerEntryId],
     placeholderData: mode === "sheet" ? keepPreviousData : undefined,
@@ -72,84 +50,79 @@ export function LedgerDetailView({
       result(api.getAdministratorLedgerEntry({ path: { ledgerEntryId }, signal })),
   });
 
-  if (detailQuery.isPending) {
-    if (mode === "page") {
-      return (
-        <div className="flex flex-col gap-6">
-          {backTo && <MobileBackLink to={backTo} label="返回流水对账" />}
-          <Skeleton className="h-24 w-full rounded-xl" />
-          <div className="grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1fr)_336px]">
-            <Skeleton className="h-44 w-full rounded-xl" />
-            <Skeleton className="h-60 w-full rounded-xl" />
-          </div>
-        </div>
-      );
-    }
-    return (
-      <div className="flex flex-col gap-4">
-        <Skeleton className="h-24 w-full rounded-xl" />
-        <Skeleton className="h-40 w-full rounded-xl" />
-      </div>
-    );
+  const view = { kind: "ledger", mode, backTo, backLabel: "返回流水对账" } as const;
+  if (detailQuery.isPending || detailQuery.error || !detailQuery.data?.data) {
+    return <RecordFallback view={view} query={detailQuery} />;
   }
 
-  if (detailQuery.error || !detailQuery.data?.data) {
-    return (
-      <div className="flex flex-col gap-4">
-        {mode === "page" && backTo && <MobileBackLink to={backTo} label="返回流水对账" />}
-        <ErrorState
-          error={detailQuery.error ?? new Error("找不到该流水记录。")}
-          onRetry={() => void detailQuery.refetch()}
-        />
-      </div>
-    );
-  }
+  // A placeholder can be inspected, but its dialogs must not follow the new record.
+  const placeholder = detailQuery.isPlaceholderData;
+  return (
+    <LedgerRecord
+      key={`${ledgerEntryId}:${placeholder}`}
+      ledgerEntryId={ledgerEntryId}
+      view={view}
+      entry={detailQuery.data.data}
+      placeholder={placeholder}
+    />
+  );
+}
 
-  const entry: AdminLedgerDetail = detailQuery.data.data;
-  const source = entry.sources.find((item) => item.ledger_entry_id === ledgerEntryId);
-  const staleEntry = detailQuery.isPlaceholderData || !source;
-  const canManualLink = !staleEntry && entry.manual_settlement_allowed;
-  const sourcesDisagree = new Set(entry.sources.map((item) => item.semantic_fingerprint)).size > 1;
+function LinkOrder({ ledger }: { ledger: AdminLedgerDetail["sources"][number] }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Button size="sm" onClick={() => setOpen(true)}>
+        <Link2Icon data-icon="inline-start" aria-hidden="true" />
+        人工关联订单
+      </Button>
+      <ManualSettlementDialog open={open} onOpenChange={setOpen} source={{ ledger }} />
+    </>
+  );
+}
+
+function LedgerRecord({
+  ledgerEntryId, view, entry, placeholder,
+}: {
+  ledgerEntryId: string;
+  view: RecordView;
+  entry: AdminLedgerDetail;
+  placeholder: boolean;
+}) {
+  const { mode } = view;
+  const { demoReadOnly } = useAuth();
+  const [jsonTarget, setJsonTarget] = useState<{ title: string; value: unknown } | null>(null);
+  const first = entry.sources[0];
+  let source: AdminLedgerDetail["sources"][number] | undefined;
+  const differences = { content: false, amount: false, time: false, state: false };
+  for (const row of entry.sources) {
+    if (!source && row.ledger_entry_id === ledgerEntryId) source = row;
+    if (!first || row === first) continue;
+    differences.content ||= row.semantic_fingerprint !== first.semantic_fingerprint;
+    differences.amount ||= (row.amount_cents ?? null) !== (first.amount_cents ?? null);
+    differences.time ||= (row.occurred_at ?? null) !== (first.occurred_at ?? null);
+    differences.state ||= row.state !== first.state;
+  }
   const pendingConflict = entry.conflicts.some((item) => item.status === "OPEN");
+  const disputed = differences.content || pendingConflict;
   // Resolved incoming variants remain in the group history. Show the retained ledger record.
-  const facts = source && !sourcesDisagree && !pendingConflict ? source : entry;
+  const facts = source && !disputed ? source : entry;
+  const canManualLink = !placeholder && entry.manual_settlement_allowed && !demoReadOnly;
   const overAmountLimit = facts.direction === "CREDIT" && facts.amount_cents !== null &&
     facts.amount_cents > MAX_RECEIVED_AMOUNT_CENTS;
 
-  const amountDisplay =
-    facts.amount_cents !== null
-      ? `${facts.direction === "DEBIT" ? "-" : ""}${money(facts.amount_cents)}`
-      : "金额不一致";
-
-  const showProviderOrderNo =
-    Boolean(facts.provider_order_no) && facts.provider_order_no !== facts.external_event_id;
-  const showMerchantOrderNo =
-    Boolean(facts.merchant_order_no) &&
-    facts.merchant_order_no !== facts.external_event_id &&
-    facts.merchant_order_no !== facts.provider_order_no;
-
-  const amountValues = new Set(entry.sources.map((s) => s.amount_cents ?? null));
-  const timeValues = new Set(entry.sources.map((s) => s.occurred_at ?? null));
-  const stateValues = new Set(entry.sources.map((s) => s.state));
-  const amountDiffersAcrossSources = amountValues.size > 1;
-  const timeDiffersAcrossSources = timeValues.size > 1;
-  const stateDiffersAcrossSources = stateValues.size > 1;
-
+  const occurredAt = facts.occurred_at ? preciseDateTime(facts.occurred_at) : null;
+  const { provider_order_no: provider, merchant_order_no: merchant, external_event_id: external } = facts;
   const firstSettledMatch = entry.matches.find((m) => m.status === "SETTLED") ?? entry.matches[0];
 
   const actionControls = (
-    <div className="flex min-w-0 flex-wrap items-center gap-2">
-      {canManualLink && !demoReadOnly && (
-        <Button size="sm" onClick={() => setManualOpen(true)}>
-          <Link2Icon data-icon="inline-start" aria-hidden="true" />
-          人工关联订单
-        </Button>
-      )}
+    <div className="flex flex-wrap items-center gap-2">
+      {source && canManualLink && <LinkOrder ledger={source} />}
       {firstSettledMatch && (
         <Button
           variant="outline"
           size="sm"
-          render={<DetailLink hideOnReturn to={`/orders/${encodeURIComponent(firstSettledMatch.order_id)}`} />}
+          render={<DetailLink hideOnReturn to={detailTarget("order", firstSettledMatch.order_id).to} />}
           nativeButton={false}
         >
           查看关联订单
@@ -162,7 +135,7 @@ export function LedgerDetailView({
     </div>
   );
 
-  const inconsistencyAlert = !entry.content_consistent && (sourcesDisagree || pendingConflict) && (
+  const inconsistencyAlert = !entry.content_consistent && disputed && (
     <Alert variant="destructive">
       <AlertTriangleIcon aria-hidden="true" />
       <AlertTitle>同一流水的记录不一致</AlertTitle>
@@ -190,37 +163,27 @@ export function LedgerDetailView({
         />
         {facts.other_account && <MetaRow label="对方账户" value={facts.other_account} wrap />}
         {facts.memo && <MetaRow label="账单备注" value={facts.memo} multiline />}
-        {facts.occurred_at && (
-          <MetaRow label="入账时间" value={preciseDateTime(facts.occurred_at)} tabular />
+        {occurredAt && (
+          <MetaRow label="入账时间" value={occurredAt} tabular />
         )}
       </div>
       <Separator className="bg-border/70" />
       <div className="flex flex-col">
-        <MetaRow
-          label="外部流水号"
-          value={<CopyText subtle value={entry.external_event_id} label="外部流水号" wrap />}
-        />
-        {showProviderOrderNo && (
-          <MetaRow
-            label="支付宝业务号"
-            value={<CopyText subtle value={facts.provider_order_no} label="支付宝业务号" wrap />}
-          />
+        <CopyRow label="外部流水号" value={entry.external_event_id} wrap />
+        {provider && provider !== external && (
+          <CopyRow label="支付宝业务号" value={provider} wrap />
         )}
-        {showMerchantOrderNo && (
-          <MetaRow
-            label="商户订单号"
-            value={<CopyText subtle value={facts.merchant_order_no} label="商户订单号" wrap />}
-          />
+        {merchant && merchant !== external && merchant !== provider && (
+          <CopyRow label="商户订单号" value={merchant} wrap />
         )}
       </div>
       <Disclosure label="技术信息">
-        <div className="flex flex-col">
-          <MetaRow label="入库时间" value={preciseDateTime(source?.created_at ?? entry.created_at)} tabular />
-          <MetaRow
-            label="记录 ID"
-            value={<CopyText subtle value={source?.ledger_entry_id ?? entry.ledger_entry_id} label="记录 ID" truncate />}
-          />
-        </div>
+        {() => (
+          <div className="flex flex-col">
+            <MetaRow label="入库时间" value={preciseDateTime(source?.created_at ?? entry.created_at)} tabular />
+            <CopyRow label="记录 ID" value={source?.ledger_entry_id ?? entry.ledger_entry_id} />
+          </div>
+        )}
       </Disclosure>
     </div>
   );
@@ -249,13 +212,9 @@ export function LedgerDetailView({
             >
               <div className="flex min-w-[12rem] flex-1 flex-col gap-1">
                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                  <StatusPill
-                    label={MATCH_STATUS_META[m.status]?.label ?? m.status}
-                    tone={MATCH_STATUS_META[m.status]?.tone ?? "muted"}
-                    size="xs"
-                  />
+                  <StatusPill spec={matchStatusSpec(m.status)} size="xs" />
                   <span className="shrink-0 whitespace-nowrap text-xs text-muted-foreground">
-                    {MATCH_EVIDENCE_LABEL[m.evidence_type] ?? m.evidence_type}
+                    {matchEvidenceLabel(m.evidence_type)}
                   </span>
                   <span className="min-w-0 truncate font-mono text-xs font-medium text-foreground">
                     {m.merchant_order_no}
@@ -265,37 +224,19 @@ export function LedgerDetailView({
                   <span className="shrink-0 whitespace-nowrap">
                     {m.site_name ?? m.api_client_id}
                   </span>
-                  <span
-                    aria-hidden="true"
-                    className="inline-block size-0.5 shrink-0 rounded-full bg-muted-foreground/55"
-                  />
+                  <RecordDot />
                   <span className="min-w-0 truncate" title={m.product_name}>
                     {m.product_name}
                   </span>
                 </div>
               </div>
               <div className="ml-auto flex shrink-0 items-center gap-1">
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  render={<DetailLink returnLabel="返回订单" to={`/orders/${encodeURIComponent(m.order_id)}`} />}
-                  nativeButton={false}
-                >
+                <RecordButton target={detailTarget("order", m.order_id)}>
                   订单
-                </Button>
-                <Button
-                  variant="ghost"
-                  size="xs"
-                  render={
-                    <DetailLink
-                      returnLabel="返回匹配"
-                      to={`/reconciliation/matches/${encodeURIComponent(m.payment_match_id)}`}
-                    />
-                  }
-                  nativeButton={false}
-                >
+                </RecordButton>
+                <RecordButton target={detailTarget("match", m.payment_match_id)}>
                   匹配
-                </Button>
+                </RecordButton>
               </div>
             </div>
           ))}
@@ -308,34 +249,21 @@ export function LedgerDetailView({
     <SectionBlock title="相关账本冲突">
       <div className="divide-y divide-border/70 overflow-hidden rounded-lg border bg-card">
         {entry.conflicts.map((c) => {
-          const isWaitingRescan = c.conflict_type === "RAW_PAGE_VARIANT" && c.status === "OPEN";
-          const cMeta: LabelSpec = isWaitingRescan
-            ? { label: "等待补查", tone: "neutral" }
-            : (CONFLICT_STATUS_META[c.status] ?? {
-                label: c.status,
-                tone: "muted",
-              });
+          const { spec, needsReview } = conflictState(c);
           return (
             <div
               key={c.conflict_id}
               className="flex items-center justify-between gap-2 px-4 py-3 text-sm"
             >
               <div className="flex min-w-0 items-center gap-2">
-                <StatusPill spec={cMeta} size="xs" />
+                <StatusPill spec={spec} size="xs" />
                 <span className="truncate text-sm">
                   {CONFLICT_TYPE_LABEL[c.conflict_type] ?? c.conflict_type}
                 </span>
               </div>
-              <Button
-                variant="outline"
-                size="xs"
-                render={
-                  <DetailLink returnLabel="返回冲突" to={`/reconciliation/conflicts/${encodeURIComponent(c.conflict_id)}`} />
-                }
-                nativeButton={false}
-              >
-                {c.status === "OPEN" && !isWaitingRescan ? "去核对" : "查看详情"}
-              </Button>
+              <RecordButton variant="outline" target={detailTarget("conflict", c.conflict_id)}>
+                {needsReview ? "去核对" : "查看详情"}
+              </RecordButton>
             </div>
           );
         })}
@@ -348,7 +276,7 @@ export function LedgerDetailView({
     <SectionBlock
       title={`流水来源 · ${entry.sources.length}`}
       description={
-        sourcesDisagree ? "内容有差异" : "内容一致"
+        differences.content ? "内容有差异" : "内容一致"
       }
     >
       <div className="@container/sources overflow-hidden rounded-lg border bg-card">
@@ -377,13 +305,13 @@ export function LedgerDetailView({
                       )}
                     </div>
                   </TableCell>
-                  <TableCell className={cn(stateDiffersAcrossSources && "bg-warning/35")}>
+                  <TableCell className={cn(differences.state && "bg-warning/35")}>
                     <StatusDot label={spec.label} tone={spec.tone} className="text-xs" />
                   </TableCell>
                   <TableCell
                     className={cn(
                       "text-right text-xs tabular-nums",
-                      amountDiffersAcrossSources && "bg-warning/45 font-medium text-foreground",
+                      differences.amount && "bg-warning/45 font-medium text-foreground",
                     )}
                   >
                     {money(src.amount_cents ?? null)}
@@ -391,7 +319,7 @@ export function LedgerDetailView({
                   <TableCell
                     className={cn(
                       "text-xs text-muted-foreground tabular-nums @max-[33rem]/sources:col-span-full",
-                      timeDiffersAcrossSources && "bg-warning/45 text-foreground",
+                      differences.time && "bg-warning/45 text-foreground",
                     )}
                   >
                     {preciseDateTime(src.occurred_at ?? null)}
@@ -420,103 +348,62 @@ export function LedgerDetailView({
     </SectionBlock>
   );
 
+  const heading = {
+    title: ledgerAmount(facts, "金额不一致"),
+    context: (
+      <>
+        <span>支付宝流水</span>
+        {entry.environment === "SANDBOX" && (
+          <Badge variant="outline" className="h-4 px-1.5 text-[10px]">
+            沙箱
+          </Badge>
+        )}
+        {facts.direction && (
+          <>
+            <RecordDot />
+            <span>{LEDGER_DIRECTION_LABEL[facts.direction] ?? facts.direction}</span>
+          </>
+        )}
+        {occurredAt && (
+          <>
+            <RecordDot />
+            <span>{occurredAt}</span>
+          </>
+        )}
+      </>
+    ),
+    status: (
+      <>
+        {entry.states.map((st) => (
+          <StatusPill key={st} spec={ledgerStateSpec(st)} size={mode === "sheet" ? "xs" : "sm"} />
+        ))}
+        {mode === "page" && entry.source_record_count > 1 && (
+          <Badge variant="secondary" className="tabular-nums">
+            {entry.source_record_count} 份副本
+          </Badge>
+        )}
+      </>
+    ),
+    description: (facts.other_account || facts.memo) && (
+      <p className="text-sm text-muted-foreground wrap-anywhere">
+        {facts.other_account ?? facts.memo}
+      </p>
+    ),
+  };
+
   return (
     <>
-      {mode === "page" ? (
-        <div className="flex flex-col gap-6">
-          <header className="flex flex-col gap-3 border-b border-border/75 pb-5">
-            {backTo && <MobileBackLink to={backTo} label="返回流水对账" />}
-            <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
-              <div className="flex min-w-0 flex-col gap-1.5">
-                <p className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
-                  <span>支付宝流水</span>
-                  {entry.environment === "SANDBOX" && (
-                    <Badge variant="outline" className="h-4 px-1.5 text-[10px]">
-                      沙箱
-                    </Badge>
-                  )}
-                  {facts.direction && (
-                    <>
-                      <span
-                        aria-hidden="true"
-                        className="inline-block size-0.5 shrink-0 rounded-full bg-muted-foreground/55"
-                      />
-                      <span>{LEDGER_DIRECTION_LABEL[facts.direction] ?? facts.direction}</span>
-                    </>
-                  )}
-                  {facts.occurred_at && (
-                    <>
-                      <span
-                        aria-hidden="true"
-                        className="inline-block size-0.5 shrink-0 rounded-full bg-muted-foreground/55"
-                      />
-                      <span>{preciseDateTime(facts.occurred_at)}</span>
-                    </>
-                  )}
-                </p>
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <h1 className="text-3xl leading-none font-semibold tracking-[-0.03em] text-foreground tabular-nums md:text-[34px]">
-                    {amountDisplay}
-                  </h1>
-                  {entry.states.map((st) => (
-                    <StatusPill key={st} spec={ledgerStateSpec(st)} />
-                  ))}
-                  {entry.source_record_count > 1 && (
-                    <Badge variant="secondary" className="tabular-nums">
-                      {entry.source_record_count} 份副本
-                    </Badge>
-                  )}
-                </div>
-                {(facts.other_account || facts.memo) && (
-                  <p className="text-sm text-muted-foreground wrap-anywhere">
-                    {facts.other_account ?? facts.memo}
-                  </p>
-                )}
-              </div>
-              {actionControls}
-            </div>
-          </header>
-
-          <div className="grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1fr)_336px] xl:gap-8">
-            <div className="flex min-w-0 flex-col gap-6">
-              {inconsistencyAlert}
-              {matchesSection}
-              {conflictsSection}
-              {sourcesSection}
-            </div>
-            <aside className="order-first min-w-0 self-start xl:sticky xl:top-[calc(var(--header-height)+1rem)] xl:order-none">
-              {factsCard}
-            </aside>
-          </div>
-        </div>
-      ) : (
-        <div className="flex flex-col gap-5">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/75 pb-4">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-2xl font-semibold tracking-[-0.03em] text-foreground tabular-nums">
-                {amountDisplay}
-              </span>
-              {entry.states.map((st) => (
-                <StatusPill key={st} spec={ledgerStateSpec(st)} size="xs" />
-              ))}
-            </div>
-            {actionControls}
-          </div>
-          {inconsistencyAlert}
-          {factsCard}
-          {matchesSection}
-          {conflictsSection}
-          {sourcesSection}
-        </div>
-      )}
-
-      {source && (
-        <ManualSettlementDialog
-          open={manualOpen && !staleEntry}
-          onOpenChange={setManualOpen}
-          source={{ ledger: source }}
-        />
-      )}
+      <RecordLayout
+        view={view}
+        heading={heading}
+        actions={actionControls}
+        alerts={inconsistencyAlert}
+        summary={factsCard}
+      >
+        {matchesSection}
+        {conflictsSection}
+        {sourcesSection}
+      </RecordLayout>
 
       <JsonDialog
         open={jsonTarget !== null}

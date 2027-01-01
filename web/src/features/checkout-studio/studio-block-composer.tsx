@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState, type PointerEvent } from "react";
 import {
   ArrowDownIcon,
   ArrowUpIcon,
@@ -16,14 +16,31 @@ export interface BlockComposerItem<T extends string> {
   readonly onToggleVisible?: () => void;
 }
 
-/**
- * Accessible Pointer Drag-and-Drop + Keyboard Reorderable Block List
- * built per Modern Web Guidance drag-and-drop standards:
- * - Dedicated drag handle (`touch-action: none; user-select: none`)
- * - Single-pointer capture with `onLostPointerCapture`, out-of-bounds cancel, and midpoint drop-slot calc
- * - Global Escape cancellation while dragging + screen-reader polite live announcements
- * - Keyboard-reachable ArrowUp/ArrowDown on drag handles + Up/Down buttons with safe focus management
- */
+export function moveBlock<T>(items: readonly T[], from: number, to: number): T[] {
+  const next = [...items];
+  if (from === to || from < 0 || from >= next.length || to < 0 || to >= next.length) return next;
+  next.splice(from, 1);
+  next.splice(to, 0, items[from]!);
+  return next;
+}
+
+// A null destination cancels a horizontal drag outside the list's tolerance.
+function dropSlot(list: HTMLElement, rows: readonly HTMLElement[], from: number, { clientX, clientY }: PointerEvent) {
+  const { width, left, right } = list.getBoundingClientRect();
+  if (width > 0 && (clientX < left - 56 || clientX > right + 56)) return null;
+  for (let i = 0; i < rows.length; i++) {
+    const rect = rows[i]!.getBoundingClientRect();
+    if (clientY < rect.top + rect.height / 2) return i > from ? i - 1 : i;
+  }
+  return rows.length - 1;
+}
+
+type MoveControl = "up" | "down" | "handle";
+const directions = [
+  { control: "up", step: -1, title: "上移", Icon: ArrowUpIcon },
+  { control: "down", step: 1, title: "下移", Icon: ArrowDownIcon },
+] as const;
+
 export function StudioBlockComposer<T extends string>({
   title,
   items,
@@ -36,130 +53,111 @@ export function StudioBlockComposer<T extends string>({
   onReorder: (nextOrder: T[]) => void;
 }) {
   const listRef = useRef<HTMLDivElement>(null);
-  const activePointerIdRef = useRef<number | null>(null);
-  const captureElRef = useRef<HTMLElement | null>(null);
-  const [draggingIndex, setDraggingIndex] = useState<number | null>(null);
-  const [dropIndex, setDropIndex] = useState<number | null>(null);
-  const [outOfBounds, setOutOfBounds] = useState(false);
-  const [announcement, setAnnouncement] = useState<{ readonly seq: number; readonly text: string }>({
-    seq: 0,
-    text: "",
-  });
-
-  const ids = items.map((item) => item.id);
+  const pointer = useRef<{
+    id: number;
+    from: number;
+    position: (event: PointerEvent) => number | null;
+    end: (cancelled?: boolean) => void;
+  } | null>(null);
+  const [announcement, setAnnouncement] = useState({ seq: 0, text: "" });
+  const focus = useRef<{ id: T; index: number; control: MoveControl } | null>(null);
+  const ids = items.map(item => item.id);
   const itemsSignature = ids.join(",");
 
-  const announce = useCallback((text: string) => {
-    setAnnouncement((prev) => ({ seq: prev.seq + 1, text }));
-  }, []);
+  function announce(text: string) {
+    setAnnouncement(prev => ({ seq: prev.seq + 1, text }));
+  }
 
-  const clearDrag = useCallback(() => {
-    const pointerId = activePointerIdRef.current;
-    const captureEl = captureElRef.current;
-    activePointerIdRef.current = null;
-    captureElRef.current = null;
-    if (pointerId !== null && captureEl && typeof captureEl.releasePointerCapture === "function") {
-      try {
-        if (captureEl.hasPointerCapture?.(pointerId)) {
-          captureEl.releasePointerCapture(pointerId);
-        }
-      } catch {
-        // Ignore release errors when capture was already revoked.
+  // End the gesture before a replacement list can receive its pointer events.
+  useLayoutEffect(() => () => pointer.current?.end(), [disabled, itemsSignature]);
+
+  // Restore focus with the committed move. A later frame could steal focus
+  // from a different field or a new list.
+  useLayoutEffect(() => {
+    const next = focus.current;
+    if (!next) return;
+    focus.current = null;
+    if (disabled || ids[next.index] !== next.id) return;
+    listRef.current?.children[next.index]?.querySelector<HTMLElement>(`[data-block-${next.control}]`)?.focus();
+  });
+
+  function commitMove(from: number, to: number, control?: MoveControl) {
+    const item = items[from];
+    if (disabled || !item || from === to || to < 0 || to >= items.length) return;
+    if (control) {
+      if (control === "up" && to === 0) control = "down";
+      if (control === "down" && to === items.length - 1) control = "up";
+      focus.current = { id: item.id, index: to, control };
+    }
+    onReorder(moveBlock(ids, from, to));
+    announce(`已将「${item.label}」移动到第 ${to + 1} 位`);
+  }
+
+  function beginDrag(event: PointerEvent<HTMLButtonElement>, from: number) {
+    const list = listRef.current;
+    if (!list || disabled || event.button !== 0 || pointer.current) return;
+    const { currentTarget: handle, pointerId: id } = event;
+    const root = list.parentElement!;
+    const rows = Array.from(list.querySelectorAll<HTMLElement>("[data-block-row]"));
+    const source = rows[from]!;
+    let marker: HTMLElement | undefined;
+
+    // These temporary marks belong only to this gesture, not the saved order.
+    const position = (event: PointerEvent) => {
+      const to = dropSlot(list, rows, from, event);
+      if (event.type === "pointerup") return to;
+      const next = to === null || to === from ? undefined : rows[to];
+      if (next !== marker) {
+        marker?.removeAttribute("data-drop-position");
+        marker = next;
+        if (marker && to !== null) marker.dataset.dropPosition = to < from ? "before" : "after";
       }
-    }
-    setDraggingIndex(null);
-    setDropIndex(null);
-    setOutOfBounds(false);
-  }, []);
-
-  // Reset drag cleanly if disabled toggles or item list changes mid-drag.
-  useEffect(() => {
-    if (disabled && draggingIndex !== null) {
-      clearDrag();
-    }
-  }, [disabled, draggingIndex, clearDrag]);
-
-  useEffect(() => {
-    if (draggingIndex !== null) {
-      clearDrag();
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [itemsSignature]);
-
-  // Global Escape cancels drag even on Safari/macOS where buttons don't focus on pointerdown.
-  useEffect(() => {
-    if (draggingIndex === null) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        clearDrag();
-        announce("已取消拖拽排序");
-      }
+      return to;
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [draggingIndex, clearDrag, announce]);
 
-  const commitMove = (fromIndex: number, toIndex: number, focusTarget?: "up" | "down" | "handle") => {
-    if (fromIndex === toIndex || toIndex < 0 || toIndex >= ids.length) return;
-    const movedId = ids[fromIndex]!;
-    const label = items[fromIndex]?.label ?? "";
-    const next = [...ids];
-    const [moved] = next.splice(fromIndex, 1);
-    next.splice(toIndex, 0, moved!);
-    onReorder(next);
-    announce(`已将「${label}」移动到第 ${toIndex + 1} 位`);
-
-    if (focusTarget) {
-      window.requestAnimationFrame(() => {
-        const row = listRef.current?.querySelector<HTMLElement>(`[data-block-row="${movedId}"]`);
-        if (!row) return;
-        const selector =
-          focusTarget === "handle"
-            ? "[data-block-handle]"
-            : focusTarget === "up"
-              ? toIndex === 0
-                ? "[data-block-down]"
-                : "[data-block-up]"
-              : toIndex === next.length - 1
-                ? "[data-block-up]"
-                : "[data-block-down]";
-        row.querySelector<HTMLElement>(selector)?.focus();
-      });
+    function escape(event: KeyboardEvent) {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      end(true);
     }
-  };
 
-  const computeDropSlot = (
-    clientX: number,
-    clientY: number,
-    sourceIndex: number,
-  ): { readonly slot: number; readonly outside: boolean } => {
-    const container = listRef.current;
-    if (!container) return { slot: sourceIndex, outside: false };
-    const listRect = container.getBoundingClientRect();
-    const toleranceX = 56;
-    if (
-      listRect.width > 0 &&
-      (clientX < listRect.left - toleranceX || clientX > listRect.right + toleranceX)
-    ) {
-      return { slot: sourceIndex, outside: true };
-    }
-    const rows = Array.from(container.querySelectorAll<HTMLElement>("[data-block-row]"));
-    for (let i = 0; i < rows.length; i += 1) {
-      const rect = rows[i]!.getBoundingClientRect();
-      const midpoint = rect.top + rect.height / 2;
-      if (clientY < midpoint) {
-        return { slot: i > sourceIndex ? i - 1 : i, outside: false };
+    function end(cancelled = false) {
+      pointer.current = null;
+      window.removeEventListener("keydown", escape);
+      root.removeAttribute("data-studio-dragging");
+      source.removeAttribute("data-dragging");
+      marker?.removeAttribute("data-drop-position");
+      if (cancelled) announce("已取消拖拽排序");
+      try {
+        if (handle.hasPointerCapture?.(id)) handle.releasePointerCapture(id);
+      } catch {
+        // The pointer may already be gone.
       }
     }
-    return { slot: rows.length - 1, outside: false };
-  };
+
+    pointer.current = { id, from, position, end };
+    root.dataset.studioDragging = "true";
+    source.dataset.dragging = "true";
+    window.addEventListener("keydown", escape);
+    try {
+      handle.setPointerCapture?.(id);
+    } catch {
+      // Synthetic events may not have an active pointer.
+    }
+  }
+
+  function trackDrag(event: PointerEvent<HTMLButtonElement>) {
+    const active = pointer.current;
+    if (!active || active.id !== event.pointerId) return;
+    const to = active.position(event);
+    if (event.type === "pointerup") {
+      active.end(to === null);
+      if (to !== null) commitMove(active.from, to);
+    }
+  }
 
   return (
-    <div
-      className="flex flex-col gap-1.5"
-      data-studio-dragging={draggingIndex !== null ? "true" : undefined}
-    >
+    <div className="flex flex-col gap-1.5">
       <div className="flex items-center justify-between">
         <span className="text-[11px] font-medium text-muted-foreground">{title}</span>
         <span className="text-[10px] text-muted-foreground/80">拖拽或方向键排序</span>
@@ -171,30 +169,15 @@ export function StudioBlockComposer<T extends string>({
         className="relative flex flex-col gap-1.5"
       >
         {items.map((item, index) => {
-          const isDragging = draggingIndex === index;
-          const showBefore =
-            !outOfBounds &&
-            draggingIndex !== null &&
-            dropIndex === index &&
-            dropIndex < draggingIndex;
-          const showAfter =
-            !outOfBounds &&
-            draggingIndex !== null &&
-            dropIndex === index &&
-            dropIndex > draggingIndex;
-
+          const hidden = item.visible === false;
           return (
             <div
               key={item.id}
               role="listitem"
               data-block-row={item.id}
-              data-dragging={isDragging ? "true" : undefined}
-              data-drop-position={
-                showBefore ? "before" : showAfter ? "after" : undefined
-              }
               className={cn(
                 "studio-block-row flex items-center justify-between gap-1.5 rounded-lg border border-border bg-card px-2 py-1.5 text-xs",
-                item.visible === false && "opacity-55",
+                hidden && "opacity-55",
               )}
             >
               <div className="flex min-w-0 items-center gap-1.5">
@@ -206,65 +189,20 @@ export function StudioBlockComposer<T extends string>({
                   data-block-handle
                   aria-label={`拖拽或按上下方向键调整「${item.label}」顺序`}
                   className="studio-drag-handle size-6 shrink-0 text-muted-foreground hover:text-foreground"
-                  onKeyDown={(event) => {
-                    if (disabled) return;
-                    if (event.key === "ArrowUp" && index > 0) {
-                      event.preventDefault();
-                      commitMove(index, index - 1, "handle");
-                    } else if (event.key === "ArrowDown" && index < items.length - 1) {
-                      event.preventDefault();
-                      commitMove(index, index + 1, "handle");
-                    }
+                  onKeyDown={event => {
+                    const step = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
+                    if (disabled || !step || !items[index + step]) return;
+                    event.preventDefault();
+                    commitMove(index, index + step, "handle");
                   }}
-                  onPointerDown={(event) => {
-                    if (disabled || event.button !== 0 || activePointerIdRef.current !== null) {
-                      return;
-                    }
-                    activePointerIdRef.current = event.pointerId;
-                    captureElRef.current = event.currentTarget;
-                    try {
-                      event.currentTarget.setPointerCapture?.(event.pointerId);
-                    } catch {
-                      // Synthetic/JSDOM pointer events may not support capture.
-                    }
-                    setDraggingIndex(index);
-                    setDropIndex(index);
-                    setOutOfBounds(false);
+                  onPointerDown={event => beginDrag(event, index)}
+                  onPointerMove={trackDrag}
+                  onPointerUp={trackDrag}
+                  onPointerCancel={event => {
+                    if (pointer.current && pointer.current.id === event.pointerId) pointer.current.end(true);
                   }}
-                  onPointerMove={(event) => {
-                    if (
-                      activePointerIdRef.current !== event.pointerId ||
-                      draggingIndex === null
-                    ) {
-                      return;
-                    }
-                    const next = computeDropSlot(event.clientX, event.clientY, draggingIndex);
-                    setDropIndex(next.slot);
-                    setOutOfBounds(next.outside);
-                  }}
-                  onPointerUp={(event) => {
-                    if (activePointerIdRef.current !== event.pointerId) return;
-                    if (
-                      !outOfBounds &&
-                      draggingIndex !== null &&
-                      dropIndex !== null &&
-                      dropIndex !== draggingIndex
-                    ) {
-                      commitMove(draggingIndex, dropIndex);
-                    } else if (outOfBounds) {
-                      announce("已取消拖拽排序");
-                    }
-                    clearDrag();
-                  }}
-                  onPointerCancel={(event) => {
-                    if (activePointerIdRef.current !== event.pointerId) return;
-                    clearDrag();
-                    announce("已取消拖拽排序");
-                  }}
-                  onLostPointerCapture={() => {
-                    if (activePointerIdRef.current !== null) {
-                      clearDrag();
-                    }
+                  onLostPointerCapture={event => {
+                    if (pointer.current && pointer.current.id === event.pointerId) pointer.current.end();
                   }}
                 >
                   <GripVerticalIcon className="size-3.5" aria-hidden="true" />
@@ -279,46 +217,34 @@ export function StudioBlockComposer<T extends string>({
                     variant="ghost"
                     size="icon-xs"
                     disabled={disabled}
-                    aria-label={
-                      item.visible === false
-                        ? `显示${item.label}`
-                        : `隐藏${item.label}`
-                    }
-                    title={item.visible === false ? "点击显示" : "点击隐藏"}
+                    aria-label={hidden ? `显示${item.label}` : `隐藏${item.label}`}
+                    title={hidden ? "点击显示" : "点击隐藏"}
                     onClick={item.onToggleVisible}
                     className="size-6 text-muted-foreground hover:text-foreground"
                   >
-                    {item.visible === false ? (
+                    {hidden ? (
                       <EyeOffIcon className="size-3" aria-hidden="true" />
                     ) : (
                       <EyeIcon className="size-3" aria-hidden="true" />
                     )}
                   </Button>
                 )}
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  data-block-up
-                  aria-label={`上移${item.label}`}
-                  disabled={disabled || index === 0}
-                  onClick={() => commitMove(index, index - 1, "up")}
-                  className="size-6"
-                >
-                  <ArrowUpIcon className="size-3" aria-hidden="true" />
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon-xs"
-                  data-block-down
-                  aria-label={`下移${item.label}`}
-                  disabled={disabled || index === items.length - 1}
-                  onClick={() => commitMove(index, index + 1, "down")}
-                  className="size-6"
-                >
-                  <ArrowDownIcon className="size-3" aria-hidden="true" />
-                </Button>
+                {directions.map(({ control, step, title, Icon }) => (
+                  <Button
+                    key={control}
+                    type="button"
+                    variant="ghost"
+                    size="icon-xs"
+                    data-block-up={control === "up" || undefined}
+                    data-block-down={control === "down" || undefined}
+                    aria-label={title + item.label}
+                    disabled={disabled || !items[index + step]}
+                    onClick={() => commitMove(index, index + step, control)}
+                    className="size-6"
+                  >
+                    <Icon className="size-3" aria-hidden="true" />
+                  </Button>
+                ))}
               </div>
             </div>
           );

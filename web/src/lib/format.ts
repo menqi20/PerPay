@@ -1,3 +1,6 @@
+import { hasMinimumPasswordLength, MAX_PASSWORD_BYTES, MIN_ADMIN_PASSWORD_CHARACTERS } from "../../../src/shared/admin-password.ts";
+import { withinUtf8Limit } from "../../../src/shared/text.ts";
+
 export const BUSINESS_TIME_ZONE = "Asia/Shanghai";
 
 export const naturalCollator = new Intl.Collator(undefined, {
@@ -11,18 +14,31 @@ const moneyFormatter = new Intl.NumberFormat("zh-CN", {
   minimumFractionDigits: 2,
 });
 const numberFormatter = new Intl.NumberFormat("zh-CN");
-const timeFormatter = new Intl.DateTimeFormat("zh-CN", {
+const dayOptions = {
   timeZone: BUSINESS_TIME_ZONE,
   year: "numeric",
   month: "2-digit",
   day: "2-digit",
+} as const;
+const timeOptions = {
+  ...dayOptions,
   hour: "2-digit",
   minute: "2-digit",
   hour12: false,
-});
+} as const;
+const dayFormatter = new Intl.DateTimeFormat("en-CA", dayOptions);
+const timeFormatter = new Intl.DateTimeFormat("zh-CN", timeOptions);
 
 export function money(cents: number | null | undefined): string {
   return cents === null || cents === undefined ? "—" : moneyFormatter.format(cents / 100);
+}
+
+export function ledgerAmount(
+  entry: { amount_cents: number | null; direction: string | null },
+  missing?: string,
+) {
+  if (entry.amount_cents === null && missing) return missing;
+  return `${entry.direction === "DEBIT" ? "-" : ""}${money(entry.amount_cents)}`;
 }
 
 /** Keep 0% and 100% exclusive to exact endpoints. */
@@ -48,30 +64,24 @@ export function dateTime(value: string | number | null | undefined): string {
   return Number.isNaN(date.getTime()) ? "—" : timeFormatter.format(date);
 }
 
-const beijingPartsFormatter = new Intl.DateTimeFormat("en-CA", {
-  timeZone: BUSINESS_TIME_ZONE,
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit",
-  hour12: false,
-});
+const beijingPartsFormatter = new Intl.DateTimeFormat("en-CA", timeOptions);
 
 function beijingDateParts(date: Date) {
-  const map: Record<string, string> = {};
-  for (const part of beijingPartsFormatter.formatToParts(date)) {
-    if (part.type !== "literal") map[part.type] = part.value;
-  }
-  const hour = map.hour === "24" ? "00" : (map.hour ?? "00");
+  const fields: Record<string, string> = {};
+  for (const { type, value } of beijingPartsFormatter.formatToParts(date)) fields[type] = value;
+  const { year, month, day, hour, minute } = fields;
   return {
-    year: map.year ?? "",
-    month: map.month ?? "",
-    day: map.day ?? "",
-    ymd: `${map.year}-${map.month}-${map.day}`,
-    hm: `${hour}:${map.minute ?? "00"}`,
+    year,
+    md: `${month}/${day}`,
+    ymd: `${year}/${month}/${day}`,
+    hm: `${hour === "24" ? "00" : hour}:${minute}`,
   };
 }
+
+// Only share the reference clock within one second. This also covers historical
+// Beijing offsets with nonzero seconds. Never cache the rows themselves.
+type BeijingParts = ReturnType<typeof beijingDateParts>;
+let referenceDay: { second: number; today: BeijingParts; yesterday?: BeijingParts } | undefined;
 
 /**
  * Compact timestamp for high-density tables & inbox rails (always in Asia/Shanghai):
@@ -88,14 +98,15 @@ export function compactDateTime(
   if (value === null || value === undefined) return "—";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "—";
-  const nowDate = now instanceof Date ? now : new Date(now);
   const target = beijingDateParts(date);
-  const current = beijingDateParts(nowDate);
-  if (target.ymd === current.ymd) return `今天 ${target.hm}`;
-  const yesterday = beijingDateParts(new Date(nowDate.getTime() - 86_400_000));
-  if (target.ymd === yesterday.ymd) return `昨天 ${target.hm}`;
-  if (target.year === current.year) return `${target.month}/${target.day} ${target.hm}`;
-  return `${target.year}/${target.month}/${target.day} ${target.hm}`;
+  const clock = now instanceof Date ? now : new Date(now);
+  const second = Math.floor(clock.getTime() / 1000);
+  if (referenceDay?.second !== second) referenceDay = { second, today: beijingDateParts(clock) };
+  const { today } = referenceDay;
+  if (target.ymd === today.ymd) return `今天 ${target.hm}`;
+  referenceDay.yesterday ??= beijingDateParts(new Date(clock.getTime() - 86_400_000));
+  if (target.ymd === referenceDay.yesterday.ymd) return `昨天 ${target.hm}`;
+  return `${target.year === today.year ? target.md : target.ymd} ${target.hm}`;
 }
 
 /** Same-day Beijing time `HH:mm:ss` when sharing date with a baseline timestamp. */
@@ -107,11 +118,8 @@ export function compactTimelineTime(
   if (full === "—" || reference === null || reference === undefined) return full;
   const d = new Date(value as string | number);
   const r = new Date(reference);
-  if (Number.isNaN(d.getTime()) || Number.isNaN(r.getTime())) return full;
-  if (beijingDateParts(d).ymd === beijingDateParts(r).ymd) {
-    return full.slice(11);
-  }
-  return full;
+  if (Number.isNaN(r.getTime())) return full;
+  return dayFormatter.format(d) === dayFormatter.format(r) ? full.slice(11) : full;
 }
 
 /** Exact signed currency delta label without float noise (e.g. `+¥0.02`, `-¥1.00`, `¥0.00`). */
@@ -131,34 +139,7 @@ export function shortcutLabel(key: string): string {
   return isApplePlatform() ? `⌘${upper}` : `Ctrl ${upper}`;
 }
 
-/**
- * Exact decimal amount string parser to signed cents (no float multiplication hazard).
- * Used for incoming raw provider text like `"-29.02"`, `"1,234.5"`, `"¥10.00"`.
- */
-export function parseSignedDecimalToCents(raw: string | null | undefined): number | null {
-  if (!raw) return null;
-  const cleaned = raw.replaceAll(",", "").replace(/^[¥￥\s]+|\s+$/g, "");
-  const match = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(cleaned);
-  if (!match) return null;
-  const sign = match[1] === "-" ? -1 : 1;
-  const whole = Number(match[2]);
-  const fracRaw = match[3] ?? "";
-  if (fracRaw.length > 2) return null;
-  const cents = whole * 100 + Number(fracRaw.padEnd(2, "0"));
-  if (!Number.isSafeInteger(cents)) return null;
-  return sign * cents;
-}
-
-const preciseTimeFormatter = new Intl.DateTimeFormat("zh-CN", {
-  timeZone: BUSINESS_TIME_ZONE,
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit",
-  second: "2-digit",
-  hour12: false,
-});
+const preciseTimeFormatter = new Intl.DateTimeFormat("zh-CN", { ...timeOptions, second: "2-digit" });
 
 /** Record details show times to the second; lists keep minutes. */
 export function preciseDateTime(value: string | number | null | undefined): string {
@@ -184,14 +165,12 @@ export function parseAmount(value: string, maximumCents = 10_000): number {
   return cents;
 }
 
-export const MIN_ADMIN_PASSWORD_CHARACTERS = 6;
+export { MIN_ADMIN_PASSWORD_CHARACTERS };
 
 export function validatePassword(password: string): string | null {
-  if (Array.from(password).length < MIN_ADMIN_PASSWORD_CHARACTERS) return `密码至少需要 ${MIN_ADMIN_PASSWORD_CHARACTERS} 个字符。`;
-  if (new TextEncoder().encode(password).length > 1024) return "密码内容过长，请缩短后重试。";
-  if (/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/u.test(password)) {
-    return "密码包含不支持的特殊字符，请重新输入。";
-  }
+  if (!hasMinimumPasswordLength(password)) return `密码至少需要 ${MIN_ADMIN_PASSWORD_CHARACTERS} 个字符。`;
+  if (!withinUtf8Limit(password, MAX_PASSWORD_BYTES)) return "密码内容过长，请缩短后重试。";
+  if (/[\ud800-\udfff]/u.test(password)) return "密码包含不支持的特殊字符，请重新输入。";
   return null;
 }
 

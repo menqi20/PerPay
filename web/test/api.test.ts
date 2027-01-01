@@ -1,26 +1,54 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { waitFor } from "@testing-library/react";
-import { api, ApiError, invalidateSessionRequests, queryClient, readCsrfToken, result } from "../src/api/client";
+import { api, ApiError, confirmRevision, csvResult, invalidateSessionRequests, queryClient, readCsrfToken, result } from "../src/api/client";
 import { client } from "../src/api/generated/client.gen";
 import { apiError, json } from "./fixtures";
+import { deleteCheckoutAsset, uploadCheckoutAsset } from "../src/lib/checkout-asset-upload";
 
 describe("administrator API boundary", () => {
-  it("cancels old session requests without preventing requests from the next session", async () => {
+  it.each([false, true])("cancels old requests without affecting the next session (wrapped fetch: %s)", async (wrapped) => {
     let finish: (response: Response) => void = () => {};
-    const fetchMock = vi.fn((request: Request) => request.method === "PUT"
+    const fetchMock = vi.fn((request: Request, _init?: RequestInit) => request.method === "PUT"
       ? new Promise<Response>((resolve) => { finish = resolve; }) : Promise.resolve(json({ data: [] })));
     vi.stubGlobal("fetch", fetchMock);
-    const pending = result(api.updateBackupSettings({ body: { revision: 1, interval_seconds: 3600, keep_count: 7 } }));
+    const send = client.getConfig().fetch!;
+    const extra = new AbortController();
+    const pending = result(api.updateBackupSettings({
+      body: { revision: 1, interval_seconds: 3600, keep_count: 7 },
+      ...(wrapped ? { fetch: (input) => send(input, { signal: extra.signal }) } : {}),
+    }));
     const rejected = expect(pending).rejects.toMatchObject({ name: "AbortError" });
     await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
-    const signal = fetchMock.mock.calls[0]![0].signal;
+    const [request, init] = fetchMock.mock.calls[0]!;
+    const sent = new Request(request, init);
     invalidateSessionRequests();
-    expect(signal.aborted).toBe(true);
+    expect(request.signal.aborted).toBe(true);
+    expect(sent.signal.aborted).toBe(true);
+    expect(extra.signal.aborted).toBe(false);
     finish(json({ data: { revision: 2 } }));
     await rejected;
     await expect(result(api.listAdministratorOrders())).resolves.toEqual({ data: [] });
     expect(fetchMock.mock.calls[1]![0].signal.aborted).toBe(false);
+  });
+
+  it.each(["before", "during"])("honors a wrapper abort %s a write", async timing => {
+    const extra = new AbortController();
+    const send = client.getConfig().fetch!;
+    const transport = vi.fn(async (input: Request, init?: RequestInit) => {
+      const sent = new Request(input, init);
+      extra.abort();
+      sent.signal.throwIfAborted();
+      return json({ data: { revision: 2 } });
+    });
+    vi.stubGlobal("fetch", transport);
+    if (timing === "before") extra.abort();
+    const write = api.updateBackupSettings({
+      body: { revision: 1, interval_seconds: 3600, keep_count: 7 },
+      fetch: input => send(input, { signal: extra.signal }),
+    });
+    await expect(result(write)).rejects.toMatchObject({ name: "AbortError" });
+    expect(transport).toHaveBeenCalledTimes(timing === "before" ? 0 : 1);
   });
 
   it("marks reads as unattended once the administrator has stopped using the page, and never marks writes", async () => {
@@ -48,6 +76,24 @@ describe("administrator API boundary", () => {
     invalidateSessionRequests();
     await expect(pending).rejects.toMatchObject({ name: "AbortError" });
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("discards queued reads and writes even when the caller supplied a separate signal", async () => {
+    const fetchMock = vi.fn(async () => json({ data: [] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const { signal } = new AbortController();
+    const read = result(api.listAdministratorOrders({ signal }));
+    const write = result(api.updateBackupSettings({
+      body: { revision: 1, interval_seconds: 3600, keep_count: 7 },
+      signal,
+    }));
+    invalidateSessionRequests();
+    await expect(read).rejects.toMatchObject({ name: "AbortError" });
+    await expect(write).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(signal.aborted).toBe(false);
+    await expect(result(api.listAdministratorOrders({ signal }))).resolves.toEqual({ data: [] });
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
   it("does not expire the next session because an old request returns 401", async () => {
@@ -94,12 +140,54 @@ describe("administrator API boundary", () => {
     expect(onSuccess).not.toHaveBeenCalled();
   });
 
+  it("protects acknowledged revisions from delayed reads and never recreates cleared data", async () => {
+    const key = ["site", "delayed"];
+    const old = { data: { revision: 3 } };
+    const saved = { data: { revision: 4 } };
+    const get = Promise.withResolvers<typeof old>();
+    queryClient.setQueryData(key, old);
+    try {
+      const abort = vi.fn();
+      const delayed = queryClient.fetchQuery({
+        queryKey: key,
+        queryFn: ({ signal }) => {
+          signal.addEventListener("abort", abort);
+          return get.promise;
+        },
+        staleTime: 0,
+      });
+      confirmRevision(key, saved);
+      expect(abort).toHaveBeenCalledOnce();
+      get.resolve(old);
+      await expect(delayed).resolves.toEqual(saved);
+      expect(queryClient.getQueryData(key)).toEqual(saved);
+      confirmRevision(key, old);
+      expect(queryClient.getQueryData(key)).toEqual(saved);
+      queryClient.removeQueries({ queryKey: key });
+      confirmRevision(key, saved);
+      expect(queryClient.getQueryState(key)).toBeUndefined();
+    } finally {
+      queryClient.removeQueries({ queryKey: key });
+    }
+  });
+
   it("localizes server errors without dropping diagnostics", () => {
     const error = new ApiError(new Response(null, { status: 409 }), { error: { code: "candidate_set_changed", message: "candidate set changed", request_id: "evidence-123" } });
     expect(error.message).toContain("可能匹配的记录已变化");
     expect(error.requestId).toBe("evidence-123");
     expect(error.code).toBe("candidate_set_changed");
   });
+
+  it("uses the HTTP or server message for unknown codes that name inherited properties", () => {
+    const response = new Response(null, { status: 503 });
+    for (const code of ["constructor", "toString", "__proto__"]) {
+      const error = new ApiError(response, { error: { code, message: "maintenance" } });
+      expect(error.code).toBe(code);
+      expect(error.message).toBe("服务暂时不可用，请稍后重试并检查运行状态。");
+      expect(new ApiError(response, { error: { code, message: "维护中" } }).message).toBe("维护中");
+    }
+  });
+
   it("prefers the host-prefixed CSRF cookie and tolerates malformed encoding", () => {
     expect(readCsrfToken("perpay_csrf=old; __Host-perpay_csrf=current")).toBe("current");
     expect(readCsrfToken("perpay_csrf=%ZZ")).toBeNull();
@@ -181,12 +269,72 @@ describe("administrator API boundary", () => {
     }))).rejects.toMatchObject({ code: "invalid_response", status: 200 });
   });
 
+  it("matches the media type exactly, independently of case and parameters", async () => {
+    const response = (type: string) => new Response('{"data":[]}', { headers: { "content-type": type } });
+    vi.stubGlobal("fetch", vi.fn(async () => response("application/JSON; charset=UTF-8")));
+    await expect(result(api.listAdministratorOrders())).resolves.toEqual({ data: [] });
+    for (const type of ["application/json-extra", "application/octet-stream; note=application/json"]) {
+      vi.stubGlobal("fetch", vi.fn(async () => response(type)));
+      await expect(result(api.listAdministratorOrders())).rejects.toMatchObject({ code: "invalid_response" });
+    }
+  });
+
+  it.each([
+    [204, "", "text/csv"],
+    [206, "partial", "text/csv"],
+    [200, "", "text/csv"],
+    [200, "wrong type", "text/csv-extra"],
+  ] as const)("does not present a %s %s %s as a complete CSV", async (status, data, type) => {
+    const response = new Response(data || null, { status, headers: { "content-type": type } });
+    await expect(csvResult(Promise.resolve({ data, response }))).rejects.toMatchObject({
+      code: "invalid_response",
+    });
+  });
+
+  it("applies the session write barrier to binary asset changes", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const asset = { bytes: new Uint8Array([1, 2, 3]), mimeType: "image/webp", width: 400, height: 160 } as const;
+    const upload = uploadCheckoutAsset("site", "store", "banner", asset, null);
+    const remove = deleteCheckoutAsset("site", "store", "banner", "0123456789ab");
+    invalidateSessionRequests();
+
+    await Promise.all([upload, remove].map((pending) =>
+      expect(pending).rejects.toMatchObject({ name: "AbortError" }),
+    ));
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("prevents configured cross-origin requests before fetch", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
     client.setConfig({ baseUrl: "https://untrusted.example.test" });
     try { await expect(result(api.getAdministratorSession())).rejects.toBeInstanceOf(ApiError); expect(fetchMock).not.toHaveBeenCalled(); }
     finally { client.setConfig({ baseUrl: window.location.origin }); }
+  });
+
+  it("applies request guards to a transport supplied for an individual operation", async () => {
+    const send = vi.fn(async () => json({ data: [] }));
+    await expect(result(api.getAdministratorSession({
+      baseUrl: "https://untrusted.example.test",
+      fetch: send,
+    }))).rejects.toBeInstanceOf(ApiError);
+    expect(send).not.toHaveBeenCalled();
+
+    const before = document.documentElement.dataset.perpayDemo;
+    document.documentElement.dataset.perpayDemo = "readonly";
+    try {
+      await expect(result(api.updateBackupSettings({
+        body: { revision: 1, interval_seconds: 3600, keep_count: 7 },
+        fetch: send,
+      }))).rejects.toMatchObject({ code: "demo_read_only" });
+      expect(send).not.toHaveBeenCalled();
+      await expect(result(api.listAdministratorOrders({ fetch: send }))).resolves.toEqual({ data: [] });
+      expect(send).toHaveBeenCalledOnce();
+    } finally {
+      if (before === undefined) delete document.documentElement.dataset.perpayDemo;
+      else document.documentElement.dataset.perpayDemo = before;
+    }
   });
 
   it("signals expired sessions without treating incorrect login as an expired session", async () => {

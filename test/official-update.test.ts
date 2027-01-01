@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { describe, it } from "node:test";
 
@@ -47,6 +48,19 @@ describe("official update checks", () => {
     assert.equal(Object.isFrozen(result), true);
   });
 
+  it("keeps older migration steps out of the 1.2.0 to 1.2.1 breaking change warning", async () => {
+    const body = readFileSync(new URL("../docs/releases/v1.2.1.md", import.meta.url), "utf8");
+    const checker = new OfficialUpdateChecker({
+      currentVersion: "1.2.0",
+      fetch: async () => Response.json(release("1.2.1", { body })),
+    });
+    const result = await checker.check("stable");
+    assert.equal(result.status, "update_available");
+    assert.equal(result.breaking_changes, undefined);
+    assert.match(result.upgrade_notes ?? "", /重复充值/);
+    assert.match(result.release_notes ?? "", /1\.1\.x/);
+  });
+
   it("uses only the chosen GitHub release, including same-major breaking changes and migration steps", async () => {
     const stable = release("1.3.0", { body: [
       "# PerPay 1.3.0", "新的统计视图。", "## ⚠️ 破坏性变更", "- 原有字段已移除。",
@@ -80,6 +94,13 @@ describe("official update checks", () => {
     const late = await checked("说明".repeat(2300) + "\n- **破坏性更新**：请重新生成配置");
     assert.equal(late.breaking_changes, "请重新生成配置");
     assert.equal(late.release_notes?.length, 4000);
+
+    const exact = "文".repeat(3998) + "🌙";
+    assert.equal((await checked(exact)).release_notes, exact);
+    const multi = await checked(exact + "\r\n后续\r\n## 升级步骤\r\n" + "a\n".repeat(1200) + "## 破坏性变更\n- 核对旧字段");
+    assert.equal(multi.release_notes, "文".repeat(3998) + "…");
+    assert.equal(multi.upgrade_notes, "a\n".repeat(999) + "a…");
+    assert.equal(multi.breaking_changes, "• 核对旧字段");
   });
 
   it("distinguishes the current stable release from a newer local build", async () => {
@@ -278,6 +299,25 @@ describe("official update checks", () => {
       cancel() { cancelled = true; },
     }), { headers: { "content-type": "application/json" } }) });
     await assert.rejects(checker.check("stable"), UpdateCheckUnavailable);
+    assert.equal(cancelled, true);
+  });
+
+  it("cancels a pending release body read when the deadline expires after headers", async t => {
+    const deadline = new AbortController();
+    t.mock.method(AbortSignal, "timeout", () => deadline.signal);
+    let cancelled = false;
+    const checker = new OfficialUpdateChecker({
+      currentVersion: CURRENT_VERSION,
+      fetch: async () => new Response(new ReadableStream({
+        pull(controller) {
+          deadline.abort();
+          if (!cancelled) controller.close();
+        },
+        cancel() { cancelled = true; },
+      }, { highWaterMark: 0 }), { headers: { "content-type": "application/json" } }),
+    });
+    await assert.rejects(checker.check("stable"), error =>
+      error instanceof UpdateCheckUnavailable && error.reason === "timeout");
     assert.equal(cancelled, true);
   });
 

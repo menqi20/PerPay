@@ -1,19 +1,25 @@
-import {
-  buildSiteInClause,
-  normalizeSiteClientIds,
-} from "../sites/model.ts";
+import { normalizeSiteClientIds } from "../sites/model.ts";
 import { assertSiteOrder } from "../sites/admin-scope.ts";
-import { findArchivedOrderForRequest } from "./archived-keys.ts";
+import { amountCandidates, MAX_OFFSET_CENTS, type AmountOffsetMode } from "../shared/amount-allocation.ts";
+import { withinCodePointLimit } from "../shared/text.ts";
+import { findArchivedOrderForRequest, legacyOrderDigests } from "./archived-keys.ts";
 import { insertEpayOrder, readEpayOrder } from "../epay/store.ts";
 import type { EpayOrderCreation } from "../epay/order.ts";
-import { assertSiteCanCreate, readSite, SiteError } from "../sites/store.ts";
-import { normalizeListQuery, isDefaultQuery, ORDER_SORT_FIELDS, type ListQuery, type OrderSort } from "../shared/list-query.ts";
-import { listKeyset, listSearch, listCreatedDates } from "./list-query.ts";
+import { assertSiteCanCreate, SiteError } from "../sites/store.ts";
+import { normalizeListQuery, ORDER_SORT_FIELDS, type ListQuery, type OrderSort } from "../shared/list-query.ts";
+import { assertChangedOnce, readByKey, statementFor, type StoredColumns } from "./statement.ts";
+import { orderSelection } from "./order-selection.ts";
 import { randomBytes, randomUUID } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { z } from "zod";
 import { AdminOperationError, adminOperationIdSchema } from "./admin-operation-store.ts";
-import { OrderClockError, orderClockForDatabase, type OrderClock } from "./order-clock.ts";
+import {
+  advanceOrderTime,
+  OrderClockError,
+  orderClockForDatabase,
+  storedOrderTime,
+  type OrderTimeSource,
+} from "./order-clock.ts";
 
 import {
   CREATE_ORDER_REQUEST_FINGERPRINT_VERSION,
@@ -21,9 +27,7 @@ import {
   MIN_AMOUNT_REUSE_COOLDOWN_SECONDS,
   MAX_AMOUNT_REUSE_COOLDOWN_SECONDS,
   IDEMPOTENCY_KEY_DIGEST_VERSION,
-  MAX_REQUESTED_AMOUNT_CENTS,
   MAX_ORDER_CLOCK_AHEAD_MILLISECONDS,
-  digestIdempotencyKey,
   fingerprintOrderNote,
   fingerprintOrderReturnUrl,
   ORDER_RETURN_URL_FINGERPRINT_VERSION,
@@ -35,10 +39,7 @@ import {
   type CheckoutSession,
   type CheckoutStatus,
   type CreateOrderRequest,
-  type PaymentBasis,
   type PaymentOrder,
-  type PaymentStatus,
-  type RefundStatus,
 } from "../orders/model.ts";
 import { deriveCheckoutToken, digestCheckoutToken } from "../orders/checkout-token.ts";
 import { fingerprintCollectionCodeProfile } from "../orders/collection-profile.ts";
@@ -51,11 +52,10 @@ import {
 } from "../notifications/model.ts";
 import type { AppDatabase } from "./database.ts";
 import { appendAuditEvent, IdentityTransaction } from "./identity-store.ts";
-import { auditContextAvailable, auditSiteContext, currentAuditContext } from "../audit/context.ts";
+import { auditOrderSnapshot, currentAuditContext } from "../audit/context.ts";
 
 export { OrderClockError } from "./order-clock.ts";
 
-const MAX_PAYABLE_AMOUNT_CENTS = MAX_REQUESTED_AMOUNT_CENTS + 1;
 const EXPIRY_SWEEP_LIMIT = 256;
 const DEFAULT_CHECKOUT_KEY_ROTATION_MILLISECONDS = 90 * 24 * 60 * 60 * 1_000;
 const DEFAULT_CHECKOUT_TERMINAL_OBSERVATION_MILLISECONDS = 24 * 60 * 60 * 1_000;
@@ -83,6 +83,8 @@ export interface StoredOrderAggregate {
   readonly checkoutToken: string;
 }
 
+type OrderSnapshot = Omit<StoredOrderAggregate, "checkoutToken">;
+
 export interface StoredAdminOrder {
   readonly order: PaymentOrder;
   readonly webhookTarget: StoredWebhookTarget | null;
@@ -95,7 +97,7 @@ export const adminCloseOrderRequestSchema = z
       .string()
       .refine((s) => s.isWellFormed(), "理由须包含有效 Unicode 字符")
       .transform((s) => s.trim())
-      .refine((s) => Array.from(s).length <= 500, "操作理由最多 500 个字符")
+      .refine((s) => withinCodePointLimit(s, 500), "操作理由最多 500 个字符")
       .refine(
         (s) => !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/u.test(s),
         "操作理由不能包含控制字符",
@@ -120,6 +122,7 @@ export interface StoredAdminCloseOrderResult {
 }
 
 export interface StoredAdminOrderDetail extends StoredAdminOrder {
+  readonly checkoutAvailable: boolean;
   readonly events: readonly AdminOrderEventProjection[];
 }
 
@@ -161,6 +164,7 @@ export interface SyncCollectionProfileResult {
 
 export interface CreateStoredOrderInput {
   readonly epay?: EpayOrderCreation;
+  readonly adminTest?: boolean;
   readonly apiClientId: string;
   readonly collectionProfileIds?: readonly string[];
   readonly siteRevision?: number;
@@ -169,8 +173,8 @@ export interface CreateStoredOrderInput {
   readonly requestFingerprint: string;
   readonly ttlMilliseconds: number;
   readonly allowZeroAmountOffset?: boolean | undefined;
+  readonly amountOffsetMode?: AmountOffsetMode;
   readonly amountOffsetMaximumCents: number;
-  readonly amountReductionMaximumCents?: number | undefined;
   readonly amountReuseCooldownSeconds?: number | undefined;
   /** Runtime checkout policy captured when this order is created. */
   readonly checkoutKeyRotationMilliseconds?: number | undefined;
@@ -202,17 +206,52 @@ export type CreateStoredOrderResult =
       readonly kind: "return_url_rejected";
       readonly code: "return_url_invalid" | "return_url_not_allowed";
     }
+  | { readonly kind: "no_eligible_amount" }
   | {
       readonly kind: "amount_slots_exhausted";
       readonly retryAfterSeconds: number;
     };
 
+// Only fixed schema names enter SQL. Every column requires a fresh bound value for each order.
+function orderInsert<Column extends string>(table: string, action: string, columns: readonly Column[]) {
+  const params = columns.map(column => `$${column}`).join(", ");
+  const insert = statementFor(`INSERT INTO ${table} (${columns.join(", ")}) VALUES (${params})`);
+  return (db: DatabaseSync, row: Record<Column, SQLInputValue>) => {
+    assertChangedOnce(insert(db).run(row).changes, action);
+  };
+}
+
+const insertPaymentOrder = orderInsert("payment_orders", "payment order insert", [
+  "order_id", "api_client_id", "alipay_account_id", "merchant_order_no", "idempotency_key_digest",
+  "idempotency_key_digest_version", "request_fingerprint", "request_fingerprint_version",
+  "webhook_target_request_fingerprint", "requested_amount_cents", "payable_amount_cents",
+  "allocation_offset_max_cents", "amount_reuse_cooldown_seconds", "received_amount_cents", "currency",
+  "product_name", "note", "note_fingerprint", "note_fingerprint_version", "return_url",
+  "return_url_fingerprint", "return_url_fingerprint_version", "collection_profile_id", "checkout_status",
+  "payment_status", "refund_status", "payment_basis", "eligible_from", "created_at", "expires_at",
+  "closed_at", "updated_at", "version", "order_origin", "allocation_mode", "allocation_prefer_original",
+  "metadata_json",
+]);
+
+const insertWebhookTarget = orderInsert("webhook_targets", "webhook target insert", [
+  "target_id", "order_id", "api_client_id", "target_format", "target_url", "allowed_origin",
+  "url_fingerprint", "request_fingerprint", "request_fingerprint_version", "created_at",
+]);
+
+const insertCheckout = orderInsert("checkout_sessions", "checkout session insert", [
+  "checkout_id", "order_id", "token_digest", "token_key_version", "terminal_observation_milliseconds",
+]);
+
+const insertAmountSlot = orderInsert("amount_slots", "amount slot insert", [
+  "slot_id", "order_id", "alipay_account_id", "collection_profile_id", "payable_amount_cents",
+  "generation", "occupied_from", "released_at", "release_reason",
+]);
+
 export class OrderStore {
   readonly #database: DatabaseOwner;
-  readonly #physicalClock: (() => number) | undefined;
   readonly #checkoutKeyRotationMilliseconds: number;
   readonly #checkoutTerminalObservationMilliseconds: number;
-  readonly #clock: OrderClock;
+  readonly #clock: OrderTimeSource;
 
   constructor(
     database: DatabaseOwner,
@@ -230,157 +269,56 @@ export class OrderStore {
       "checkout terminal observation interval",
     );
     this.#database = database;
-    this.#physicalClock = physicalClock;
     this.#checkoutKeyRotationMilliseconds = checkoutKeyRotationMilliseconds;
     this.#checkoutTerminalObservationMilliseconds = checkoutTerminalObservationMilliseconds;
-    this.#clock = orderClockForDatabase(database);
+    this.#clock = orderClockForDatabase(database, physicalClock);
+  }
+
+  // Normal callers supply the source, so only the store derives its fingerprints.
+  syncCollectionCode(codePayload: string, providerAccountKey: string, accountId?: string): SyncCollectionProfileResult {
+    return this.#syncProfile({
+      codePayload,
+      providerAccountKey,
+      ...fingerprintCollectionCodeProfile(codePayload, providerAccountKey),
+      ...(accountId === undefined ? {} : { alipayAccountId: accountId, activate: false }),
+    });
   }
 
   syncCollectionProfile(input: SyncCollectionProfileInput): SyncCollectionProfileResult {
-    const providerAccountKey = input.providerAccountKey ?? "primary";
-    const expected = fingerprintCollectionCodeProfile(input.codePayload, providerAccountKey);
-    if (
-      input.payloadFingerprint !== expected.payloadFingerprint ||
-      input.profileFingerprint !== expected.profileFingerprint
-    ) {
+    const expected = fingerprintCollectionCodeProfile(input.codePayload, input.providerAccountKey ?? "primary");
+    if (input.payloadFingerprint !== expected.payloadFingerprint || input.profileFingerprint !== expected.profileFingerprint) {
       throw new Error("collection profile input fingerprints are invalid");
     }
-    const existingReadOnly = this.#database.read((connection) => {
-      const now = this.#peekLogicalNow(connection);
-      const active = readActiveCollectionProfile(connection);
-      if (active?.profileFingerprint === input.profileFingerprint) {
-        return {
-          profile: active,
-          changed: false,
-          created: false,
-          previousProfileId: active.profileId,
-          activatedAt: now,
-        } satisfies SyncCollectionProfileResult;
-      }
-      if (input.activate === false) {
-        const profile = readCollectionProfileByFingerprint(connection, input.profileFingerprint);
-        if (profile) {
-          if (profile.providerAccountKey !== providerAccountKey) {
-            throw new Error("collection profile belongs to another provider account generation");
-          }
-          if (input.alipayAccountId !== undefined && profile.alipayAccountId !== input.alipayAccountId) {
-            throw new Error("collection profile belongs to another Alipay account");
-          }
-          return {
-            profile,
-            changed: false,
-            created: false,
-            previousProfileId: null,
-            activatedAt: now,
-          } satisfies SyncCollectionProfileResult;
-        }
-      }
-      return null;
-    });
-    if (existingReadOnly) return existingReadOnly;
+    return this.#syncProfile(input);
+  }
 
-    return this.#database.write((connection) => {
-      const now = this.#logicalNow(connection);
-      const accountColumn = hasAccountColumn(connection);
-      const active = readActiveCollectionProfile(connection);
-      if (active?.profileFingerprint === input.profileFingerprint) {
-        return {
-          profile: active,
-          changed: false,
-          created: false,
-          previousProfileId: active.profileId,
-          activatedAt: now,
-        };
-      }
+  #syncProfile(input: SyncCollectionProfileInput): SyncCollectionProfileResult {
+    const provider = input.providerAccountKey ?? "primary";
+    const resolve = (db: DatabaseSync, now: number, writable: boolean): SyncCollectionProfileResult | null => {
+      const active = readActiveProfile(db);
+      const current = active?.profileFingerprint === input.profileFingerprint;
+      const activate = !current && input.activate !== false;
+      if (activate && !writable) return null;
 
-      let profile = readCollectionProfileByFingerprint(connection, input.profileFingerprint);
-      let created = false;
-      if (!profile) {
-        const versionRow = connection
-          .prepare("SELECT COALESCE(MAX(version), 0) + 1 AS version FROM collection_profiles")
-          .get() as { version: bigint | number };
-        const version = toSafeInteger(versionRow.version, "collection profile version");
-        const profileId = randomUUID();
-        const inserted = connection
-          .prepare(
-            `INSERT INTO collection_profiles(
-               profile_id, ${accountColumn ? "alipay_account_id," : ""} version, provider_account_key, code_payload,
-               payload_fingerprint, profile_fingerprint, evidence_policy, created_at
-             ) VALUES (?, ${accountColumn ? "?," : ""} ?, 'primary', ?, ?, ?, 'UNIQUE_AMOUNT_AUTO', ?)`,
-          )
-          .run(
-            profileId,
-            ...(accountColumn ? [input.alipayAccountId ?? "default"] : []),
-            version,
-            input.codePayload,
-            input.payloadFingerprint,
-            input.profileFingerprint,
-            now,
-          );
-        assertChangedOnce(inserted.changes, "collection profile insert");
-        linkCollectionProfileProvider(connection, profileId, providerAccountKey, now);
-        profile = readCollectionProfileById(connection, profileId);
-        if (!profile) throw new Error("inserted collection profile cannot be read");
-        created = true;
-      }
-      if (profile.providerAccountKey !== providerAccountKey) {
+      const existing = current ? active : profileByFingerprint(db, input.profileFingerprint);
+      if (!existing && !writable) return null;
+      const profile = existing ?? insertCollectionProfile(db, input, provider, now);
+      if (profile.providerAccountKey !== provider) {
         throw new Error("collection profile belongs to another provider account generation");
       }
       if (input.alipayAccountId !== undefined && profile.alipayAccountId !== input.alipayAccountId) {
         throw new Error("collection profile belongs to another Alipay account");
       }
-      if (input.activate === false) {
-        return { profile, changed: created, created, previousProfileId: null, activatedAt: now };
-      }
 
-      const activationTime = Math.max(now, active?.createdAt ?? 0);
-      if (active) {
-        const updated = connection
-          .prepare(
-            `UPDATE active_collection_profile
-                SET profile_id = ?, activated_at = ?
-              WHERE singleton_key = 1`,
-          )
-          .run(profile.profileId, activationTime);
-        assertChangedOnce(updated.changes, "collection profile activation");
-      } else {
-        const inserted = connection
-          .prepare(
-            `INSERT INTO active_collection_profile(singleton_key, profile_id, activated_at)
-             VALUES (1, ?, ?)`,
-          )
-          .run(profile.profileId, activationTime);
-        assertChangedOnce(inserted.changes, "initial collection profile activation");
-      }
+      const activatedAt = activate ? Math.max(now, active?.createdAt ?? 0) : now;
+      const previousProfileId = current || activate ? active?.profileId ?? null : null;
+      if (activate) activateProfile(db, profile.profileId, previousProfileId, activatedAt);
+      return { profile, changed: activate || !existing, created: !existing, previousProfileId, activatedAt };
+    };
 
-      const activationSequenceRow = connection
-        .prepare(
-          "SELECT COALESCE(MAX(sequence), 0) + 1 AS sequence FROM collection_profile_activations",
-        )
-        .get() as { sequence: bigint | number };
-      const activationInsert = connection
-        .prepare(
-          `INSERT INTO collection_profile_activations(
-             activation_id, sequence, profile_id, previous_profile_id, activated_at, reason
-           ) VALUES (?, ?, ?, ?, ?, 'CONFIG_SYNC')`,
-        )
-        .run(
-          randomUUID(),
-          toSafeInteger(activationSequenceRow.sequence, "profile activation sequence"),
-          profile.profileId,
-          active?.profileId ?? null,
-          activationTime,
-        );
-      assertChangedOnce(activationInsert.changes, "collection profile activation history insert");
-
-      return {
-        profile,
-        changed: true,
-        created,
-        previousProfileId: active?.profileId ?? null,
-        activatedAt: activationTime,
-      };
-    });
+    // Another request can install or activate the profile before we get the lock.
+    return this.#database.read(db => resolve(db, this.#peekLogicalNow(db), false))
+      ?? this.#database.write(db => resolve(db, this.#logicalNow(db), true)!);
   }
 
   createOrder(
@@ -389,25 +327,11 @@ export class OrderStore {
   ): CreateStoredOrderResult {
     validateWebhookTargetInput(input);
     validateReturnUrlInput(input);
-    const amountReductionMaximumCents = input.amountReductionMaximumCents ?? 0;
+    const minOffsetMaximum = input.allowZeroAmountOffset === true ? 0 : 1;
     if (
       !Number.isSafeInteger(input.amountOffsetMaximumCents) ||
-      input.amountOffsetMaximumCents < 0 ||
-      input.amountOffsetMaximumCents > 99
-    ) {
-      throw new RangeError("amount offset maximum is invalid");
-    }
-    if (
-      !Number.isSafeInteger(amountReductionMaximumCents) ||
-      amountReductionMaximumCents < 0 ||
-      amountReductionMaximumCents > 99
-    ) {
-      throw new RangeError("amount reduction maximum is invalid");
-    }
-    if (
-      input.allowZeroAmountOffset !== true &&
-      input.amountOffsetMaximumCents < 1 &&
-      amountReductionMaximumCents < 1
+      input.amountOffsetMaximumCents < minOffsetMaximum ||
+      input.amountOffsetMaximumCents > MAX_OFFSET_CENTS
     ) {
       throw new RangeError("amount offset maximum is invalid");
     }
@@ -433,33 +357,30 @@ export class OrderStore {
     return this.#database.write((connection) => {
       const now = this.#logicalNow(connection);
       expireDueOrders(connection, now, EXPIRY_SWEEP_LIMIT);
-      const accountColumn = hasAccountColumn(connection);
-      const reductionColumn = (connection.prepare("PRAGMA table_info(payment_orders)").all() as { name: string }[])
-        .some(column => column.name === "allocation_reduction_max_cents");
+      const origin = input.epay ? "EPAY" : input.adminTest ? "ADMIN_TEST" : "NATIVE";
+      const fingerprintVersion = input.epay ? 1 : CREATE_ORDER_REQUEST_FINGERPRINT_VERSION;
 
-      let idempotent = readAggregateByIdempotencyDigest(
-        connection,
-        input.apiClientId,
-        input.idempotencyKeyDigest,
-      );
+      const { apiClientId, idempotencyKeyDigest } = input;
+      let idempotent = readAggregateByIdempotencyDigest(connection, apiClientId, idempotencyKeyDigest);
+      const legacyDigests = idempotent
+        ? []
+        : legacyOrderDigests(connection, apiClientId, input.request.idempotency_key);
+      for (const digest of legacyDigests) {
+        idempotent = readAggregateByIdempotencyDigest(connection, apiClientId, digest);
+        if (idempotent) break;
+      }
       if (idempotent) {
-        if (
-          idempotent.order.checkoutStatus === "OPEN" &&
-          idempotent.order.expiresAt <= now
-        ) {
-          expireOrder(connection, idempotent.order.orderId, now);
-          idempotent = readAggregateByIdempotencyDigest(
-            connection,
-            input.apiClientId,
-            input.idempotencyKeyDigest,
-          );
+        if (checkoutDue(idempotent.order, now)) {
+          const { orderId } = idempotent.order;
+          finishCheckout(connection, idempotent.order, now, "expiry");
+          idempotent = readAggregateById(connection, apiClientId, orderId);
           if (!idempotent) throw new Error("expired idempotent order cannot be read");
         }
         if (
+          idempotent.order.origin !== origin ||
           !sameEpayRequest(connection, idempotent.order.orderId, input.epay) ||
           idempotent.order.requestFingerprint !== input.requestFingerprint ||
-          idempotent.order.requestFingerprintVersion !==
-            CREATE_ORDER_REQUEST_FINGERPRINT_VERSION ||
+          idempotent.order.requestFingerprintVersion !== fingerprintVersion ||
           idempotent.order.noteFingerprint !== fingerprintOrderNote(input.request.note ?? null) ||
           !sameReturnUrlRequest(
             idempotent.order.returnUrl,
@@ -478,69 +399,17 @@ export class OrderStore {
         return { kind: "existing", aggregate: withCheckoutToken(connection, idempotent) };
       }
 
-      // v14 fixed the sole API client identifier to `default`. Historical
-      // v13 digests remain bound to the former, non-secret client namespace.
-      // Recompute only those legacy digests so replay semantics stay exact.
-      let migratedReplay = readAggregateByLegacyIdempotencyKey(
-        connection,
-        input.apiClientId,
-        input.request.idempotency_key,
-      );
-      if (migratedReplay) {
-        if (
-          migratedReplay.order.checkoutStatus === "OPEN" &&
-          migratedReplay.order.expiresAt <= now
-        ) {
-          expireOrder(connection, migratedReplay.order.orderId, now);
-          migratedReplay = readAggregateByLegacyIdempotencyKey(
-            connection,
-            input.apiClientId,
-            input.request.idempotency_key,
-          );
-          if (!migratedReplay) throw new Error("expired migrated order replay cannot be read");
-        }
-        if (
-          !sameEpayRequest(connection, migratedReplay.order.orderId, input.epay) ||
-          migratedReplay.order.requestFingerprint !== input.requestFingerprint ||
-          migratedReplay.order.requestFingerprintVersion !==
-            CREATE_ORDER_REQUEST_FINGERPRINT_VERSION ||
-          migratedReplay.order.noteFingerprint !== fingerprintOrderNote(input.request.note ?? null) ||
-          !sameReturnUrlRequest(
-            migratedReplay.order.returnUrl,
-            input.returnUrl ?? null,
-            input.returnUrlRejection,
-          ) ||
-          !sameWebhookTargetRequest(
-            migratedReplay.webhookTarget,
-            input.webhookTarget ?? null,
-            input.webhookTargetRejection,
-            expectedWebhookTargetFormat(input.epay),
-          )
-        ) {
-          return { kind: "idempotency_conflict", orderId: migratedReplay.order.orderId };
-        }
-        return { kind: "existing", aggregate: withCheckoutToken(connection, migratedReplay) };
-      }
-
       const archivedOrder = findArchivedOrderForRequest(
         connection,
-        input.apiClientId,
-        input.idempotencyKeyDigest,
+        apiClientId,
+        idempotencyKeyDigest,
         input.request.merchant_order_no,
-        input.request.idempotency_key,
+        legacyDigests,
       );
-      if (archivedOrder) {
-        return {
-          kind: "archived_order",
-          orderId: archivedOrder.orderId,
-          archiveId: archivedOrder.archiveId,
-        };
-      }
+      if (archivedOrder) return { kind: "archived_order", ...archivedOrder };
 
       if (input.siteRevision !== undefined) {
-        const site = readSite(connection, input.apiClientId);
-        if (!site || site.revision !== input.siteRevision) throw new SiteError("site_revision_conflict", "网站配置已变更，请重试下单。");
-        assertSiteCanCreate(connection, input.apiClientId, now);
+        assertSiteCanCreate(connection, input.apiClientId, now, input.siteRevision);
       }
       beforeCreate?.();
 
@@ -577,23 +446,17 @@ export class OrderStore {
         return { kind: "merchant_order_conflict", orderId: merchantOrder.order.orderId };
       }
 
-      const profiles = input.collectionProfileIds === undefined
-        ? [readActiveCollectionProfile(connection)]
-        : input.collectionProfileIds.map(id => readCollectionProfileById(connection, id));
-      if (profiles.length === 0 || profiles.some(profile => !profile)) {
+      const profiles = readOrderProfiles(connection, input.collectionProfileIds);
+      if (!profiles.length || !profiles.every(profile => profile !== null)) {
         throw new Error("collection profile is not initialized");
       }
-      let selected: { profile: CollectionProfile; allocation: Extract<AmountAllocationResult, { kind: "allocated" }> } | undefined;
-      let retryAfterSeconds = Number.POSITIVE_INFINITY;
-      for (const profile of profiles) {
-        const allocation = allocateAmountSlot(connection, profile!.alipayAccountId,
-          input.request.amount_cents, input.amountOffsetMaximumCents, now,
-          input.allowZeroAmountOffset === true, amountReductionMaximumCents);
-        if (allocation.kind === "allocated") { selected = { profile: profile!, allocation }; break; }
-        retryAfterSeconds = Math.min(retryAfterSeconds, allocation.retryAfterSeconds);
-      }
-      if (!selected) return { kind: "amount_slots_exhausted", retryAfterSeconds };
-      const { profile, allocation } = selected;
+      const mode = input.amountOffsetMode ?? "INCREASE";
+      const amounts = amountCandidates(input.request.amount_cents, mode, input.amountOffsetMaximumCents,
+        input.allowZeroAmountOffset === true);
+      if (!amounts.length) return { kind: "no_eligible_amount" };
+      const allocation = allocateAmountSlot(connection, profiles, amounts, now);
+      if (allocation.kind === "amount_slots_exhausted") return allocation;
+      const { profile } = allocation;
 
       const expiresAt = now + input.ttlMilliseconds;
       if (!Number.isSafeInteger(expiresAt) || expiresAt <= now ||
@@ -613,114 +476,82 @@ export class OrderStore {
       const tokenDigest = digestCheckoutToken(checkoutToken);
 
       new IdentityTransaction(connection).ensureApiClientIdentity(input.apiClientId, now);
-      const orderInsert = connection
-        .prepare(
-          `INSERT INTO payment_orders(
-             order_id, api_client_id, ${accountColumn ? "alipay_account_id," : ""} merchant_order_no, idempotency_key_digest,
-             idempotency_key_digest_version,
-             request_fingerprint, request_fingerprint_version,
-             webhook_target_request_fingerprint,
-             requested_amount_cents, payable_amount_cents,
-             allocation_offset_max_cents, ${reductionColumn ? "allocation_reduction_max_cents, " : ""}amount_reuse_cooldown_seconds, received_amount_cents, currency,
-             product_name, note, note_fingerprint, note_fingerprint_version,
-             return_url, return_url_fingerprint, return_url_fingerprint_version,
-             collection_profile_id, checkout_status, payment_status,
-             refund_status, payment_basis, eligible_from, created_at, expires_at,
-             closed_at, updated_at, version
-           ) VALUES (
-             ?, ?, ${accountColumn ? "?," : ""} ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ${reductionColumn ? "?," : ""}NULL, 'CNY',
-             ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', 'UNPAID', 'NONE', 'NONE', ?, ?, ?, NULL, ?, 1
-           )`,
-        )
-        .run(
-          orderId,
-          input.apiClientId,
-          ...(accountColumn ? [profile.alipayAccountId] : []),
-          input.request.merchant_order_no,
-          input.idempotencyKeyDigest,
-          IDEMPOTENCY_KEY_DIGEST_VERSION,
-          input.requestFingerprint,
-          CREATE_ORDER_REQUEST_FINGERPRINT_VERSION,
-          input.webhookTarget?.requestFingerprint ?? null,
-          input.request.amount_cents,
-          allocation.payableAmountCents,
-          input.amountOffsetMaximumCents,
-          ...(reductionColumn ? [amountReductionMaximumCents] : []),
-          amountReuseCooldownSeconds,
-          input.request.product_name,
-          input.request.note ?? null,
-          fingerprintOrderNote(input.request.note ?? null),
-          ORDER_NOTE_FINGERPRINT_VERSION,
-          input.returnUrl ?? null,
-          fingerprintOrderReturnUrl(input.returnUrl ?? null),
-          ORDER_RETURN_URL_FINGERPRINT_VERSION,
-          profile.profileId,
-          now,
-          now,
-          expiresAt,
-          now,
-        );
-      assertChangedOnce(orderInsert.changes, "payment order insert");
+      insertPaymentOrder(connection, {
+        order_id: orderId,
+        api_client_id: input.apiClientId,
+        alipay_account_id: profile.alipayAccountId,
+        merchant_order_no: input.request.merchant_order_no,
+        idempotency_key_digest: input.idempotencyKeyDigest,
+        idempotency_key_digest_version: IDEMPOTENCY_KEY_DIGEST_VERSION,
+        request_fingerprint: input.requestFingerprint,
+        request_fingerprint_version: fingerprintVersion,
+        webhook_target_request_fingerprint: input.webhookTarget?.requestFingerprint ?? null,
+        requested_amount_cents: input.request.amount_cents,
+        payable_amount_cents: allocation.payableAmountCents,
+        allocation_offset_max_cents: input.amountOffsetMaximumCents,
+        amount_reuse_cooldown_seconds: amountReuseCooldownSeconds,
+        received_amount_cents: null,
+        currency: "CNY",
+        product_name: input.request.product_name,
+        note: input.request.note ?? null,
+        note_fingerprint: fingerprintOrderNote(input.request.note ?? null),
+        note_fingerprint_version: ORDER_NOTE_FINGERPRINT_VERSION,
+        return_url: input.returnUrl ?? null,
+        return_url_fingerprint: fingerprintOrderReturnUrl(input.returnUrl ?? null),
+        return_url_fingerprint_version: ORDER_RETURN_URL_FINGERPRINT_VERSION,
+        collection_profile_id: profile.profileId,
+        checkout_status: "OPEN",
+        payment_status: "UNPAID",
+        refund_status: "NONE",
+        payment_basis: "NONE",
+        eligible_from: now,
+        created_at: now,
+        expires_at: expiresAt,
+        closed_at: null,
+        updated_at: now,
+        version: 1,
+        order_origin: origin,
+        allocation_mode: mode,
+        allocation_prefer_original: input.allowZeroAmountOffset ? 1 : 0,
+        metadata_json: JSON.stringify(input.request.metadata ?? {}),
+      });
 
       if (input.epay) insertEpayOrder(connection, { ...input.epay, orderId, createdAt: now });
 
       if (input.webhookTarget) {
-        const targetInsert = connection
-          .prepare(
-            `INSERT INTO webhook_targets(
-               target_id, order_id, api_client_id, target_format, target_url,
-               allowed_origin, url_fingerprint, request_fingerprint,
-               request_fingerprint_version, created_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          )
-          .run(
-            randomUUID(),
-            orderId,
-            input.apiClientId,
-            input.webhookTarget.format,
-            input.webhookTarget.url,
-            input.webhookTarget.allowedOrigin,
-            input.webhookTarget.urlFingerprint,
-            input.webhookTarget.requestFingerprint,
-            input.webhookTarget.requestFingerprintVersion,
-            now,
-          );
-        assertChangedOnce(targetInsert.changes, "webhook target insert");
+        insertWebhookTarget(connection, {
+          target_id: randomUUID(),
+          order_id: orderId,
+          api_client_id: input.apiClientId,
+          target_format: input.webhookTarget.format,
+          target_url: input.webhookTarget.url,
+          allowed_origin: input.webhookTarget.allowedOrigin,
+          url_fingerprint: input.webhookTarget.urlFingerprint,
+          request_fingerprint: input.webhookTarget.requestFingerprint,
+          request_fingerprint_version: input.webhookTarget.requestFingerprintVersion,
+          created_at: now,
+        });
       }
 
-      const checkoutInsert = connection
-        .prepare(
-          `INSERT INTO checkout_sessions(
-             checkout_id, order_id, token_digest, token_key_version,
-             terminal_observation_milliseconds
-           ) VALUES (?, ?, ?, ?, ?)`,
-        )
-        .run(
-          checkoutId,
-          orderId,
-          tokenDigest,
-          key.version,
-          checkoutTerminalObservationMilliseconds,
-        );
-      assertChangedOnce(checkoutInsert.changes, "checkout session insert");
+      insertCheckout(connection, {
+        checkout_id: checkoutId,
+        order_id: orderId,
+        token_digest: tokenDigest,
+        token_key_version: key.version,
+        terminal_observation_milliseconds: checkoutTerminalObservationMilliseconds,
+      });
 
-      const slotInsert = connection
-        .prepare(
-          `INSERT INTO amount_slots(
-             slot_id, order_id, ${accountColumn ? "alipay_account_id," : ""} collection_profile_id, payable_amount_cents,
-             generation, occupied_from, released_at, release_reason
-           ) VALUES (?, ?, ${accountColumn ? "?," : ""} ?, ?, ?, ?, NULL, NULL)`,
-        )
-        .run(
-          slotId,
-          orderId,
-          ...(accountColumn ? [profile.alipayAccountId] : []),
-          profile.profileId,
-          allocation.payableAmountCents,
-          allocation.generation,
-          now,
-        );
-      assertChangedOnce(slotInsert.changes, "amount slot insert");
+      insertAmountSlot(connection, {
+        slot_id: slotId,
+        order_id: orderId,
+        alipay_account_id: profile.alipayAccountId,
+        collection_profile_id: profile.profileId,
+        payable_amount_cents: allocation.payableAmountCents,
+        generation: allocation.generation,
+        occupied_from: now,
+        released_at: null,
+        release_reason: null,
+      });
 
       insertOrderEvent(connection, {
         orderId,
@@ -743,45 +574,76 @@ export class OrderStore {
   }
 
   orderById(apiClientId: string, orderId: string): StoredOrderAggregate | undefined {
-    const fast = this.#database.read((connection) => {
-      const now = this.#peekLogicalNow(connection);
-      const aggregate = readAggregateById(connection, apiClientId, orderId);
-      if (!aggregate) return { kind: "done", value: undefined } as const;
-      if (aggregate.order.checkoutStatus === "OPEN" && aggregate.order.expiresAt <= now) {
-        return { kind: "expire" } as const;
-      }
-      return { kind: "done", value: withCheckoutToken(connection, aggregate) } as const;
-    });
-    if (fast.kind === "done") return fast.value;
-    return this.#database.write((connection) => {
-      const now = this.#logicalNow(connection);
-      expireOrderByIdIfDue(connection, apiClientId, orderId, now);
-      const aggregate = readAggregateById(connection, apiClientId, orderId);
-      return aggregate ? withCheckoutToken(connection, aggregate) : undefined;
-    });
+    return this.#currentOrder(
+      (connection) => readAggregateById(connection, apiClientId, orderId),
+      withCheckoutToken,
+    );
   }
 
   orderByMerchantOrderNumber(
     apiClientId: string,
     merchantOrderNo: string,
   ): StoredOrderAggregate | undefined {
-    const fast = this.#database.read((connection) => {
-      const now = this.#peekLogicalNow(connection);
-      const aggregate = readAggregateByMerchantOrderNumber(connection, apiClientId, merchantOrderNo);
-      if (!aggregate) return { kind: "done", value: undefined } as const;
-      if (aggregate.order.checkoutStatus === "OPEN" && aggregate.order.expiresAt <= now) {
-        return { kind: "expire" } as const;
+    return this.#currentOrder(
+      (connection) => readAggregateByMerchantOrderNumber(connection, apiClientId, merchantOrderNo),
+      withCheckoutToken,
+    );
+  }
+
+  ordersById(apiClientId: string, ids: readonly string[]): StoredOrderAggregate[] {
+    if (ids.length === 0) return [];
+    const requested = JSON.stringify(ids);
+    // Projection runs only on the final snapshot, after any required expiry transaction.
+    const keys = new Map<number, Uint8Array>();
+    return this.#currentOrders(connection => {
+      const rows = selectOrdersById(connection).all(requested, apiClientId) as unknown as AggregateRow[];
+      if (rows.length !== ids.length || rows.some((row, index) => row.order_id !== ids[index])) return [];
+      return rows.map((row) => decodeOrder(row));
+    }, (connection, snapshot) => {
+      const version = snapshot.checkout.tokenKeyVersion;
+      let key = keys.get(version);
+      if (!key) {
+        key = readCheckoutTokenKey(connection, version);
+        keys.set(version, key);
       }
-      return { kind: "done", value: withCheckoutToken(connection, aggregate) } as const;
+      return withVerifiedToken(snapshot, key);
     });
-    if (fast.kind === "done") return fast.value;
-    return this.#database.write((connection) => {
+  }
+
+  #currentOrder<T extends StoredOrderAggregate | StoredAdminOrderDetail>(
+    lookup: (connection: DatabaseSync) => OrderSnapshot | undefined,
+    project: (connection: DatabaseSync, snapshot: OrderSnapshot, now: number) => T,
+  ): T | undefined {
+    return this.#currentOrders(connection => {
+      const snapshot = lookup(connection);
+      return snapshot ? [snapshot] : [];
+    }, project)[0];
+  }
+
+  #currentOrders<T>(
+    lookup: (connection: DatabaseSync) => OrderSnapshot[],
+    project: (connection: DatabaseSync, snapshot: OrderSnapshot, now: number) => T,
+  ): T[] {
+    const current = this.#database.read(connection => {
+      const now = this.#peekLogicalNow(connection);
+      const rows = lookup(connection);
+      if (rows.some(row => checkoutDue(row.order, now))) return null;
+      return rows.map(row => project(connection, row, now));
+    });
+    if (current !== null) return current;
+
+    // Recheck ownership and deadlines under the write lock. Expire only the
+    // requested orders and commit their individual events together.
+    return this.#database.write(connection => {
       const now = this.#logicalNow(connection);
-      const current = readAggregateByMerchantOrderNumber(connection, apiClientId, merchantOrderNo);
-      if (!current) return undefined;
-      expireOrderByIdIfDue(connection, apiClientId, current.order.orderId, now);
-      const aggregate = readAggregateById(connection, apiClientId, current.order.orderId);
-      return aggregate ? withCheckoutToken(connection, aggregate) : undefined;
+      const rows = lookup(connection);
+      // A requested page can contain the same key more than once.
+      const due = new Map<string, PaymentOrder>();
+      for (const { order } of rows) if (checkoutDue(order, now)) due.set(order.orderId, order);
+      for (const order of due.values()) finishCheckout(connection, order, now, "expiry");
+      const updated = due.size ? lookup(connection) : rows;
+      if (updated.length !== rows.length) throw new Error("expired order aggregate cannot be read");
+      return updated.map(row => project(connection, row, now));
     });
   }
 
@@ -794,246 +656,105 @@ export class OrderStore {
     validateAdminOrderPageInput(filters, cursor, limit);
     const clientIds = normalizeSiteClientIds(filters.apiClientId, filters.apiClientIds);
     const query = normalizeListQuery(requestedQuery, ORDER_SORT_FIELDS, "created_at", "desc");
+
+    function readPage(connection: DatabaseSync, now: number, canExpire: boolean) {
+      const { standard, where, parameters: values, orderBy } = orderSelection(query, clientIds, filters, cursor);
+      let select: string;
+      let parameters = values;
+      if (standard && filters.checkoutStatus === "EXPIRED") {
+        // SQLite merges two ordered index scans. Both branches share the page
+        // boundary and the limit applies to their combined result.
+        const source = filters.paymentStatus === null ? ADMIN_ORDER_CHECKOUT_SELECT : ADMIN_ORDER_CHECKOUT_PAYMENT_SELECT;
+        const branch = source + " WHERE " + (where.length ? where.join(" AND ") + " AND " : "");
+        select = `${branch}orders.checkout_status = 'EXPIRED'
+          UNION ALL
+          ${branch}orders.checkout_status = 'OPEN' AND orders.expires_at <= ?`;
+        parameters = [...values, ...values, now];
+      } else {
+        if (filters.checkoutStatus === "EXPIRED") {
+          where.push("(orders.checkout_status = 'EXPIRED' OR (orders.checkout_status = 'OPEN' AND orders.expires_at <= ?))");
+          values.push(now);
+        } else if (filters.checkoutStatus === "OPEN") {
+          where.push("orders.checkout_status = 'OPEN' AND orders.expires_at > ?");
+          values.push(now);
+        } else if (filters.checkoutStatus === "CLOSED") {
+          where.push("orders.checkout_status = 'CLOSED'");
+        }
+        select = ADMIN_ORDER_SELECT + (where.length ? " WHERE " + where.join(" AND ") : "");
+      }
+
+      const statement = connection.prepare(`${select} ORDER BY ${orderBy} LIMIT ?`);
+      const readRows = () => statement.all(...parameters, limit + 1) as unknown as AdminOrderRow[];
+      let rows = readRows();
+      if (canExpire) {
+        const due = rows.filter(row => row.checkout_status === "OPEN" && toSafeInteger(row.expires_at, "order expiry") <= now);
+        for (const row of due) {
+          finishCheckout(connection, {
+            orderId: row.order_id, apiClientId: row.api_client_id, version: row.order_version,
+          }, now, "expiry");
+        }
+        if (due.length) rows = readRows();
+      }
+      return buildStoredAdminOrderPage(rows, limit, standard ? undefined : query);
+    }
+
     const fast = this.#database.read((connection) => {
       const now = this.#peekLogicalNow(connection);
       const overdue = connection
         .prepare("SELECT 1 FROM payment_orders WHERE checkout_status = 'OPEN' AND expires_at <= ? LIMIT 1")
         .get(now);
       if (overdue) return null;
-      return this.#queryAdminOrderPage(connection, filters, clientIds, cursor, limit, query, now, false);
+      return readPage(connection, now, false);
     });
     if (fast !== null) return fast;
     return this.#database.write((connection) => {
       const now = this.#logicalNow(connection);
       expireDueOrders(connection, now, EXPIRY_SWEEP_LIMIT);
-      return this.#queryAdminOrderPage(connection, filters, clientIds, cursor, limit, query, now, true);
+      return readPage(connection, now, true);
     });
   }
 
-  #queryAdminOrderPage(
-    connection: DatabaseSync,
-    filters: AdminOrderFilters,
-    clientIds: readonly string[],
-    cursor: AdminOrderCursor | null,
-    limit: number,
-    query: ReturnType<typeof normalizeListQuery<OrderSort>>,
-    now: number,
-    canExpire: boolean,
-  ): StoredAdminOrderPage {
-    if (clientIds.length > 0 || filters.alipayAccountId !== undefined || !isDefaultQuery(query, "created_at", "desc")) {
-      const search = listSearch(["orders.order_id", "orders.merchant_order_no", "orders.product_name"], query.q);
-      const seek = listKeyset("orders." + query.sortBy, ["orders.order_id"], query.sortOrder, cursor?.position, query.sortBy === "received_amount_cents");
-      const dates = listCreatedDates("orders.created_at", query.createdFrom, query.createdTo);
-      const where = [search.where, seek.where, dates.where].filter(Boolean);
-      const parameters: Array<string | number> = [...search.parameters, ...seek.parameters, ...dates.parameters];
-      const siteFilter = buildSiteInClause("orders.api_client_id", clientIds);
-      if (siteFilter) { where.push(siteFilter.where); parameters.push(...siteFilter.parameters); }
-      if (filters.alipayAccountId !== undefined) { where.push("orders.alipay_account_id = ?"); parameters.push(filters.alipayAccountId); }
-      if (filters.paymentStatus !== null) { where.push("orders.payment_status = ?"); parameters.push(filters.paymentStatus); }
-      if (filters.checkoutStatus === "EXPIRED") {
-        where.push("(orders.checkout_status = 'EXPIRED' OR (orders.checkout_status = 'OPEN' AND orders.expires_at <= ?))"); parameters.push(now);
-      } else if (filters.checkoutStatus === "OPEN") {
-        where.push("orders.checkout_status = 'OPEN' AND orders.expires_at > ?"); parameters.push(now);
-      } else if (filters.checkoutStatus === "CLOSED") where.push("orders.checkout_status = 'CLOSED'");
-      const statement = connection.prepare(
-        `${aggregateSelect(connection)} ${where.length ? "WHERE " + where.join(" AND ") : ""} ORDER BY ${seek.orderBy} LIMIT ?`
-      );
-      const readRows = () => statement.all(...parameters, limit + 1) as unknown as AggregateRow[];
-      let rows = readRows();
-      if (canExpire) {
-        let expired = false;
-        for (const row of rows) if (row.checkout_status === "OPEN" && toSafeInteger(row.expires_at, "order expiry") <= now) {
-          expireOrder(connection, row.order_id, now); expired = true;
-        }
-        if (expired) rows = readRows();
-      }
-      return buildStoredAdminOrderPage(rows, limit, query);
-    }
-    if (filters.checkoutStatus === "EXPIRED") {
-      let rows = readExpiredAdminOrderRows(
-        connection,
-        filters.paymentStatus,
-        cursor,
-        now,
-        limit + 1,
-      );
-      if (canExpire) {
-        let expiredSelectedOrder = false;
-        for (const row of rows) {
-          if (
-            row.checkout_status === "OPEN" &&
-            toSafeInteger(row.expires_at, "order expiry") <= now
-          ) {
-            expireOrder(connection, row.order_id, now);
-            expiredSelectedOrder = true;
-          }
-        }
-        if (expiredSelectedOrder) {
-          rows = readExpiredAdminOrderRows(
-            connection,
-            filters.paymentStatus,
-            cursor,
-            now,
-            limit + 1,
-          );
-        }
-      }
-      return buildStoredAdminOrderPage(rows, limit);
-    }
-
-    const where: string[] = [];
-    const parameters: Array<string | number> = [];
-    if (filters.checkoutStatus !== null) {
-      if (filters.checkoutStatus === "OPEN") {
-        where.push("orders.checkout_status = 'OPEN' AND orders.expires_at > ?");
-        parameters.push(now);
-      } else {
-        where.push("orders.checkout_status = 'CLOSED'");
-      }
-    }
-    if (filters.paymentStatus !== null) {
-      where.push("orders.payment_status = ?");
-      parameters.push(filters.paymentStatus);
-    }
-    if (cursor !== null) {
-      where.push("(orders.created_at, orders.order_id) < (?, ?)");
-      parameters.push(cursor.createdAt, cursor.orderId);
-    }
-    const statement = connection.prepare(
-      `${aggregateSelect(connection)}
-       ${where.length > 0 ? `WHERE ${where.join(" AND ")}` : ""}
-       ORDER BY orders.created_at DESC, orders.order_id DESC
-       LIMIT ?`,
-    );
-    const readRows = () =>
-      statement.all(...parameters, limit + 1) as unknown as AggregateRow[];
-    let rows = readRows();
-    if (canExpire) {
-      let expiredSelectedOrder = false;
-      for (const row of rows) {
-        if (
-          row.checkout_status === "OPEN" &&
-          toSafeInteger(row.expires_at, "order expiry") <= now
-        ) {
-          expireOrder(connection, row.order_id, now);
-          expiredSelectedOrder = true;
-        }
-      }
-      if (expiredSelectedOrder) rows = readRows();
-    }
-    return buildStoredAdminOrderPage(rows, limit);
-  }
-
-  adminCheckoutToken(orderId: string): string | undefined {
+  adminCheckoutToken(orderId: string): string | null | undefined {
     return this.#database.read((connection) => {
       const aggregate = readAggregateByAdminId(connection, orderId);
-      return aggregate ? withCheckoutToken(connection, aggregate).checkoutToken : undefined;
+      if (!aggregate) return undefined;
+      if (!checkoutAvailable(aggregate, this.#peekLogicalNow(connection))) return null;
+      return withCheckoutToken(connection, aggregate).checkoutToken;
     });
   }
 
   adminOrderById(orderId: string): StoredAdminOrderDetail | undefined {
-    const fast = this.#database.read((connection) => {
-      const now = this.#peekLogicalNow(connection);
-      const aggregate = readAggregateByAdminId(connection, orderId);
-      if (!aggregate) return { kind: "done", value: undefined } as const;
-      if (aggregate.order.checkoutStatus === "OPEN" && aggregate.order.expiresAt <= now) {
-        return { kind: "expire" } as const;
-      }
-      return {
-        kind: "done",
-        value: {
-          ...mapStoredAdminOrder(aggregate),
-          events: readAdminOrderEvents(connection, orderId),
-        },
-      } as const;
-    });
-    if (fast.kind === "done") return fast.value;
-    return this.#database.write((connection) => {
-      const now = this.#logicalNow(connection);
-      let aggregate = readAggregateByAdminId(connection, orderId);
-      if (!aggregate) return undefined;
-      expireOrderByIdIfDue(connection, aggregate.order.apiClientId, orderId, now);
-      aggregate = readAggregateByAdminId(connection, orderId);
-      if (!aggregate) throw new Error("administrator order aggregate cannot be read");
-      return {
-        ...mapStoredAdminOrder(aggregate),
-        events: readAdminOrderEvents(connection, orderId),
-      };
-    });
+    return this.#currentOrder(
+      (connection) => readAggregateByAdminId(connection, orderId),
+      mapStoredAdminOrderDetail,
+    );
   }
 
   adminOrderByMerchantOrderNumber(
     apiClientId: string,
     merchantOrderNo: string,
   ): StoredAdminOrderDetail | undefined {
-    const fast = this.#database.read((connection) => {
-      const now = this.#peekLogicalNow(connection);
-      const aggregate = readAggregateByMerchantOrderNumber(connection, apiClientId, merchantOrderNo);
-      if (!aggregate) return { kind: "done", value: undefined } as const;
-      if (aggregate.order.checkoutStatus === "OPEN" && aggregate.order.expiresAt <= now) {
-        return { kind: "expire" } as const;
-      }
-      return {
-        kind: "done",
-        value: {
-          ...mapStoredAdminOrder(aggregate),
-          events: readAdminOrderEvents(connection, aggregate.order.orderId),
-        },
-      } as const;
-    });
-    if (fast.kind === "done") return fast.value;
-    return this.#database.write((connection) => {
-      const now = this.#logicalNow(connection);
-      let aggregate = readAggregateByMerchantOrderNumber(connection, apiClientId, merchantOrderNo);
-      if (!aggregate) return undefined;
-      expireOrderByIdIfDue(connection, apiClientId, aggregate.order.orderId, now);
-      aggregate = readAggregateByMerchantOrderNumber(connection, apiClientId, merchantOrderNo);
-      if (!aggregate) throw new Error("administrator merchant order aggregate cannot be read");
-      return {
-        ...mapStoredAdminOrder(aggregate),
-        events: readAdminOrderEvents(connection, aggregate.order.orderId),
-      };
-    });
+    return this.#currentOrder(
+      (connection) => readAggregateByMerchantOrderNumber(connection, apiClientId, merchantOrderNo),
+      mapStoredAdminOrderDetail,
+    );
   }
 
-  closeOrder(apiClientId: string, orderId: string): StoredOrderAggregate | undefined {
+  closeOrder(apiClientId: string, identifier: string, byMerchantNo = false, nativeOnly = false): StoredOrderAggregate | undefined {
     return this.#database.write((connection) => {
       const now = this.#logicalNow(connection);
-      let aggregate = readAggregateById(connection, apiClientId, orderId);
-      if (!aggregate) return undefined;
-
-      if (aggregate.order.checkoutStatus === "OPEN" && aggregate.order.expiresAt <= now) {
-        expireOrder(connection, aggregate.order.orderId, now);
-        aggregate = readAggregateById(connection, apiClientId, orderId);
-        if (!aggregate) throw new Error("expired order aggregate cannot be read");
-      }
-
-      if (aggregate.order.checkoutStatus === "OPEN" && aggregate.order.paymentStatus === "UNPAID") {
-        const result = connection
-          .prepare(
-            `UPDATE payment_orders
-                SET checkout_status = 'CLOSED',
-                    closed_at = ?,
-                    updated_at = ?,
-                    version = version + 1
-              WHERE order_id = ?
-                AND api_client_id = ?
-                AND checkout_status = 'OPEN'
-                AND payment_status = 'UNPAID'
-                AND expires_at > ?`,
-          )
-          .run(now, now, orderId, apiClientId, now);
-        assertChangedOnce(result.changes, "checkout close");
-        insertOrderEvent(connection, {
-          orderId,
-          sequence: aggregate.order.version + 1,
-          type: "CHECKOUT_CLOSED",
-          occurredAt: now,
-          details: { reason: "api_request" },
-        });
-        aggregate = readAggregateById(connection, apiClientId, orderId);
-        if (!aggregate) throw new Error("closed order aggregate cannot be read");
-      }
+      let aggregate = byMerchantNo
+        ? readAggregateByMerchantOrderNumber(connection, apiClientId, identifier)
+        : readAggregateById(connection, apiClientId, identifier);
+      if (!aggregate || (nativeOnly && aggregate.order.origin !== "NATIVE")) return undefined;
+      const { order } = aggregate;
+      const due = checkoutDue(order, now);
+      if (order.checkoutStatus !== "OPEN") return withCheckoutToken(connection, aggregate);
+      // The native API returns a paid order unchanged, even at its deadline.
+      if (order.paymentStatus !== "UNPAID" && (nativeOnly || !due)) return withCheckoutToken(connection, aggregate);
+      finishCheckout(connection, order, now, due ? "expiry" : "api");
+      aggregate = readAggregateById(connection, apiClientId, order.orderId);
+      if (!aggregate) throw new Error(due ? "expired order aggregate cannot be read" : "closed order aggregate cannot be read");
       return withCheckoutToken(connection, aggregate);
     });
   }
@@ -1078,10 +799,7 @@ export class OrderStore {
           );
         }
         return {
-          order: {
-            ...mapStoredAdminOrder(aggregate),
-            events: readAdminOrderEvents(connection, input.orderId),
-          },
+          order: mapStoredAdminOrderDetail(connection, aggregate, now),
           replayed: true,
         };
       }
@@ -1106,48 +824,17 @@ export class OrderStore {
           "该订单收银台已过期，无需手动关闭",
         );
       }
-      const result = connection
-        .prepare(
-          `UPDATE payment_orders
-              SET checkout_status = 'CLOSED',
-                  closed_at = ?,
-                  updated_at = ?,
-                  version = version + 1
-            WHERE order_id = ?
-              AND checkout_status = 'OPEN'
-              AND payment_status = 'UNPAID'
-              AND expires_at > ?`,
-        )
-        .run(now, now, input.orderId, now);
-      assertChangedOnce(result.changes, "administrator checkout close");
-      const nextVersion = aggregate.order.version + 1;
-      insertOrderEvent(connection, {
-        orderId: input.orderId,
-        sequence: nextVersion,
-        type: "CHECKOUT_CLOSED",
-        occurredAt: now,
-        details: {
-          reason: "admin_request",
-          actor_id: input.actorId,
-          ...(normalizedReason !== null ? { admin_reason: normalizedReason } : {}),
-          operation_id: validated.operation_id,
-        },
-        audit: {
-          actorType: "ADMIN",
-          actorId: input.actorId,
-          requestId: input.requestId,
-          remoteAddressHash: input.remoteAddressHash,
-          operationId: validated.operation_id,
-          reason: normalizedReason,
-        },
+      finishCheckout(connection, aggregate.order, now, {
+        actorId: input.actorId,
+        requestId: input.requestId,
+        remoteAddressHash: input.remoteAddressHash,
+        operationId: validated.operation_id,
+        reason: normalizedReason,
       });
       aggregate = readAggregateByAdminId(connection, input.orderId);
       if (!aggregate) throw new Error("closed administrator order aggregate cannot be read");
       return {
-        order: {
-          ...mapStoredAdminOrder(aggregate),
-          events: readAdminOrderEvents(connection, input.orderId),
-        },
+        order: mapStoredAdminOrderDetail(connection, aggregate, now),
         replayed: false,
       };
     });
@@ -1164,7 +851,7 @@ export class OrderStore {
       ) {
         return { kind: "missing" } as const;
       }
-      const physicalNow = this.#readPhysicalTime(connection);
+      const physicalNow = this.#clock.read(connection);
       assertOrderClockIsUsable(logicalNow, physicalNow);
       const now = Math.max(logicalNow, physicalNow);
       if (aggregate.order.checkoutStatus !== "OPEN") {
@@ -1186,8 +873,8 @@ export class OrderStore {
       const now = this.#logicalNow(connection);
       let aggregate = readAggregateByTokenDigest(connection, tokenDigest);
       if (!aggregate) return undefined;
-      if (aggregate.order.checkoutStatus === "OPEN" && aggregate.order.expiresAt <= now) {
-        expireOrder(connection, aggregate.order.orderId, now);
+      if (checkoutDue(aggregate.order, now)) {
+        finishCheckout(connection, aggregate.order, now, "expiry");
         aggregate = readAggregateByTokenDigest(connection, tokenDigest);
         if (!aggregate) throw new Error("expired checkout aggregate cannot be read");
       }
@@ -1203,33 +890,17 @@ export class OrderStore {
 
   #peekLogicalNow(connection: DatabaseSync): number {
     const logicalNow = readOrderClock(connection);
-    const physicalNow = this.#readPhysicalTime(connection);
+    const physicalNow = this.#clock.read(connection);
     assertOrderClockIsUsable(logicalNow, physicalNow);
     return Math.max(logicalNow, physicalNow);
   }
 
   #logicalNow(connection: DatabaseSync): number {
-    const physicalNow = this.#readPhysicalTime(connection);
+    const physicalNow = this.#clock.read(connection);
+    const now = advanceOrderTime(connection, physicalNow);
+    if (now !== undefined) return toSafeInteger(now, "logical order time");
     assertOrderClockIsUsable(readOrderClock(connection), physicalNow);
-    const row = connection
-      .prepare(
-        `UPDATE order_clock
-            SET last_now_ms = max(last_now_ms, ?)
-          WHERE singleton_key = 1
-          RETURNING last_now_ms`,
-      )
-      .get(physicalNow) as { last_now_ms: bigint | number } | undefined;
-    if (!row) throw new Error("order clock is not initialized");
-    return toSafeInteger(row.last_now_ms, "logical order time");
-  }
-
-  #readPhysicalTime(connection: DatabaseSync): number {
-    if (!this.#physicalClock) return this.#clock.read(connection);
-    const physicalNow = this.#physicalClock();
-    if (!Number.isSafeInteger(physicalNow) || physicalNow < 0) {
-      throw new RangeError("order clock must return a non-negative safe integer");
-    }
-    return physicalNow;
+    throw new Error("order clock is not initialized");
   }
 }
 
@@ -1239,194 +910,237 @@ function assertOrderClockIsUsable(logicalNow: number, physicalNow: number): void
   }
 }
 
-type AmountAllocationResult =
-  | {
-      readonly kind: "allocated";
-      readonly payableAmountCents: number;
-      readonly generation: number;
-    }
-  | {
-      readonly kind: "exhausted";
-      readonly retryAfterSeconds: number;
-    };
+const openAmountSlot = statementFor(`
+  SELECT order_id AS orderId, api_client_id AS apiClientId, version, expires_at, amount_reuse_cooldown_seconds
+    FROM payment_orders
+   WHERE alipay_account_id = ? AND payable_amount_cents = ? AND checkout_status = 'OPEN'
+`);
+const latestAmountSlot = statementFor(`
+  SELECT slot.generation, slot.released_at, orders.checkout_status,
+         orders.closed_at, orders.expires_at, orders.amount_reuse_cooldown_seconds
+    FROM amount_slots AS slot
+    JOIN payment_orders AS orders ON orders.order_id = slot.order_id
+   WHERE slot.alipay_account_id = ? AND slot.payable_amount_cents = ?
+   ORDER BY slot.generation DESC LIMIT 1
+`);
+
+// Only skip proven blockers. A gap, overdue checkout or unsafe timestamp
+// needs an ordered read, including any expiry events and the slot re-read.
+const busyAmounts = statementFor(`
+  SELECT MIN(CASE WHEN o.order_id IS NULL THEN a.key END) AS gap,
+         MIN(o.expires_at + 1000 * o.amount_reuse_cooldown_seconds) AS available_at
+    FROM json_each(?) AS a
+    LEFT JOIN payment_orders AS o
+      ON o.alipay_account_id = ? AND o.payable_amount_cents = a.value
+     AND o.checkout_status = 'OPEN' AND o.expires_at > ?
+     AND o.amount_reuse_cooldown_seconds >= 0
+     AND o.expires_at + 1000 * o.amount_reuse_cooldown_seconds <= ${Number.MAX_SAFE_INTEGER}
+`);
+
+// Once cooling starts blocking the search, include the latest generation
+// when there is no open order. Validate it inside SELECT, never filter it
+// out and accidentally use an older generation.
+const heldAmounts = statementFor(`
+  WITH input(amounts, account, stamp) AS (VALUES (?, ?, ?)),
+  holds AS MATERIALIZED (
+    SELECT a.key AS idx, input.stamp,
+           CASE WHEN o.order_id IS NULL THEN (
+             SELECT CASE WHEN s.generation BETWEEN 1 AND ${Number.MAX_SAFE_INTEGER}
+                          AND s.released_at >= 0 AND p.checkout_status <> 'OPEN'
+                          AND p.closed_at BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}
+                          AND p.expires_at BETWEEN 0 AND ${Number.MAX_SAFE_INTEGER}
+                          AND p.amount_reuse_cooldown_seconds >= 0
+                         THEN MAX(s.released_at,
+                           CASE WHEN p.checkout_status = 'EXPIRED' THEN p.expires_at ELSE p.closed_at END
+                           + 1000 * p.amount_reuse_cooldown_seconds)
+                    END
+               FROM amount_slots AS s JOIN payment_orders AS p ON p.order_id = s.order_id
+              WHERE s.alipay_account_id = input.account AND s.payable_amount_cents = a.value
+              ORDER BY s.generation DESC LIMIT 1
+           ) WHEN o.expires_at > input.stamp AND o.amount_reuse_cooldown_seconds >= 0
+              AND o.version BETWEEN 1 AND ${Number.MAX_SAFE_INTEGER}
+             THEN o.expires_at + 1000 * o.amount_reuse_cooldown_seconds END AS available_at
+      FROM input CROSS JOIN json_each(input.amounts) AS a
+      LEFT JOIN payment_orders AS o
+        ON o.alipay_account_id = input.account AND o.payable_amount_cents = a.value AND o.checkout_status = 'OPEN'
+  )
+  SELECT MIN(idx) FILTER (WHERE available_at IS NULL OR available_at <= stamp
+                             OR available_at > ${Number.MAX_SAFE_INTEGER}) AS gap,
+         MIN(available_at) FILTER (WHERE available_at > stamp
+                                    AND available_at <= ${Number.MAX_SAFE_INTEGER}) AS available_at
+    FROM holds
+`);
 
 function allocateAmountSlot(
   connection: DatabaseSync,
-  alipayAccountId: string,
-  requestedAmountCents: number,
-  maximumOffsetCents: number,
+  profiles: readonly CollectionProfile[],
+  amounts: readonly number[],
   now: number,
-  allowZeroAmountOffset = false,
-  maximumReductionCents = 0,
-): AmountAllocationResult {
-  const accountColumn = hasAccountColumn(connection);
-  let earliestAvailableAt: number | undefined;
-  const tryPayableAmount = (payableAmountCents: number): AmountAllocationResult | undefined => {
-    if (payableAmountCents < 1 || payableAmountCents > MAX_PAYABLE_AMOUNT_CENTS) return undefined;
-
-    const open = connection.prepare(
-      `SELECT order_id, expires_at, amount_reuse_cooldown_seconds
-         FROM payment_orders
-        WHERE ${accountColumn ? "alipay_account_id = ? AND" : ""} payable_amount_cents = ? AND checkout_status = 'OPEN'`,
-    ).get(...(accountColumn ? [alipayAccountId] : []), payableAmountCents) as {
-      order_id: string;
-      expires_at: bigint | number;
-      amount_reuse_cooldown_seconds: bigint | number;
-    } | undefined;
-    if (open) {
-      const expiresAt = toSafeInteger(open.expires_at, "order expiry");
-      if (expiresAt <= now) {
-        expireOrder(connection, open.order_id, now);
-      } else {
-        earliestAvailableAt = minimumDefined(earliestAvailableAt, amountReuseAvailableAt(
-          expiresAt, toSafeInteger(open.amount_reuse_cooldown_seconds, "amount reuse cooldown"),
-        ));
-        return undefined;
+): { kind: "allocated"; profile: CollectionProfile; payableAmountCents: number; generation: number }
+  | Extract<CreateStoredOrderResult, { kind: "amount_slots_exhausted" }> {
+  let earliest = Infinity;
+  const findOpen = openAmountSlot(connection);
+  const findLatest = latestAmountSlot(connection);
+  for (const profile of profiles) {
+    const { alipayAccountId } = profile;
+    let probe = busyAmounts;
+    let batch = 8;
+    for (let index = 0; index < amounts.length;) {
+      if (index === batch && index + 8 <= amounts.length) {
+        batch *= 2;
+        const rest = amounts.slice(index, batch);
+        const { gap, available_at } = probe(connection).get(JSON.stringify(rest), alipayAccountId, now)!;
+        // The minimum only matters if every amount is exhausted.
+        if (available_at !== null) earliest = Math.min(earliest, Number(available_at));
+        if (gap === null) {
+          index += rest.length;
+          continue;
+        }
+        index += Number(gap);
       }
-    }
+      const payableAmountCents = amounts[index++]!;
+      const open = findOpen.get(alipayAccountId, payableAmountCents) as CheckoutVersion & {
+        expires_at: bigint | number;
+        amount_reuse_cooldown_seconds: bigint | number;
+      } | undefined;
+      if (open) {
+        const expiresAt = toSafeInteger(open.expires_at, "order expiry");
+        if (expiresAt > now) {
+          earliest = Math.min(earliest, amountReuseAvailableAt(expiresAt, open.amount_reuse_cooldown_seconds));
+          continue;
+        }
+        finishCheckout(connection, open, now, "expiry");
+      }
 
-    const latest = connection.prepare(
-      `SELECT slot.generation, slot.released_at, orders.checkout_status,
-              orders.closed_at, orders.expires_at, orders.amount_reuse_cooldown_seconds
-         FROM amount_slots AS slot
-         JOIN payment_orders AS orders ON orders.order_id = slot.order_id
-        WHERE ${accountColumn ? "slot.alipay_account_id = ? AND" : ""} slot.payable_amount_cents = ?
-        ORDER BY slot.generation DESC
-        LIMIT 1`,
-    ).get(...(accountColumn ? [alipayAccountId] : []), payableAmountCents) as {
-      generation: bigint | number;
-      released_at: bigint | number | null;
-      checkout_status: CheckoutStatus;
-      closed_at: bigint | number | null;
-      expires_at: bigint | number;
-      amount_reuse_cooldown_seconds: bigint | number;
-    } | undefined;
-    // Ascending offsets select the smallest available amount, whether new or reused.
-    if (!latest) {
-      return { kind: "allocated", payableAmountCents, generation: 1 };
+      const latest = findLatest.get(alipayAccountId, payableAmountCents) as AmountSlot | undefined;
+      if (!latest) {
+        return { kind: "allocated", profile, payableAmountCents, generation: 1 };
+      }
+      const availableAt = releasedSlotAvailableAt(latest);
+      if (availableAt > now) {
+        probe = heldAmounts;
+        earliest = Math.min(earliest, availableAt);
+        continue;
+      }
+      const generation = toSafeInteger(latest.generation, "amount slot generation") + 1;
+      if (!Number.isSafeInteger(generation)) {
+        throw new Error("amount slot generation is outside the safe integer range");
+      }
+      return { kind: "allocated", profile, payableAmountCents, generation };
     }
-    if (latest.released_at === null) {
-      throw new Error("active amount slot is detached from its open order");
-    }
-    if (latest.checkout_status === "OPEN" || latest.closed_at === null) {
-      throw new Error("released amount slot has no terminal order");
-    }
-    // A delayed expiry sweep must not restart the cooldown at its later closed_at.
-    const endedAt = latest.checkout_status === "EXPIRED"
-      ? toSafeInteger(latest.expires_at, "order expiry")
-      : toSafeInteger(latest.closed_at, "order close time");
-    const availableAt = Math.max(
-      toSafeInteger(latest.released_at, "amount slot release time"),
-      amountReuseAvailableAt(endedAt, toSafeInteger(latest.amount_reuse_cooldown_seconds, "amount reuse cooldown")),
-    );
-    if (availableAt > now) {
-      earliestAvailableAt = minimumDefined(earliestAvailableAt, availableAt);
-      return undefined;
-    }
-    const generation = toSafeInteger(latest.generation, "amount slot generation") + 1;
-    if (!Number.isSafeInteger(generation)) {
-      throw new Error("amount slot generation is outside the safe integer range");
-    }
-    return { kind: "allocated", payableAmountCents, generation };
-  };
-  const startOffset = allowZeroAmountOffset ? 0 : 1;
-  for (let offset = startOffset; offset <= maximumOffsetCents; offset += 1) {
-    const result = tryPayableAmount(requestedAmountCents + offset);
-    if (result?.kind === "allocated") return result;
   }
-  for (let reduction = 1; reduction <= maximumReductionCents; reduction += 1) {
-    if (requestedAmountCents - reduction < 1) break;
-    const result = tryPayableAmount(requestedAmountCents - reduction);
-    if (result?.kind === "allocated") return result;
-  }
-  if (earliestAvailableAt === undefined) {
-    return { kind: "exhausted", retryAfterSeconds: 1 };
-  }
-  if (earliestAvailableAt <= now) {
+  if (!Number.isFinite(earliest) || earliest <= now) {
     throw new Error("exhausted amount slots have no future release time");
   }
   return {
-    kind: "exhausted",
-    retryAfterSeconds: Math.max(1, Math.ceil((earliestAvailableAt - now) / 1_000)),
+    kind: "amount_slots_exhausted",
+    retryAfterSeconds: Math.max(1, Math.ceil((earliest - now) / 1_000)),
   };
 }
 
-function amountReuseAvailableAt(endedAt: number, cooldownSeconds: number): number {
-  const availableAt = endedAt + cooldownSeconds * 1_000;
-  if (!Number.isSafeInteger(availableAt)) {
-    throw new Error("amount reuse time is outside the safe integer range");
-  }
-  return availableAt;
+interface AmountSlot {
+  generation: bigint | number;
+  released_at: bigint | number | null;
+  checkout_status: CheckoutStatus;
+  closed_at: bigint | number | null;
+  expires_at: bigint | number;
+  amount_reuse_cooldown_seconds: bigint | number;
 }
 
-function minimumDefined(current: number | undefined, candidate: number): number {
-  return current === undefined ? candidate : Math.min(current, candidate);
+function releasedSlotAvailableAt(latest: AmountSlot): number {
+  if (latest.released_at === null) {
+    throw new Error("active amount slot is detached from its open order");
+  }
+  if (latest.checkout_status === "OPEN" || latest.closed_at === null) {
+    throw new Error("released amount slot has no terminal order");
+  }
+  // A delayed expiry sweep must not restart the cooldown at its later closed_at.
+  const endedAt = latest.checkout_status === "EXPIRED"
+    ? toSafeInteger(latest.expires_at, "order expiry")
+    : toSafeInteger(latest.closed_at, "order close time");
+  return Math.max(
+    toSafeInteger(latest.released_at, "amount slot release time"),
+    amountReuseAvailableAt(endedAt, latest.amount_reuse_cooldown_seconds),
+  );
 }
+
+function amountReuseAvailableAt(endedAt: number, cooldown: bigint | number): number {
+  const seconds = toSafeInteger(cooldown, "amount reuse cooldown");
+  return toSafeInteger(endedAt + seconds * 1_000, "amount reuse time");
+}
+
+const dueOrders = statementFor(`
+  SELECT order_id AS orderId, api_client_id AS apiClientId, version, expires_at FROM payment_orders
+   WHERE checkout_status = 'OPEN' AND expires_at <= ?
+   ORDER BY expires_at, order_id LIMIT ?
+`);
 
 function expireDueOrders(connection: DatabaseSync, now: number, limit: number): void {
-  const rows = connection
-    .prepare(
-      `SELECT order_id
-         FROM payment_orders
-        WHERE checkout_status = 'OPEN' AND expires_at <= ?
-        ORDER BY expires_at, order_id
-        LIMIT ?`,
-    )
-    .all(now, limit) as Array<{ order_id: string }>;
-  for (const row of rows) expireOrder(connection, row.order_id, now);
-}
-
-function expireOrderByIdIfDue(
-  connection: DatabaseSync,
-  apiClientId: string,
-  orderId: string,
-  now: number,
-): void {
-  const row = connection
-    .prepare(
-      `SELECT expires_at
-         FROM payment_orders
-        WHERE order_id = ? AND api_client_id = ? AND checkout_status = 'OPEN'`,
-    )
-    .get(orderId, apiClientId) as { expires_at: bigint | number } | undefined;
-  if (row && toSafeInteger(row.expires_at, "order expiry") <= now) {
-    expireOrder(connection, orderId, now);
+  const rows = dueOrders(connection).all(now, limit) as Array<CheckoutVersion & { expires_at: bigint | number }>;
+  for (const row of rows) {
+    toSafeInteger(row.expires_at, "order expiry");
+    finishCheckout(connection, row, now, "expiry");
   }
 }
 
-function expireOrder(connection: DatabaseSync, orderId: string, now: number): void {
-  const row = connection
-    .prepare(
-      `SELECT version, expires_at
-         FROM payment_orders
-        WHERE order_id = ? AND checkout_status = 'OPEN'`,
-    )
-    .get(orderId) as
-    | { version: bigint | number; expires_at: bigint | number }
-    | undefined;
-  if (!row || toSafeInteger(row.expires_at, "order expiry") > now) return;
-  const sequence = toSafeInteger(row.version, "order version") + 1;
-  const result = connection
-    .prepare(
-      `UPDATE payment_orders
-          SET checkout_status = 'EXPIRED',
-              closed_at = ?,
-              updated_at = ?,
-              version = version + 1
-        WHERE order_id = ?
-          AND checkout_status = 'OPEN'
-          AND expires_at <= ?`,
-    )
-    .run(now, now, orderId, now);
-  assertChangedOnce(result.changes, "checkout expiry");
+function checkoutDue(order: PaymentOrder, now: number): boolean {
+  return order.checkoutStatus === "OPEN" && order.expiresAt <= now;
+}
+
+type CheckoutVersion = {
+  readonly orderId: string;
+  readonly apiClientId: string;
+  readonly version: bigint | number;
+};
+
+type AdminClosure = Pick<AdminCloseOrderInput, "actorId" | "requestId" | "remoteAddressHash" | "operationId"> & {
+  readonly reason: string | null;
+};
+
+const endCheckout = statementFor(`
+  UPDATE payment_orders
+     SET checkout_status = $status, closed_at = $now, updated_at = $now, version = version + 1
+   WHERE order_id = $order AND api_client_id = $site AND version = $version AND checkout_status = 'OPEN'
+     AND (($status = 'EXPIRED' AND expires_at <= $now)
+       OR ($status = 'CLOSED' AND expires_at > $now AND payment_status = 'UNPAID'))
+`);
+
+// The caller has checked authorization and replay. Bind the transition to
+// the version just read, and use the same cause in both event histories.
+function finishCheckout(
+  connection: DatabaseSync,
+  order: CheckoutVersion,
+  now: number,
+  cause: "expiry" | "api" | AdminClosure,
+): void {
+  const admin = typeof cause === "object" ? cause : undefined;
+  const expired = cause === "expiry";
+  const version = toSafeInteger(order.version, "order version");
+  const result = endCheckout(connection).run({
+    $status: expired ? "EXPIRED" : "CLOSED", $now: now,
+    $order: order.orderId, $site: order.apiClientId, $version: version,
+  });
+  assertChangedOnce(result.changes, expired ? "checkout expiry" : admin ? "administrator checkout close" : "checkout close");
   insertOrderEvent(connection, {
-    orderId,
-    sequence,
-    type: "CHECKOUT_EXPIRED",
+    orderId: order.orderId,
+    sequence: version + 1,
+    type: expired ? "CHECKOUT_EXPIRED" : "CHECKOUT_CLOSED",
     occurredAt: now,
-    details: { reason: "ttl_elapsed" },
+    details: admin ? {
+      reason: "admin_request",
+      actor_id: admin.actorId,
+      ...(admin.reason !== null ? { admin_reason: admin.reason } : {}),
+      operation_id: admin.operationId,
+    } : { reason: expired ? "ttl_elapsed" : "api_request" },
+    audit: admin,
   });
 }
+
+const addOrderEvent = statementFor(`
+  INSERT INTO order_events(
+    event_id, order_id, sequence, event_type, occurred_at, details_json, details_fingerprint
+  ) VALUES (?, ?, ?, ?, ?, ?, ?)
+`);
 
 function insertOrderEvent(
   connection: DatabaseSync,
@@ -1436,125 +1150,96 @@ function insertOrderEvent(
     readonly type: "CREATED" | "CHECKOUT_CLOSED" | "CHECKOUT_EXPIRED";
     readonly occurredAt: number;
     readonly details: Readonly<Record<string, unknown>>;
-    readonly audit?: {
-      readonly actorType: "ADMIN";
-      readonly actorId: string;
-      readonly requestId?: string | undefined;
-      readonly remoteAddressHash?: string | undefined;
-      readonly operationId: string;
-      readonly reason: string | null;
-    };
+    readonly audit?: AdminClosure | undefined;
   },
 ): void {
   const detailsJson = JSON.stringify(input.details);
-  const result = connection
-    .prepare(
-      `INSERT INTO order_events(
-         event_id, order_id, sequence, event_type, occurred_at,
-         details_json, details_fingerprint
-       ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      randomUUID(),
-      input.orderId,
-      input.sequence,
-      input.type,
-      input.occurredAt,
-      detailsJson,
-      orderEventDetailsFingerprint(detailsJson),
-    );
+  const result = addOrderEvent(connection).run(
+    randomUUID(),
+    input.orderId,
+    input.sequence,
+    input.type,
+    input.occurredAt,
+    detailsJson,
+    orderEventDetailsFingerprint(detailsJson),
+  );
   assertChangedOnce(result.changes, "order event insert");
-  if (auditContextAvailable(connection)) {
-    const order = connection.prepare("SELECT api_client_id, requested_amount_cents, payable_amount_cents, checkout_status FROM payment_orders WHERE order_id = ?").get(input.orderId)!;
-    const scope = currentAuditContext();
-    const automatic = input.type === "CHECKOUT_EXPIRED";
-    appendAuditEvent(connection, {
-      occurredAt: input.occurredAt,
-      actorType: input.audit?.actorType ?? (automatic ? "SYSTEM" : scope?.actorType ?? "SYSTEM"),
-      actorId: input.audit?.actorId ?? (automatic ? undefined : scope?.actorId ?? undefined),
-      requestId: input.audit?.requestId,
-      remoteAddressHash: input.audit?.remoteAddressHash,
-      action: input.type === "CREATED" ? "orders.created" : input.type === "CHECKOUT_CLOSED" ? "orders.checkout_closed" : "orders.checkout_expired",
-      outcome: "SUCCESS", subjectType: "order", subjectId: input.orderId,
-      context: {
-        ...auditSiteContext(connection, String(order.api_client_id)),
-        ...(automatic ? { sourceAddress: null, userAgent: null } : {}),
-      },
-      details: {
-        order_id: input.orderId,
-        order_version: input.sequence,
-        requested_amount_cents: Number(order.requested_amount_cents),
-        payable_amount_cents: Number(order.payable_amount_cents),
-        checkout_status: order.checkout_status,
-        ...(input.audit
-          ? {
-              operation_id: input.audit.operationId,
-              ...(input.audit.reason !== null ? { reason: input.audit.reason } : {}),
-            }
-          : {}),
-      },
-    });
-  }
+  const order = auditOrderSnapshot(connection, input.orderId);
+  if (!order) throw new Error("order audit snapshot is missing");
+  const scope = currentAuditContext();
+  const automatic = input.type === "CHECKOUT_EXPIRED";
+  appendAuditEvent(connection, {
+    occurredAt: input.occurredAt,
+    actorType: input.audit ? "ADMIN" : automatic ? "SYSTEM" : scope?.actorType ?? "SYSTEM",
+    actorId: input.audit?.actorId ?? (automatic ? undefined : scope?.actorId ?? undefined),
+    requestId: input.audit?.requestId,
+    remoteAddressHash: input.audit?.remoteAddressHash,
+    action: input.type === "CREATED" ? "orders.created" : input.type === "CHECKOUT_CLOSED" ? "orders.checkout_closed" : "orders.checkout_expired",
+    outcome: "SUCCESS", subjectType: "order", subjectId: input.orderId,
+    context: {
+      ...order.context,
+      ...(automatic ? { sourceAddress: null, userAgent: null } : {}),
+    },
+    details: {
+      order_id: input.orderId,
+      order_version: input.sequence,
+      ...order.details,
+      ...(input.audit
+        ? {
+            operation_id: input.audit.operationId,
+            ...(input.audit.reason !== null ? { reason: input.audit.reason } : {}),
+          }
+        : {}),
+    },
+  });
 }
 
-type AggregateRow = {
-  order_id: string;
-  api_client_id: string;
-  alipay_account_id: string;
-  merchant_order_no: string;
-  idempotency_key_digest: string;
-  idempotency_key_digest_version: bigint | number;
-  request_fingerprint: string;
-  request_fingerprint_version: bigint | number;
-  requested_amount_cents: bigint | number;
-  payable_amount_cents: bigint | number;
-  allocation_offset_max_cents: bigint | number;
-  amount_reuse_cooldown_seconds: bigint | number;
-  received_amount_cents: bigint | number | null;
-  currency: "CNY";
-  product_name: string;
-  note: string | null;
-  note_fingerprint: string;
-  note_fingerprint_version: bigint | number;
-  return_url: string | null;
-  return_url_fingerprint: string;
-  return_url_fingerprint_version: bigint | number;
-  collection_profile_id: string;
-  checkout_status: CheckoutStatus;
-  payment_status: PaymentStatus;
-  refund_status: RefundStatus;
-  payment_basis: PaymentBasis;
-  eligible_from: bigint | number;
-  created_at: bigint | number;
-  expires_at: bigint | number;
-  closed_at: bigint | number | null;
-  updated_at: bigint | number;
-  order_version: bigint | number;
-  checkout_id: string;
-  token_digest: string;
-  token_key_version: bigint | number;
-  terminal_observation_milliseconds: bigint | number;
-  profile_version: bigint | number;
-  provider_account_key: string;
-  code_payload: string;
-  payload_fingerprint: string;
-  profile_fingerprint: string;
-  evidence_policy: "UNIQUE_AMOUNT_AUTO";
-  profile_created_at: bigint | number;
-  webhook_target_request_fingerprint: string | null;
-  target_id: string | null;
-  target_format: WebhookTargetFormat | null;
-  target_url: string | null;
-  target_allowed_origin: string | null;
-  target_url_fingerprint: string | null;
-  target_request_fingerprint: string | null;
-  target_request_fingerprint_version: bigint | number | null;
-  target_created_at: bigint | number | null;
+// The order's own columns follow PaymentOrder. Keep the SQL aliases, version
+// checks and joined data explicit, including the optional notification target.
+type AdminOrderRow = StoredColumns<Omit<PaymentOrder, "origin" | "allocationOffsetMaximumCents" | "version">> & {
+  readonly order_origin: PaymentOrder["origin"];
+  readonly allocation_offset_max_cents: bigint | number;
+  readonly note_fingerprint_version: bigint | number;
+  readonly return_url_fingerprint_version: bigint | number;
+  readonly order_version: bigint | number;
+  readonly token_key_version: bigint | number;
+  readonly terminal_observation_milliseconds: bigint | number;
+  readonly profile_version: bigint | number;
+  readonly profile_created_at: bigint | number;
+  readonly webhook_target_request_fingerprint: string | null;
+  readonly target_id: string | null;
+  readonly target_format: WebhookTargetFormat | null;
+  readonly target_url: string | null;
+  readonly target_allowed_origin: string | null;
+  readonly target_url_fingerprint: string | null;
+  readonly target_request_fingerprint: string | null;
+  readonly target_request_fingerprint_version: bigint | number | null;
+  readonly target_created_at: bigint | number | null;
 };
 
-const AGGREGATE_SELECT = `
+type AggregateRow = AdminOrderRow & {
+  readonly checkout_id: string;
+  readonly token_digest: string;
+  readonly code_payload: string;
+  readonly payload_fingerprint: string;
+  readonly profile_fingerprint: string;
+  readonly evidence_policy: "UNIQUE_AMOUNT_AUTO";
+};
+
+// Keep the joins and integrity checks on every path. Only a full order needs
+// the checkout credentials and the actual collection code.
+const CHECKOUT_COLUMNS = `
+    checkout.checkout_id,
+    checkout.token_digest,
+    profile.code_payload,
+    profile.payload_fingerprint,
+    profile.profile_fingerprint,
+    profile.evidence_policy,`;
+
+function orderSelect(view: "page" | "full", index?: string) {
+  return `
   SELECT
-    orders.order_id,
+    orders.order_id,${view === "full" ? CHECKOUT_COLUMNS : ""}
     orders.api_client_id,
     orders.alipay_account_id,
     orders.merchant_order_no,
@@ -1565,6 +1250,7 @@ const AGGREGATE_SELECT = `
     orders.requested_amount_cents,
     orders.payable_amount_cents,
     orders.allocation_offset_max_cents,
+    orders.order_origin,
     orders.amount_reuse_cooldown_seconds,
     orders.received_amount_cents,
     orders.currency,
@@ -1586,17 +1272,11 @@ const AGGREGATE_SELECT = `
     orders.closed_at,
     orders.updated_at,
     orders.version AS order_version,
-    checkout.checkout_id,
-    checkout.token_digest,
     checkout.token_key_version,
     checkout.terminal_observation_milliseconds,
     profile.version AS profile_version,
     COALESCE(profile_provider.provider_account_key, profile.provider_account_key)
       AS provider_account_key,
-    profile.code_payload,
-    profile.payload_fingerprint,
-    profile.profile_fingerprint,
-    profile.evidence_policy,
     profile.created_at AS profile_created_at,
     orders.webhook_target_request_fingerprint,
     target.target_id,
@@ -1607,136 +1287,29 @@ const AGGREGATE_SELECT = `
     target.request_fingerprint AS target_request_fingerprint,
     target.request_fingerprint_version AS target_request_fingerprint_version,
     target.created_at AS target_created_at
-  FROM payment_orders AS orders
+  FROM payment_orders AS orders${index ? " INDEXED BY " + index : ""}
   JOIN checkout_sessions AS checkout ON checkout.order_id = orders.order_id
   JOIN collection_profiles AS profile ON profile.profile_id = orders.collection_profile_id
   LEFT JOIN collection_profile_provider_accounts AS profile_provider
     ON profile_provider.profile_id = profile.profile_id
   LEFT JOIN webhook_targets AS target ON target.order_id = orders.order_id
 `;
-
-const ADMIN_ORDER_CHECKOUT_SELECT = AGGREGATE_SELECT.replace(
-  "FROM payment_orders AS orders",
-  "FROM payment_orders AS orders INDEXED BY payment_orders_checkout_created_idx",
-);
-
-const ADMIN_ORDER_CHECKOUT_PAYMENT_SELECT = AGGREGATE_SELECT.replace(
-  "FROM payment_orders AS orders",
-  "FROM payment_orders AS orders INDEXED BY payment_orders_checkout_payment_created_idx",
-);
-
-function hasAccountColumn(connection: DatabaseSync): boolean {
-  return (connection.prepare("PRAGMA table_info(collection_profiles)").all() as { name: string }[])
-    .some(column => column.name === "alipay_account_id");
 }
 
-function aggregateSelect(connection: DatabaseSync, select = AGGREGATE_SELECT): string {
-  return hasAccountColumn(connection) ? select : select.replace("orders.alipay_account_id,", "'default' AS alipay_account_id,");
-}
-
-function readExpiredAdminOrderRows(
-  connection: DatabaseSync,
-  paymentStatus: PaymentStatus | null,
-  cursor: AdminOrderCursor | null,
-  now: number,
-  limit: number,
-): AggregateRow[] {
-  const storedExpired = readAdminOrderCheckoutBranch(
-    connection,
-    "EXPIRED",
-    paymentStatus,
-    cursor,
-    null,
-    limit,
-  );
-  const overdueOpen = readAdminOrderCheckoutBranch(
-    connection,
-    "OPEN",
-    paymentStatus,
-    cursor,
-    now,
-    limit,
-  );
-  return mergeAdminOrderRows(storedExpired, overdueOpen, limit);
-}
-
-function readAdminOrderCheckoutBranch(
-  connection: DatabaseSync,
-  checkoutStatus: "OPEN" | "EXPIRED",
-  paymentStatus: PaymentStatus | null,
-  cursor: AdminOrderCursor | null,
-  expiresAtMaximum: number | null,
-  limit: number,
-): AggregateRow[] {
-  const where = ["orders.checkout_status = ?"];
-  const parameters: Array<string | number> = [checkoutStatus];
-  if (expiresAtMaximum !== null) {
-    where.push("orders.expires_at <= ?");
-    parameters.push(expiresAtMaximum);
-  }
-  if (paymentStatus !== null) {
-    where.push("orders.payment_status = ?");
-    parameters.push(paymentStatus);
-  }
-  if (cursor !== null) {
-    where.push("(orders.created_at, orders.order_id) < (?, ?)");
-    parameters.push(cursor.createdAt, cursor.orderId);
-  }
-  const select = paymentStatus === null
-    ? ADMIN_ORDER_CHECKOUT_SELECT
-    : ADMIN_ORDER_CHECKOUT_PAYMENT_SELECT;
-  return connection
-    .prepare(
-      `${aggregateSelect(connection, select)}
-       WHERE ${where.join(" AND ")}
-       ORDER BY orders.created_at DESC, orders.order_id DESC
-       LIMIT ?`,
-    )
-    .all(...parameters, limit) as unknown as AggregateRow[];
-}
-
-function mergeAdminOrderRows(
-  left: readonly AggregateRow[],
-  right: readonly AggregateRow[],
-  limit: number,
-): AggregateRow[] {
-  const merged: AggregateRow[] = [];
-  let leftIndex = 0;
-  let rightIndex = 0;
-  while (merged.length < limit && (leftIndex < left.length || rightIndex < right.length)) {
-    const leftRow = left[leftIndex];
-    const rightRow = right[rightIndex];
-    if (
-      leftRow !== undefined &&
-      (rightRow === undefined || compareAdminOrderRows(leftRow, rightRow) <= 0)
-    ) {
-      merged.push(leftRow);
-      leftIndex += 1;
-    } else if (rightRow !== undefined) {
-      merged.push(rightRow);
-      rightIndex += 1;
-    }
-  }
-  return merged;
-}
-
-function compareAdminOrderRows(left: AggregateRow, right: AggregateRow): number {
-  const leftCreatedAt = toSafeInteger(left.created_at, "administrator order creation time");
-  const rightCreatedAt = toSafeInteger(right.created_at, "administrator order creation time");
-  if (leftCreatedAt !== rightCreatedAt) return leftCreatedAt > rightCreatedAt ? -1 : 1;
-  if (left.order_id === right.order_id) return 0;
-  return left.order_id > right.order_id ? -1 : 1;
-}
+const AGGREGATE_SELECT = orderSelect("full");
+const ADMIN_ORDER_SELECT = orderSelect("page");
+const ADMIN_ORDER_CHECKOUT_SELECT = orderSelect("page", "payment_orders_checkout_created_idx");
+const ADMIN_ORDER_CHECKOUT_PAYMENT_SELECT = orderSelect("page", "payment_orders_checkout_payment_created_idx");
 
 function buildStoredAdminOrderPage(
-  rows: readonly AggregateRow[],
+  rows: readonly AdminOrderRow[],
   limit: number,
   query?: ListQuery<OrderSort>,
 ): StoredAdminOrderPage {
   const selected = rows.slice(0, limit);
   const last = selected.at(-1);
   return Object.freeze({
-    orders: Object.freeze(selected.map((row) => mapStoredAdminOrder(mapAggregate(row)))),
+    orders: Object.freeze(selected.map((row) => decodeOrder(row))),
     nextCursor: rows.length > limit && last
       ? Object.freeze({
           createdAt: toSafeInteger(last.created_at, "administrator order cursor time"),
@@ -1747,119 +1320,53 @@ function buildStoredAdminOrderPage(
   });
 }
 
-function readAggregateById(
-  connection: DatabaseSync,
-  apiClientId: string,
-  orderId: string,
-): Omit<StoredOrderAggregate, "checkoutToken"> | undefined {
-  const row = connection
-    .prepare(`${aggregateSelect(connection)} WHERE orders.api_client_id = ? AND orders.order_id = ?`)
-    .get(apiClientId, orderId) as AggregateRow | undefined;
-  return row ? mapAggregate(row) : undefined;
+function orderLookup<Keys extends [string] | [string, string]>(where: string) {
+  const select = statementFor(`${AGGREGATE_SELECT} WHERE ${where}`);
+  return (connection: DatabaseSync, ...keys: Keys): OrderSnapshot | undefined => {
+    const row = select(connection).get(...keys) as AggregateRow | undefined;
+    return row ? decodeOrder(row) : undefined;
+  };
 }
 
-function readAggregateByAdminId(
-  connection: DatabaseSync,
-  orderId: string,
-): Omit<StoredOrderAggregate, "checkoutToken"> | undefined {
-  const row = connection
-    .prepare(`${aggregateSelect(connection)} WHERE orders.order_id = ?`)
-    .get(orderId) as AggregateRow | undefined;
-  return row ? mapAggregate(row) : undefined;
+const readAggregateById = orderLookup<[siteId: string, orderId: string]>(
+  "orders.api_client_id = ? AND orders.order_id = ?",
+);
+const readAggregateByMerchantOrderNumber = orderLookup<[siteId: string, merchantOrderNo: string]>(
+  "orders.api_client_id = ? AND orders.merchant_order_no = ?",
+);
+const readAggregateByIdempotencyDigest = orderLookup<[siteId: string, digest: string]>(
+  "orders.api_client_id = ? AND orders.idempotency_key_digest = ?",
+);
+const readAggregateByAdminId = orderLookup<[orderId: string]>("orders.order_id = ?");
+const readAggregateByTokenDigest = orderLookup<[digest: string]>("checkout.token_digest = ?");
+
+// Drive indexed lookups from the bounded page in its original order.
+const selectOrdersById = statementFor(`
+  SELECT found.* FROM json_each(?) AS requested
+  CROSS JOIN (${AGGREGATE_SELECT}) AS found
+  WHERE found.order_id = requested.value AND found.api_client_id = ?
+  ORDER BY requested.key
+`);
+
+function checkedVersion<T extends number>(raw: bigint | number, label: string, current: T, legacy?: T): T {
+  const version = toSafeInteger(raw, `${label} version`);
+  if (version === current) return current;
+  if (version === legacy) return legacy;
+  throw new Error(`unsupported ${label} version ${version}`);
 }
 
-function readAggregateByMerchantOrderNumber(
-  connection: DatabaseSync,
-  apiClientId: string,
-  merchantOrderNo: string,
-): Omit<StoredOrderAggregate, "checkoutToken"> | undefined {
-  const row = connection
-    .prepare(
-      `${aggregateSelect(connection)}
-       WHERE orders.api_client_id = ? AND orders.merchant_order_no = ?`,
-    )
-    .get(apiClientId, merchantOrderNo) as AggregateRow | undefined;
-  return row ? mapAggregate(row) : undefined;
-}
-
-function readAggregateByIdempotencyDigest(
-  connection: DatabaseSync,
-  apiClientId: string,
-  digest: string,
-): Omit<StoredOrderAggregate, "checkoutToken"> | undefined {
-  const row = connection
-    .prepare(
-      `${aggregateSelect(connection)}
-       WHERE orders.api_client_id = ? AND orders.idempotency_key_digest = ?`,
-    )
-    .get(apiClientId, digest) as AggregateRow | undefined;
-  return row ? mapAggregate(row) : undefined;
-}
-
-function readAggregateByLegacyIdempotencyKey(
-  connection: DatabaseSync,
-  apiClientId: string,
-  idempotencyKey: string,
-): Omit<StoredOrderAggregate, "checkoutToken"> | undefined {
-  const namespaces = connection.prepare(
-    `SELECT namespace_id
-       FROM api_client_idempotency_namespaces
-      WHERE client_id = ?
-      ORDER BY namespace_id`,
-  ).all(apiClientId) as Array<{ namespace_id: string }>;
-  for (const namespace of namespaces) {
-    const aggregate = readAggregateByIdempotencyDigest(
-      connection,
-      apiClientId,
-      digestIdempotencyKey(namespace.namespace_id, idempotencyKey),
-    );
-    if (aggregate) return aggregate;
-  }
-  return undefined;
-}
-
-function readAggregateByTokenDigest(
-  connection: DatabaseSync,
-  digest: string,
-): Omit<StoredOrderAggregate, "checkoutToken"> | undefined {
-  const row = connection
-    .prepare(`${aggregateSelect(connection)} WHERE checkout.token_digest = ?`)
-    .get(digest) as AggregateRow | undefined;
-  return row ? mapAggregate(row) : undefined;
-}
-
-function mapAggregate(row: AggregateRow): Omit<StoredOrderAggregate, "checkoutToken"> {
-  const idempotencyDigestVersion = toSafeInteger(
-    row.idempotency_key_digest_version,
-    "idempotency key digest version",
+function decodeOrder(row: AggregateRow): OrderSnapshot;
+function decodeOrder(row: AdminOrderRow): StoredAdminOrder;
+function decodeOrder(row: AdminOrderRow | AggregateRow): StoredAdminOrder | OrderSnapshot {
+  checkedVersion(row.idempotency_key_digest_version, "idempotency key digest", IDEMPOTENCY_KEY_DIGEST_VERSION);
+  const fingerprintVersion = checkedVersion(
+    row.request_fingerprint_version, "request fingerprint", CREATE_ORDER_REQUEST_FINGERPRINT_VERSION, 1,
   );
-  if (idempotencyDigestVersion !== IDEMPOTENCY_KEY_DIGEST_VERSION) {
-    throw new Error(`unsupported idempotency key digest version ${idempotencyDigestVersion}`);
-  }
-  const fingerprintVersion = toSafeInteger(
-    row.request_fingerprint_version,
-    "request fingerprint version",
-  );
-  if (fingerprintVersion !== CREATE_ORDER_REQUEST_FINGERPRINT_VERSION) {
-    throw new Error(`unsupported request fingerprint version ${fingerprintVersion}`);
-  }
-  const noteFingerprintVersion = toSafeInteger(
-    row.note_fingerprint_version,
-    "order note fingerprint version",
-  );
-  if (noteFingerprintVersion !== ORDER_NOTE_FINGERPRINT_VERSION) {
-    throw new Error(`unsupported order note fingerprint version ${noteFingerprintVersion}`);
-  }
+  checkedVersion(row.note_fingerprint_version, "order note fingerprint", ORDER_NOTE_FINGERPRINT_VERSION);
   if (row.note_fingerprint !== fingerprintOrderNote(row.note)) {
     throw new Error("order note fingerprint does not match its note");
   }
-  const returnUrlFingerprintVersion = toSafeInteger(
-    row.return_url_fingerprint_version,
-    "order return URL fingerprint version",
-  );
-  if (returnUrlFingerprintVersion !== ORDER_RETURN_URL_FINGERPRINT_VERSION) {
-    throw new Error(`unsupported order return URL fingerprint version ${returnUrlFingerprintVersion}`);
-  }
+  checkedVersion(row.return_url_fingerprint_version, "order return URL fingerprint", ORDER_RETURN_URL_FINGERPRINT_VERSION);
   if (row.return_url_fingerprint !== fingerprintOrderReturnUrl(row.return_url)) {
     throw new Error("order return URL fingerprint does not match its return URL");
   }
@@ -1872,9 +1379,10 @@ function mapAggregate(row: AggregateRow): Omit<StoredOrderAggregate, "checkoutTo
     idempotencyKeyDigest: row.idempotency_key_digest,
     idempotencyKeyDigestVersion: IDEMPOTENCY_KEY_DIGEST_VERSION,
     requestFingerprint: row.request_fingerprint,
-    requestFingerprintVersion: CREATE_ORDER_REQUEST_FINGERPRINT_VERSION,
+    requestFingerprintVersion: fingerprintVersion,
     requestedAmountCents: toSafeInteger(row.requested_amount_cents, "requested amount"),
     payableAmountCents: toSafeInteger(row.payable_amount_cents, "payable amount"),
+    origin: row.order_origin,
     allocationOffsetMaximumCents: toSafeInteger(
       row.allocation_offset_max_cents,
       "allocation offset maximum",
@@ -1899,49 +1407,54 @@ function mapAggregate(row: AggregateRow): Omit<StoredOrderAggregate, "checkoutTo
     updatedAt: toSafeInteger(row.updated_at, "updated time"),
     version: toSafeInteger(row.order_version, "order version"),
   };
+  const tokenKeyVersion = toSafeInteger(row.token_key_version, "checkout token key version");
+  const terminalObservationMilliseconds = toSafeInteger(
+    row.terminal_observation_milliseconds,
+    "checkout terminal observation interval",
+  );
+  const profileVersion = toSafeInteger(row.profile_version, "collection profile version");
+  const profileCreatedAt = toSafeInteger(row.profile_created_at, "collection profile creation time");
+  const webhookTarget = mapWebhookTarget(row);
+  if (!("checkout_id" in row)) return Object.freeze({ order, webhookTarget });
+
   return {
     order,
     checkout: {
       checkoutId: row.checkout_id,
       orderId: row.order_id,
       tokenDigest: row.token_digest,
-      tokenKeyVersion: toSafeInteger(row.token_key_version, "checkout token key version"),
-      terminalObservationMilliseconds: toSafeInteger(
-        row.terminal_observation_milliseconds,
-        "checkout terminal observation interval",
-      ),
+      tokenKeyVersion,
+      terminalObservationMilliseconds,
     },
     collectionProfile: {
       profileId: row.collection_profile_id,
       alipayAccountId: row.alipay_account_id,
-      version: toSafeInteger(row.profile_version, "collection profile version"),
+      version: profileVersion,
       providerAccountKey: row.provider_account_key,
       codePayload: row.code_payload,
       payloadFingerprint: row.payload_fingerprint,
       profileFingerprint: row.profile_fingerprint,
       evidencePolicy: row.evidence_policy,
-      createdAt: toSafeInteger(row.profile_created_at, "collection profile creation time"),
+      createdAt: profileCreatedAt,
     },
-    webhookTarget: mapWebhookTarget(row),
+    webhookTarget,
   };
 }
 
-function mapStoredAdminOrder(
-  aggregate: Omit<StoredOrderAggregate, "checkoutToken">,
-): StoredAdminOrder {
-  return Object.freeze({
+function mapStoredAdminOrderDetail(
+  connection: DatabaseSync,
+  aggregate: OrderSnapshot,
+  now: number,
+): StoredAdminOrderDetail {
+  return {
     order: aggregate.order,
     webhookTarget: aggregate.webhookTarget,
-  });
+    checkoutAvailable: checkoutAvailable(aggregate, now),
+    events: readAdminOrderEvents(connection, aggregate.order.orderId),
+  };
 }
 
-type AdminOrderEventRow = {
-  readonly event_id: string;
-  readonly sequence: bigint | number;
-  readonly event_type: AdminOrderEventProjection["eventType"];
-  readonly occurred_at: bigint | number;
-  readonly details_json: string;
-};
+type AdminOrderEventRow = StoredColumns<AdminOrderEventProjection>;
 
 function readAdminOrderEvents(
   connection: DatabaseSync,
@@ -1964,7 +1477,7 @@ function readAdminOrderEvents(
   })));
 }
 
-function mapWebhookTarget(row: AggregateRow): StoredWebhookTarget | null {
+function mapWebhookTarget(row: AdminOrderRow): StoredWebhookTarget | null {
   const values = [
     row.target_id,
     row.target_format,
@@ -2032,7 +1545,7 @@ function sameWebhookTarget(
 }
 
 function expectedWebhookTargetFormat(epay: EpayOrderCreation | undefined): WebhookTargetFormat {
-  if (!epay) return "NATIVE_JSON_V1";
+  if (!epay) return "NATIVE_JSON_V2";
   return epay.protocol === "epay_v1" ? "EPAY_V1" : "EPAY_V2";
 }
 
@@ -2071,9 +1584,6 @@ function sameReturnUrlRequest(
 }
 
 function sameEpayRequest(connection: DatabaseSync, orderId: string, input: EpayOrderCreation | undefined): boolean {
-  if (!connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'epay_orders'").get()) {
-    return input === undefined;
-  }
   const existing = readEpayOrder(connection, orderId);
   if (!existing || !input) return !existing && !input;
   return existing.siteId === input.siteId && existing.protocol === input.protocol &&
@@ -2149,12 +1659,13 @@ function validateReturnUrlInput(input: CreateStoredOrderInput): void {
 
 function withCheckoutToken(
   connection: DatabaseSync,
-  aggregate: Omit<StoredOrderAggregate, "checkoutToken">,
+  aggregate: OrderSnapshot,
 ): StoredOrderAggregate {
-  const checkoutToken = deriveCheckoutToken(
-    readCheckoutTokenKey(connection, aggregate.checkout.tokenKeyVersion),
-    aggregate.checkout.checkoutId,
-  );
+  return withVerifiedToken(aggregate, readCheckoutTokenKey(connection, aggregate.checkout.tokenKeyVersion));
+}
+
+function withVerifiedToken(aggregate: OrderSnapshot, key: Uint8Array): StoredOrderAggregate {
+  const checkoutToken = deriveCheckoutToken(key, aggregate.checkout.checkoutId);
   if (digestCheckoutToken(checkoutToken) !== aggregate.checkout.tokenDigest) {
     throw new Error("checkout token key does not match the persisted token digest");
   }
@@ -2170,34 +1681,30 @@ interface CheckoutTokenKey {
   readonly activatedAt: number;
 }
 
-function readCheckoutTokenKey(connection: DatabaseSync, version: number): Buffer {
-  const row = connection
-    .prepare("SELECT key_material FROM checkout_token_keys WHERE key_version = ?")
-    .get(version) as { key_material: Uint8Array } | undefined;
+const checkoutKeyByVersion = statementFor("SELECT key_material FROM checkout_token_keys WHERE key_version = ?");
+
+function readCheckoutTokenKey(connection: DatabaseSync, version: number): Uint8Array {
+  const row = checkoutKeyByVersion(connection).get(version) as { key_material: Uint8Array } | undefined;
   if (!row || !(row.key_material instanceof Uint8Array) || row.key_material.byteLength !== 32) {
     throw new Error(`checkout token key version ${version} is missing or invalid`);
   }
-  return Buffer.from(row.key_material);
+  return row.key_material;
 }
+
+const activeCheckoutKey = statementFor(`
+  SELECT key_version, key_material, activated_at FROM checkout_token_keys WHERE retired_at IS NULL
+`);
 
 function readOrRotateActiveCheckoutTokenKey(
   connection: DatabaseSync,
   now: number,
   rotationMilliseconds: number,
 ): CheckoutTokenKey {
-  const row = connection
-    .prepare(
-      `SELECT key_version, key_material, activated_at
-         FROM checkout_token_keys
-        WHERE retired_at IS NULL`,
-    )
-    .get() as
-      | {
-          key_version: bigint | number;
-          key_material: Uint8Array;
-          activated_at: bigint | number;
-        }
-      | undefined;
+  const row = activeCheckoutKey(connection).get() as {
+    key_version: bigint | number;
+    key_material: Uint8Array;
+    activated_at: bigint | number;
+  } | undefined;
   if (!row || !(row.key_material instanceof Uint8Array) || row.key_material.byteLength !== 32) {
     throw new Error("active checkout token key is missing or invalid");
   }
@@ -2234,8 +1741,18 @@ function readOrRotateActiveCheckoutTokenKey(
   return { version: nextVersion, material, activatedAt: now };
 }
 
+function checkoutAvailable(
+  aggregate: OrderSnapshot,
+  now: number,
+): boolean {
+  // A read-only link lookup may precede the expiration sweep.
+  return aggregate.order.checkoutStatus === "OPEN"
+    ? now - aggregate.order.expiresAt < aggregate.checkout.terminalObservationMilliseconds
+    : isTerminalCheckoutObservable(aggregate, now);
+}
+
 function isTerminalCheckoutObservable(
-  aggregate: Omit<StoredOrderAggregate, "checkoutToken">,
+  aggregate: OrderSnapshot,
   now: number,
 ): boolean {
   const closedAt = aggregate.order.closedAt;
@@ -2254,75 +1771,46 @@ function assertPositiveSafeInteger(value: number, label: string): void {
   }
 }
 
-function readActiveCollectionProfile(connection: DatabaseSync): CollectionProfile | undefined {
-  const row = connection
-    .prepare(
-      `SELECT profile.profile_id, ${hasAccountColumn(connection) ? "profile.alipay_account_id" : "'default' AS alipay_account_id"}, profile.version,
-              COALESCE(link.provider_account_key, profile.provider_account_key)
-                AS provider_account_key,
-              profile.code_payload, profile.payload_fingerprint,
-              profile.profile_fingerprint, profile.evidence_policy, profile.created_at
-         FROM active_collection_profile AS active
-         JOIN collection_profiles AS profile ON profile.profile_id = active.profile_id
-         LEFT JOIN collection_profile_provider_accounts AS link
-           ON link.profile_id = profile.profile_id
-        WHERE active.singleton_key = 1`,
-    )
-    .get() as CollectionProfileRow | undefined;
-  return row ? mapCollectionProfile(row) : undefined;
+const PROFILE_FIELDS = `
+  profile.profile_id, profile.alipay_account_id, profile.version,
+  COALESCE(link.provider_account_key, profile.provider_account_key) AS provider_account_key,
+  profile.code_payload, profile.payload_fingerprint,
+  profile.profile_fingerprint, profile.evidence_policy, profile.created_at`;
+const PROFILE_PROVIDER = "LEFT JOIN collection_profile_provider_accounts AS link ON link.profile_id = profile.profile_id";
+const PROFILE_SELECT = `SELECT ${PROFILE_FIELDS} FROM collection_profiles AS profile ${PROFILE_PROVIDER}`;
+
+const profileById = readByKey(`${PROFILE_SELECT} WHERE profile.profile_id = ?`, mapCollectionProfile);
+const profileByFingerprint = readByKey(
+  `${PROFILE_SELECT} WHERE profile.profile_fingerprint = ?`, mapCollectionProfile,
+);
+const activeProfile = statementFor(`${PROFILE_SELECT}
+  JOIN active_collection_profile AS active ON active.profile_id = profile.profile_id
+  WHERE active.singleton_key = 1`);
+
+// Preserve draw order and missing candidates. Every existing row must pass its
+// fingerprint checks before any amount slot is allocated, even on fallback.
+const profilesInOrder = statementFor(`
+  SELECT ${PROFILE_FIELDS}
+    FROM json_each(?) AS candidate
+    LEFT JOIN collection_profiles AS profile ON profile.profile_id = candidate.value
+    ${PROFILE_PROVIDER}
+   ORDER BY candidate.key
+`);
+
+function readOrderProfiles(connection: DatabaseSync, ids?: readonly string[]) {
+  if (ids === undefined) return [readActiveProfile(connection)];
+  if (ids.length < 2) return ids.map(id => profileById(connection, id));
+  const rows = profilesInOrder(connection).all(JSON.stringify(ids)) as (CollectionProfileRow | { profile_id: null })[];
+  if (rows.length !== ids.length) throw new Error("collection profile list is inconsistent");
+  return rows.map((row, index) => row.profile_id === ids[index] ? mapCollectionProfile(row) : null);
 }
 
-function readCollectionProfileByFingerprint(
-  connection: DatabaseSync,
-  fingerprint: string,
-): CollectionProfile | undefined {
-  const row = connection
-    .prepare(
-      `SELECT profile.profile_id, ${hasAccountColumn(connection) ? "profile.alipay_account_id" : "'default' AS alipay_account_id"}, profile.version,
-              COALESCE(link.provider_account_key, profile.provider_account_key)
-                AS provider_account_key,
-              profile.code_payload, profile.payload_fingerprint,
-              profile.profile_fingerprint, profile.evidence_policy, profile.created_at
-         FROM collection_profiles AS profile
-         LEFT JOIN collection_profile_provider_accounts AS link
-           ON link.profile_id = profile.profile_id
-        WHERE profile.profile_fingerprint = ?`,
-    )
-    .get(fingerprint) as CollectionProfileRow | undefined;
-  return row ? mapCollectionProfile(row) : undefined;
+function readActiveProfile(connection: DatabaseSync) {
+  const row = activeProfile(connection).get();
+  return row ? mapCollectionProfile(row as unknown as CollectionProfileRow) : null;
 }
 
-function readCollectionProfileById(
-  connection: DatabaseSync,
-  profileId: string,
-): CollectionProfile | undefined {
-  const row = connection
-    .prepare(
-      `SELECT profile.profile_id, ${hasAccountColumn(connection) ? "profile.alipay_account_id" : "'default' AS alipay_account_id"}, profile.version,
-              COALESCE(link.provider_account_key, profile.provider_account_key)
-                AS provider_account_key,
-              profile.code_payload, profile.payload_fingerprint,
-              profile.profile_fingerprint, profile.evidence_policy, profile.created_at
-         FROM collection_profiles AS profile
-         LEFT JOIN collection_profile_provider_accounts AS link
-           ON link.profile_id = profile.profile_id
-        WHERE profile.profile_id = ?`,
-    )
-    .get(profileId) as CollectionProfileRow | undefined;
-  return row ? mapCollectionProfile(row) : undefined;
-}
-
-interface CollectionProfileRow {
-  readonly profile_id: string;
-  readonly alipay_account_id: string;
-  readonly version: bigint | number;
-  readonly provider_account_key: string;
-  readonly code_payload: string;
-  readonly payload_fingerprint: string;
-  readonly profile_fingerprint: string;
-  readonly evidence_policy: "UNIQUE_AMOUNT_AUTO";
-  readonly created_at: bigint | number;
-}
+type CollectionProfileRow = StoredColumns<CollectionProfile>;
 
 function mapCollectionProfile(row: CollectionProfileRow): CollectionProfile {
   const expected = fingerprintCollectionCodeProfile(row.code_payload, row.provider_account_key);
@@ -2343,6 +1831,52 @@ function mapCollectionProfile(row: CollectionProfileRow): CollectionProfile {
     evidencePolicy: row.evidence_policy,
     createdAt: toSafeInteger(row.created_at, "collection profile creation time"),
   };
+}
+
+const nextProfileVersion = statementFor("SELECT COALESCE(MAX(version), 0) + 1 AS version FROM collection_profiles");
+const addProfile = statementFor(`
+  INSERT INTO collection_profiles(
+    profile_id, alipay_account_id, version, provider_account_key, code_payload,
+    payload_fingerprint, profile_fingerprint, evidence_policy, created_at
+  ) VALUES (?, ?, ?, 'primary', ?, ?, ?, 'UNIQUE_AMOUNT_AUTO', ?)
+`);
+
+function insertCollectionProfile(db: DatabaseSync, input: SyncCollectionProfileInput, provider: string, now: number) {
+  const row = nextProfileVersion(db).get() as { version: bigint | number };
+  const version = toSafeInteger(row.version, "collection profile version");
+  const id = randomUUID();
+  const inserted = addProfile(db).run(
+    id, input.alipayAccountId ?? "default", version, input.codePayload,
+    input.payloadFingerprint, input.profileFingerprint, now,
+  );
+  assertChangedOnce(inserted.changes, "collection profile insert");
+  linkCollectionProfileProvider(db, id, provider, now);
+  const profile = profileById(db, id);
+  if (!profile) throw new Error("inserted collection profile cannot be read");
+  return profile;
+}
+
+const setActiveProfile = statementFor(`
+  UPDATE active_collection_profile SET profile_id = ?, activated_at = ? WHERE singleton_key = 1
+`);
+const initialProfile = statementFor(`
+  INSERT INTO active_collection_profile(singleton_key, profile_id, activated_at) VALUES (1, ?, ?)
+`);
+const nextActivation = statementFor("SELECT COALESCE(MAX(sequence), 0) + 1 AS sequence FROM collection_profile_activations");
+const recordActivation = statementFor(`
+  INSERT INTO collection_profile_activations(
+    activation_id, sequence, profile_id, previous_profile_id, activated_at, reason
+  ) VALUES (?, ?, ?, ?, ?, 'CONFIG_SYNC')
+`);
+
+function activateProfile(db: DatabaseSync, id: string, previous: string | null, now: number) {
+  const statement = previous === null ? initialProfile : setActiveProfile;
+  const result = statement(db).run(id, now);
+  assertChangedOnce(result.changes, previous === null ? "initial collection profile activation" : "collection profile activation");
+  const row = nextActivation(db).get() as { sequence: bigint | number };
+  const sequence = toSafeInteger(row.sequence, "profile activation sequence");
+  const history = recordActivation(db).run(randomUUID(), sequence, id, previous, now);
+  assertChangedOnce(history.changes, "collection profile activation history insert");
 }
 
 function linkCollectionProfileProvider(
@@ -2369,15 +1903,9 @@ function linkCollectionProfileProvider(
 }
 
 function readOrderClock(connection: DatabaseSync): number {
-  const row = connection
-    .prepare("SELECT last_now_ms FROM order_clock WHERE singleton_key = 1")
-    .get() as { last_now_ms: bigint | number } | undefined;
-  if (!row) throw new Error("order clock is not initialized");
-  return toSafeInteger(row.last_now_ms, "logical order time");
-}
-
-function assertChangedOnce(changes: bigint | number, action: string): void {
-  if (Number(changes) !== 1) throw new Error(`${action} changed ${String(changes)} rows`);
+  const now = storedOrderTime(connection);
+  if (now === undefined) throw new Error("order clock is not initialized");
+  return toSafeInteger(now, "logical order time");
 }
 
 function nullableSafeInteger(value: bigint | number | null, label: string): number | null {

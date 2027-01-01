@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
-import { ActivityRecorder, ACTIVITY_RETENTION_MILLISECONDS } from "../src/audit/activity.ts";
+import { ActivityRecorder, ACTIVITY_HTTP_MAX_RECORDS, ACTIVITY_RETENTION_MILLISECONDS } from "../src/audit/activity.ts";
 import { BASELINE_V53_SQL } from "../src/database/baseline-v53.ts";
 import { createAuditContext, currentAuditContext, runWithAuditContext } from "../src/audit/context.ts";
 import { WebhookScheduler } from "../src/notifications/scheduler.ts";
@@ -262,6 +262,86 @@ describe("bounded operational activity recorder", () => {
       assert.equal(recorder.status().bufferedEvents, 0);
       assert.equal(recorder.status().state, "degraded");
     } finally { state.fail = false; recorder.stop(); connection.close(); }
+  });
+
+  it("keeps the complete batch when an activity or recorder-state write was ignored", t => {
+    t.mock.method(console, "error", () => {});
+    const { connection, database, state } = fixture();
+    const recorder = new ActivityRecorder({ database, clock: () => state.now });
+    const count = () => connection.prepare("SELECT count(*) AS n FROM activity_events").get()!.n;
+    try {
+      for (const [index, table] of ["activity_events", "activity_capture_state"].entries()) {
+        recorder.record({ action: "worker.completed", count: 2 });
+        connection.exec(`CREATE TEMP TRIGGER skip BEFORE INSERT ON ${table} BEGIN SELECT RAISE(IGNORE); END`);
+        recorder.flush();
+        assert.equal(count(), index);
+        assert.equal(recorder.status().bufferedEvents, 2);
+        assert.equal(recorder.status().lastErrorCode, "activity_write_failed");
+        connection.exec("DROP TRIGGER temp.skip");
+        recorder.flushPending();
+        assert.equal(count(), index + 1);
+        const row = connection.prepare("SELECT value_json FROM activity_capture_state WHERE key = 'recorder'").get()!;
+        assert.deepEqual(JSON.parse(String(row.value_json)), recorder.status());
+      }
+    } finally { recorder.stop(); connection.close(); }
+  });
+
+  it("preserves task results and original errors if reading the activity summary fails", async t => {
+    t.mock.method(console, "error", () => {});
+    const { connection, database } = fixture();
+    const recorder = new ActivityRecorder({ database });
+    try {
+      const broken = { get details(): never { throw new Error("summary unavailable"); } };
+      assert.equal(await recorder.runTask("probe", {}, () => 42, () => broken), 42);
+      const failed = { get code(): never { throw new Error("code unavailable"); } };
+      await assert.rejects(recorder.runTask("probe", {}, () => { throw failed; }), error => error === failed);
+    } finally { recorder.stop(); connection.close(); }
+  });
+
+  it("persists a successful retention retry before the recorder is reopened", t => {
+    t.mock.method(console, "error", () => {});
+    const { connection, database, state } = fixture(ACTIVITY_RETENTION_MILLISECONDS + 1_000_000);
+    const options = { database, clock: () => state.now };
+    const recorder = new ActivityRecorder(options);
+    try {
+      recorder.record({ action: "old.event", occurredAt: 1 });
+      recorder.record({ action: "new.event" });
+      connection.exec("CREATE TEMP TRIGGER fail_retention BEFORE DELETE ON activity_events BEGIN SELECT RAISE(ABORT, 'busy'); END");
+      recorder.flush();
+      assert.equal(recorder.status().lastErrorCode, "activity_retention_failed");
+      assert.equal(connection.prepare("SELECT count(*) AS n FROM activity_events").get()?.n, 2);
+
+      connection.exec("DROP TRIGGER fail_retention");
+      state.now += 1000;
+      recorder.flush();
+      assert.equal(recorder.status().state, "healthy");
+      assert.equal(recorder.status().writeFailures, 1);
+      assert.deepEqual(connection.prepare("SELECT action FROM activity_events").all().map(row => row.action), ["new.event"]);
+      assert.deepEqual(new ActivityRecorder(options).status(), recorder.status());
+    } finally { recorder.stop(); connection.close(); }
+  });
+
+  it("drains excess read activity in batches without deleting linked requests or administrator writes", () => {
+    const { connection, database, state } = fixture();
+    const recorder = new ActivityRecorder({ database, clock: () => state.now });
+    try {
+      connection.prepare(`
+        WITH RECURSIVE sample(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM sample WHERE i < ?)
+        INSERT INTO activity_events(event_id, activity_id, occurred_at, last_occurred_at,
+          source_type, actor_type, action, outcome, http_method, core_event_ids_json)
+        SELECT 'event-'||i, 'activity-'||i, i, i, 'HTTP', 'ADMIN', 'http.request', 'SUCCESS',
+               CASE WHEN i = 2 THEN 'POST' ELSE 'GET' END,
+               CASE WHEN i = 1 THEN '["core"]' ELSE '[]' END
+          FROM sample
+      `).run(ACTIVITY_HTTP_MAX_RECORDS + 1003);
+      const count = () => connection.prepare("SELECT count(*) AS n FROM activity_events").get()?.n;
+      recorder.flush();
+      assert.equal(count(), ACTIVITY_HTTP_MAX_RECORDS + 3);
+      recorder.flush();
+      assert.equal(count(), ACTIVITY_HTTP_MAX_RECORDS + 2);
+      const oldest = connection.prepare("SELECT sequence FROM activity_events ORDER BY sequence LIMIT 3").all();
+      assert.deepEqual(oldest.map(row => row.sequence), [1, 2, 1004]);
+    } finally { recorder.stop(); connection.close(); }
   });
 
   it("prunes at most one bounded batch per invocation", () => {

@@ -86,6 +86,7 @@ describe("Node V3 transport network behavior", () => {
       "openapi.alipay.com",
     );
     const pinned = await invokeAllLookup(harness.options?.lookup);
+    await assert.rejects(invokeAllLookup(harness.options?.lookup, "different.example.test"));
     assert.deepEqual(pinned, publicAddresses);
 
     const response = new FakeIncomingResponse();
@@ -242,6 +243,27 @@ describe("Node V3 transport network behavior", () => {
     assert.equal(harness.timers.activeCount, 0);
   });
 
+  it("never ends a request cancelled during write", async () => {
+    const harness = createHarness();
+    const controller = new AbortController();
+    harness.client.write = chunk => {
+      harness.client.writes.push(Buffer.from(chunk));
+      controller.abort();
+      return true;
+    };
+    await assert.rejects(
+      harness.transport.request({ ...request, method: "POST", body: "a" }, {
+        timeoutMilliseconds: 1_000,
+        signal: controller.signal,
+      }),
+      { name: "AbortError" },
+    );
+    assert.equal(harness.client.writes.length, 1);
+    assert.equal(harness.client.ended, false);
+    assert.equal(harness.client.destroyErrors.length, 1);
+    assert.equal(harness.timers.activeCount, 0);
+  });
+
   it("keeps a completed response successful when cancellation and deadline arrive later", async () => {
     const harness = createHarness();
     const controller = new AbortController();
@@ -262,6 +284,27 @@ describe("Node V3 transport network behavior", () => {
     assert.equal(Buffer.from(result.body).toString("utf8"), "complete");
     assert.equal(harness.client.destroyErrors.length, 0);
     assert.equal(response.destroyCount, 0);
+  });
+
+  it("captures chunks at delivery even if the stream reuses its input buffer", async () => {
+    const harness = createHarness();
+    const pending = harness.transport.request(request, { timeoutMilliseconds: 1_000 });
+    await harness.created;
+    const response = new FakeIncomingResponse();
+    harness.respond(response);
+
+    const chunk = Buffer.alloc(17_000);
+    for (const value of [1, 2, 3, 4, 5]) {
+      response.emit("data", chunk.fill(value));
+      response.emit("data", Buffer.alloc(0));
+    }
+    chunk.fill(0);
+    response.emit("end");
+    const { body } = await pending;
+    assert.equal(body.byteLength, 5 * chunk.length);
+    for (let i = 0; i < 5; i++) {
+      assert.ok(body.subarray(i * chunk.length, (i + 1) * chunk.length).every(byte => byte === i + 1));
+    }
   });
 
   it("preserves partial response evidence when cancellation arrives after response headers", async () => {
@@ -712,13 +755,14 @@ function resolutionTask(
 
 function invokeAllLookup(
   lookupFunction: RequestOptions["lookup"] | undefined,
+  hostname = "openapi.alipay.com",
 ): Promise<readonly ResolverAddress[]> {
   if (typeof lookupFunction !== "function") {
     throw new Error("HTTPS lookup hook was not configured");
   }
   return new Promise((resolve, reject) => {
     Reflect.apply(lookupFunction, undefined, [
-      "openapi.alipay.com",
+      hostname,
       { all: true },
       (error: Error | null, addresses: readonly ResolverAddress[]) => {
         if (error) reject(error);

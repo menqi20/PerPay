@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
+import { API_NONCE_PATTERN } from "../security/api-signature.ts";
 import type { DatabaseSync } from "node:sqlite";
 
 import type { AppDatabase } from "./database.ts";
-import { auditContextAvailable, currentAuditContext, serializeAuditContext, type AuditContextInput } from "../audit/context.ts";
+import { assertChangedOnce, statementFor, type StoredColumns } from "./statement.ts";
+import { currentAuditContext, serializeAuditContext, type AuditContextInput } from "../audit/context.ts";
 
 const MAX_AUDIT_DETAILS_BYTES = 8 * 1024;
 
@@ -40,13 +42,16 @@ export interface AdminSession {
   readonly username: string;
 }
 
-export interface ActiveAdminSession {
+export type SessionRevocation = "others" | "all" | { sessionId: string };
+
+export interface AdminSessionSummary {
   readonly sessionId: string;
+  readonly isCurrent: boolean;
   readonly userAgent: string | null;
-  readonly sourceAddress: string | null;
+  readonly ipAddress: string | null;
+  readonly authMethod: "password";
   readonly lastSeenAt: number;
-  readonly idleExpiresAt: number;
-  readonly absoluteExpiresAt: number;
+  readonly expiresAt: number;
 }
 
 export interface ApiClientKey {
@@ -101,6 +106,119 @@ export class IdentityStore {
   }
 }
 
+const administrator = statementFor(`
+  SELECT username, password_hash, session_generation FROM admin_identity WHERE singleton_key = 1
+`);
+
+// A session can expire or be revoked between the initial read and a write.
+const activeSessionPredicate = `
+  s.admin_key = 1 AND s.revoked_at IS NULL
+  AND s.idle_expires_at > $now AND s.absolute_expires_at > $now
+  AND s.generation = (SELECT session_generation FROM admin_identity WHERE singleton_key = 1)
+`;
+const sessionByDigest = statementFor(`
+  SELECT s.session_id, s.token_digest, s.csrf_digest, s.generation,
+         s.created_at, s.last_seen_at, s.idle_expires_at, s.absolute_expires_at,
+         (SELECT username FROM admin_identity WHERE singleton_key = 1) AS username
+    FROM admin_sessions AS s
+   WHERE s.token_digest = $digest AND ${activeSessionPredicate}
+`);
+const sessionList = statementFor(`
+  SELECT s.session_id, s.user_agent, s.source_address,
+         s.last_seen_at, min(s.idle_expires_at, s.absolute_expires_at),
+         CASE WHEN s.session_id = $current THEN s.token_digest = $digest ELSE 0 END AS is_current
+    FROM admin_sessions AS s WHERE ${activeSessionPredicate}
+   ORDER BY is_current DESC, s.last_seen_at DESC, s.created_at DESC, s.session_id
+`);
+const touchActive = statementFor(`
+  UPDATE admin_sessions AS s
+     SET last_seen_at = $now,
+         idle_expires_at = min(s.absolute_expires_at, max(s.idle_expires_at, $expires))
+   WHERE s.token_digest = $digest AND ${activeSessionPredicate}
+`);
+// A matched row skipped by a trigger is not an idempotent repeat. Recheck
+// the same scope before acknowledging even a nonzero batch update.
+function sessionRevocation(predicate: string) {
+  const revoke = statementFor(`
+    UPDATE admin_sessions AS s SET revoked_at = $at, revoke_reason = $reason WHERE ${predicate}
+  `);
+  const pending = statementFor(`SELECT 1 FROM admin_sessions AS s WHERE ${predicate} LIMIT 1`);
+  return (db: DatabaseSync, now: number, reason: string, scope: Record<string, string | number> = {}) => {
+    const result = revoke(db).run({ $at: now, $reason: reason, ...scope });
+    if (pending(db).get(scope)) throw new Error("session revocation is incomplete");
+    return Number(result.changes);
+  };
+}
+
+const advanceGeneration = statementFor(`
+  UPDATE admin_identity SET session_generation = session_generation + 1, updated_at = ?
+   WHERE singleton_key = 1 AND session_generation = ?
+`);
+
+const logout = sessionRevocation("s.revoked_at IS NULL AND s.session_id = $id AND s.token_digest = $digest");
+const revokeOne = sessionRevocation(`${activeSessionPredicate} AND s.session_id = $id`);
+const revokeOthers = sessionRevocation(`${activeSessionPredicate} AND s.session_id != $id`);
+export const revokeStoredSessions = sessionRevocation("s.revoked_at IS NULL");
+
+interface ClientRow {
+  client_id: string;
+  created_at: number | bigint;
+  enabled: number | bigint;
+  key_version: number | bigint | null;
+  secret_fingerprint: string | null;
+}
+
+const clientIdsTable = statementFor("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'site_api_client_ids'");
+const currentClientId = statementFor(`
+  SELECT 1 FROM site_api_client_ids AS identity
+    JOIN sites AS site ON site.client_id = identity.client_id
+   WHERE identity.api_client_id = ? AND identity.client_id = ?
+     AND identity.retired_at IS NULL AND site.deleted_at IS NULL
+`);
+const clientOwner = statementFor("SELECT client_id FROM api_client_config WHERE client_id = ?");
+const clientConfig = statementFor(`
+  SELECT client_id, enabled, key_version, secret_fingerprint, created_at
+    FROM api_client_config WHERE client_id = ?
+`);
+
+function configuredKey(row: ClientRow | undefined): ApiClientKey | undefined {
+  if (!row || row.key_version === null || row.secret_fingerprint === null) return undefined;
+  return {
+    clientId: row.client_id,
+    keyVersion: Number(row.key_version),
+    secretFingerprint: row.secret_fingerprint,
+    enabled: Number(row.enabled) === 1,
+  };
+}
+
+const sourceLimit = statementFor(`
+  SELECT failure_count, blocked_until, window_started_at FROM admin_auth_limits WHERE source_hash = ?
+`);
+const anonymousBudget = statementFor(`
+  SELECT theoretical_arrival_at, updated_at FROM anonymous_password_budget WHERE singleton_key = 1
+`);
+const updateBudget = statementFor(`
+  UPDATE anonymous_password_budget SET theoretical_arrival_at = ?, updated_at = ? WHERE singleton_key = 1
+`);
+const saveFailure = statementFor(`
+  INSERT INTO admin_auth_limits(source_hash, window_started_at, failure_count, blocked_until, updated_at)
+  VALUES (?, ?, ?, ?, ?)
+  ON CONFLICT(source_hash) DO UPDATE SET
+    window_started_at = excluded.window_started_at,
+    failure_count = excluded.failure_count,
+    blocked_until = excluded.blocked_until,
+    updated_at = excluded.updated_at
+`);
+const retainFailures = statementFor(`
+  UPDATE admin_auth_limits SET window_started_at = ?, failure_count = ?, blocked_until = ?, updated_at = ?
+   WHERE source_hash = ?
+`);
+const clearLimit = statementFor("DELETE FROM admin_auth_limits WHERE source_hash = ?");
+const pruneLimits = statementFor("DELETE FROM admin_auth_limits WHERE updated_at <= ? AND blocked_until <= ?");
+const pruneSessions = statementFor(`
+  DELETE FROM admin_sessions WHERE max(absolute_expires_at, coalesce(revoked_at, 0)) <= ?
+`);
+
 export class IdentityReadTransaction {
   protected readonly connection: DatabaseSync;
 
@@ -109,26 +227,12 @@ export class IdentityReadTransaction {
   }
 
   isCurrentSiteApiClientId(clientId: string, apiClientId: string): boolean {
-    const mapped = this.connection.prepare(
-      "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'site_api_client_ids'",
-    ).get();
-    if (!mapped) return clientId === apiClientId;
-    return this.connection.prepare(`
-      SELECT 1 FROM site_api_client_ids AS identity
-        JOIN sites AS site ON site.client_id = identity.client_id
-       WHERE identity.api_client_id = ? AND identity.client_id = ?
-         AND identity.retired_at IS NULL AND site.deleted_at IS NULL
-    `).get(apiClientId, clientId) !== undefined;
+    if (!clientIdsTable(this.connection).get()) return clientId === apiClientId;
+    return currentClientId(this.connection).get(apiClientId, clientId) !== undefined;
   }
 
   adminIdentity(): AdminIdentity | undefined {
-    const row = this.connection
-      .prepare(
-        "SELECT username, password_hash, session_generation FROM admin_identity WHERE singleton_key = 1",
-      )
-      .get() as
-      | { username: string; password_hash: string; session_generation: bigint | number }
-      | undefined;
+    const row = administrator(this.connection).get() as StoredColumns<AdminIdentity> | undefined;
     if (!row) return undefined;
     return {
       username: row.username,
@@ -138,97 +242,52 @@ export class IdentityReadTransaction {
   }
 
   activeSession(tokenDigest: string, now: number): AdminSession | undefined {
-    const row = this.connection
-      .prepare(
-        `SELECT s.session_id, s.token_digest, s.csrf_digest, s.generation,
-                s.created_at, s.last_seen_at, s.idle_expires_at,
-                s.absolute_expires_at, a.username
-           FROM admin_sessions AS s
-           JOIN admin_identity AS a ON a.singleton_key = 1
-          WHERE s.token_digest = ?
-            AND s.revoked_at IS NULL
-            AND s.generation = a.session_generation
-            AND s.idle_expires_at > ?
-            AND s.absolute_expires_at > ?`,
-      )
-      .get(tokenDigest, now, now) as
-      | {
-          session_id: string;
-          token_digest: string;
-          csrf_digest: string;
-          generation: bigint | number;
-          created_at: bigint | number;
-          last_seen_at: bigint | number;
-          idle_expires_at: bigint | number;
-          absolute_expires_at: bigint | number;
-          username: string;
-        }
-      | undefined;
-    return row ? mapSession(row) : undefined;
-  }
-
-  activeSessions(currentSessionId: string, now: number): ActiveAdminSession[] {
-    const rows = this.connection.prepare(
-      `SELECT s.session_id, s.user_agent, s.source_address,
-              s.last_seen_at, s.idle_expires_at, s.absolute_expires_at
-         FROM admin_sessions AS s
-         JOIN admin_identity AS a ON a.singleton_key = s.admin_key
-        WHERE s.revoked_at IS NULL
-          AND s.generation = a.session_generation
-          AND s.idle_expires_at > ?
-          AND s.absolute_expires_at > ?
-        ORDER BY (s.session_id = ?) DESC, s.last_seen_at DESC,
-                 s.created_at DESC, s.session_id ASC`,
-    ).all(now, now, currentSessionId) as Array<{
-      session_id: string;
-      user_agent: string | null;
-      source_address: string | null;
-      last_seen_at: bigint | number;
-      idle_expires_at: bigint | number;
-      absolute_expires_at: bigint | number;
-    }>;
-    return rows.map((row) => ({
+    const row = sessionByDigest(this.connection).get({
+      $digest: tokenDigest, $now: now,
+    }) as StoredColumns<AdminSession> | undefined;
+    if (!row) return undefined;
+    return {
       sessionId: row.session_id,
-      userAgent: row.user_agent,
-      sourceAddress: row.source_address,
+      tokenDigest: row.token_digest,
+      csrfDigest: row.csrf_digest,
+      generation: Number(row.generation),
+      createdAt: Number(row.created_at),
       lastSeenAt: Number(row.last_seen_at),
       idleExpiresAt: Number(row.idle_expires_at),
       absoluteExpiresAt: Number(row.absolute_expires_at),
+      username: row.username,
+    };
+  }
+
+  sessionSummaries(currentId: string, digest: string, now: number): AdminSessionSummary[] | undefined {
+    const statement = sessionList(this.connection);
+    statement.setReturnArrays(true);
+    const rows = statement.all({
+      $now: now, $current: currentId, $digest: digest,
+    }) as unknown as Array<[
+      sessionId: string, userAgent: string | null, address: string | null,
+      seen: number | bigint, expires: number | bigint, isCurrent: number | bigint,
+    ]>;
+    // The same snapshot must both authorize the caller and list their sessions.
+    const first = rows[0];
+    if (!first || first[0] !== currentId || !first[5]) return undefined;
+    return rows.map(([sessionId, userAgent, ipAddress, seen, expires, isCurrent]) => ({
+      sessionId,
+      isCurrent: Boolean(isCurrent),
+      userAgent,
+      ipAddress,
+      authMethod: "password",
+      lastSeenAt: Number(seen),
+      expiresAt: Number(expires),
     }));
   }
 
   activeApiClient(clientId: string): ApiClientKey | undefined {
-    const row = this.connection
-      .prepare(
-        `SELECT client_id, enabled, key_version, secret_fingerprint
-           FROM api_client_config
-          WHERE client_id = ? AND key_version IS NOT NULL`,
-      )
-      .get(clientId) as
-      | {
-          client_id: string;
-          enabled: number | bigint;
-          key_version: number | bigint;
-          secret_fingerprint: string;
-        }
-      | undefined;
-    if (!row) return undefined;
-    return {
-      clientId: row.client_id,
-      keyVersion: Number(row.key_version),
-      secretFingerprint: row.secret_fingerprint,
-      enabled: Number(row.enabled) === 1,
-    };
+    return configuredKey(clientConfig(this.connection).get(clientId) as ClientRow | undefined);
   }
 
   authLimit(sourceHash: string): AuthLimit | undefined {
-    const row = this.connection
-      .prepare(
-        "SELECT failure_count, blocked_until, window_started_at FROM admin_auth_limits WHERE source_hash = ?",
-      )
-      .get(sourceHash) as
-      | { failure_count: number | bigint; blocked_until: number | bigint; window_started_at: number | bigint }
-      | undefined;
+    const row = sourceLimit(this.connection).get(sourceHash);
     if (!row) return undefined;
     return {
       failureCount: Number(row.failure_count),
@@ -240,10 +299,7 @@ export class IdentityReadTransaction {
   auditEvents(): readonly AuditEvent[] {
     const rows = this.connection
       .prepare("SELECT sequence, event_id FROM audit_events ORDER BY sequence")
-      .all() as Array<{
-      sequence: number | bigint;
-      event_id: string;
-    }>;
+      .all() as StoredColumns<AuditEvent>[];
     return rows.map((row) => ({
       sequence: Number(row.sequence),
       eventId: row.event_id,
@@ -251,15 +307,29 @@ export class IdentityReadTransaction {
   }
 }
 
+const previousApiKey = statementFor(`
+  SELECT 1 FROM site_secret_grace
+   WHERE client_id = ? AND secret_name = 'api_secret'
+     AND key_version = ? AND secret_fingerprint = ? AND expires_at > ?
+`);
+const pruneNonces = statementFor(`
+  DELETE FROM api_nonces
+   WHERE rowid IN (SELECT rowid FROM api_nonces WHERE expires_at <= ? LIMIT 256)
+`);
+const insertNonce = statementFor(`
+  INSERT INTO api_nonces(
+    client_id, key_version, nonce, request_timestamp_seconds, expires_at, created_at
+  ) VALUES (?, ?, ?, ?, ?, ?)
+  ON CONFLICT(client_id, nonce) DO NOTHING
+`);
+
 export class IdentityTransaction extends IdentityReadTransaction {
   /** GCRA budget, persisted so a restart cannot restore the anonymous burst. */
   takeAnonymousPasswordBudget(now: number): number | undefined {
     if (!Number.isSafeInteger(now) || now < 0) {
       throw new RangeError("anonymous password budget time is invalid");
     }
-    const row = this.connection.prepare(
-      "SELECT theoretical_arrival_at, updated_at FROM anonymous_password_budget WHERE singleton_key = 1",
-    ).get() as { theoretical_arrival_at: bigint | number; updated_at: bigint | number } | undefined;
+    const row = anonymousBudget(this.connection).get();
     if (!row) throw new Error("anonymous password budget is missing");
     const previousArrival = Number(row.theoretical_arrival_at);
     const previousTime = Number(row.updated_at);
@@ -275,9 +345,8 @@ export class IdentityTransaction extends IdentityReadTransaction {
     if (!Number.isSafeInteger(nextArrival)) {
       throw new RangeError("anonymous password budget time is outside the safe integer range");
     }
-    this.connection.prepare(
-      "UPDATE anonymous_password_budget SET theoretical_arrival_at = ?, updated_at = ? WHERE singleton_key = 1",
-    ).run(nextArrival, effectiveNow);
+    const { changes } = updateBudget(this.connection).run(nextArrival, effectiveNow);
+    assertChangedOnce(changes, "anonymous password budget update");
     return undefined;
   }
 
@@ -290,7 +359,7 @@ export class IdentityTransaction extends IdentityReadTransaction {
       return false;
     }
 
-    this.connection
+    const { changes } = this.connection
       .prepare(
         `INSERT INTO admin_identity(
            singleton_key, username, password_hash, session_generation,
@@ -298,6 +367,7 @@ export class IdentityTransaction extends IdentityReadTransaction {
          ) VALUES (1, ?, ?, 1, ?, ?, ?)`,
       )
       .run(ADMIN_USERNAME, passwordHash, now, now, now);
+    assertChangedOnce(changes, "administrator setup");
     return true;
   }
 
@@ -309,13 +379,11 @@ export class IdentityTransaction extends IdentityReadTransaction {
     readonly tokenDigest: string;
     readonly now: number;
   }): number | undefined {
-    const row = this.connection
-      .prepare("SELECT password_hash, session_generation FROM admin_identity WHERE singleton_key = 1")
-      .get() as { password_hash: string; session_generation: number | bigint } | undefined;
+    const row = this.adminIdentity();
     if (!row) throw new Error("administrator identity has not been initialized");
     if (
-      row.password_hash !== input.expectedPasswordHash ||
-      Number(row.session_generation) !== input.expectedGeneration
+      row.passwordHash !== input.expectedPasswordHash ||
+      row.sessionGeneration !== input.expectedGeneration
     ) {
       return undefined;
     }
@@ -327,7 +395,7 @@ export class IdentityTransaction extends IdentityReadTransaction {
     ) {
       return undefined;
     }
-    const nextGeneration = Number(row.session_generation) + 1;
+    const nextGeneration = row.sessionGeneration + 1;
     const updated = this.connection
       .prepare(
         `UPDATE admin_identity
@@ -337,13 +405,7 @@ export class IdentityTransaction extends IdentityReadTransaction {
       )
       .run(input.passwordHash, nextGeneration, input.now, input.now);
     if (Number(updated.changes) !== 1) throw new Error("administrator password was not updated");
-    this.connection
-      .prepare(
-        `UPDATE admin_sessions
-            SET revoked_at = ?, revoke_reason = 'password_changed'
-          WHERE revoked_at IS NULL`,
-      )
-      .run(input.now);
+    revokeStoredSessions(this.connection, input.now, "password_changed");
     return nextGeneration;
   }
 
@@ -358,7 +420,7 @@ export class IdentityTransaction extends IdentityReadTransaction {
     readonly userAgent: string | null;
     readonly sourceAddress: string | null;
   }): void {
-    this.connection
+    const { changes } = this.connection
       .prepare(
         `INSERT INTO admin_sessions(
            session_id, token_digest, csrf_digest, generation, created_at,
@@ -377,108 +439,43 @@ export class IdentityTransaction extends IdentityReadTransaction {
         input.userAgent,
         input.sourceAddress,
       );
+    assertChangedOnce(changes, "session creation");
   }
 
-  touchSession(sessionId: string, now: number): void {
-    this.connection
-      .prepare(
-        `UPDATE admin_sessions
-            SET last_seen_at = ?,
-                idle_expires_at = min(absolute_expires_at, max(idle_expires_at, ?))
-          WHERE session_id = ?
-            AND revoked_at IS NULL
-            AND idle_expires_at > ?
-            AND absolute_expires_at > ?`,
-      )
-      .run(now, now + SESSION_IDLE_TTL_MS, sessionId, now, now);
+  touchActiveSession(tokenDigest: string, now: number): void {
+    touchActive(this.connection).run({ $digest: tokenDigest, $now: now, $expires: now + SESSION_IDLE_TTL_MS });
   }
 
-  revokeSession(sessionId: string, reason: string, now: number): boolean {
-    const result = this.connection
-      .prepare(
-        `UPDATE admin_sessions
-            SET revoked_at = ?, revoke_reason = ?
-          WHERE session_id = ? AND revoked_at IS NULL`,
-      )
-      .run(now, reason, sessionId);
-    return Number(result.changes) === 1;
+  logout(session: AdminSession, now: number): boolean {
+    return logout(this.connection, now, "logout", { $id: session.sessionId, $digest: session.tokenDigest }) === 1;
   }
 
-  revokeActiveSession(sessionId: string, now: number): boolean {
-    const result = this.connection.prepare(
-      `UPDATE admin_sessions
-          SET revoked_at = ?, revoke_reason = 'admin_requested'
-        WHERE session_id = ? AND revoked_at IS NULL
-          AND generation = (SELECT session_generation FROM admin_identity WHERE singleton_key = 1)
-          AND idle_expires_at > ? AND absolute_expires_at > ?`,
-    ).run(now, sessionId, now, now);
-    return Number(result.changes) === 1;
-  }
-
-  revokeOtherSessions(currentSessionId: string, now: number): number {
-    const result = this.connection.prepare(
-      `UPDATE admin_sessions
-          SET revoked_at = ?, revoke_reason = 'admin_requested'
-        WHERE session_id != ? AND revoked_at IS NULL
-          AND generation = (SELECT session_generation FROM admin_identity WHERE singleton_key = 1)
-          AND idle_expires_at > ? AND absolute_expires_at > ?`,
-    ).run(now, currentSessionId, now, now);
-    return Number(result.changes);
-  }
-
-  revokeAllSessions(input: {
-    readonly reason: string;
-    readonly now: number;
-    readonly sessionId: string;
-    readonly tokenDigest: string;
-  }): number | undefined {
-    const session = this.activeSession(input.tokenDigest, input.now);
-    if (!session || session.sessionId !== input.sessionId) {
-      return undefined;
+  revokeSessions(current: AdminSession, target: SessionRevocation, now: number): number {
+    if (target !== "all") {
+      const revoke = target === "others" ? revokeOthers : revokeOne;
+      const id = target === "others" ? current.sessionId : target.sessionId;
+      return revoke(this.connection, now, "admin_requested", { $id: id, $now: now });
     }
-    const identity = this.adminIdentity();
-    if (!identity) throw new Error("administrator identity has not been initialized");
-    const nextGeneration = identity.sessionGeneration + 1;
-    this.connection
-      .prepare(
-        "UPDATE admin_identity SET session_generation = ?, updated_at = ? WHERE singleton_key = 1",
-      )
-      .run(nextGeneration, input.now);
-    const result = this.connection
-      .prepare(
-        `UPDATE admin_sessions
-            SET revoked_at = ?, revoke_reason = ?
-          WHERE revoked_at IS NULL`,
-      )
-      .run(input.now, input.reason);
-    return Number(result.changes);
+    const result = advanceGeneration(this.connection).run(now, current.generation);
+    assertChangedOnce(result.changes, "session generation");
+    return revokeStoredSessions(this.connection, now, "admin_requested");
   }
 
   recordAuthFailure(sourceHash: string, now: number): AuthLimit {
     this.pruneIdentityState(now);
     const existing = this.authLimit(sourceHash);
-    const inWindow = existing !== undefined && now - existing.windowStartedAt < AUTH_WINDOW_MS;
-    const failureCount = inWindow ? existing.failureCount + 1 : 1;
-    const windowStartedAt = inWindow ? existing.windowStartedAt : now;
-    const delay = authFailureDelay(failureCount);
-    const blockedUntil = now + delay;
-    this.connection
-      .prepare(
-        `INSERT INTO admin_auth_limits(
-           source_hash, window_started_at, failure_count, blocked_until, updated_at
-         ) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(source_hash) DO UPDATE SET
-           window_started_at = excluded.window_started_at,
-           failure_count = excluded.failure_count,
-           blocked_until = excluded.blocked_until,
-           updated_at = excluded.updated_at`,
-      )
-      .run(sourceHash, windowStartedAt, failureCount, blockedUntil, now);
-    return { failureCount, blockedUntil, windowStartedAt };
+    const next = existing && now - existing.windowStartedAt < AUTH_WINDOW_MS
+      ? failureWindow(now, existing.failureCount + 1, existing.windowStartedAt)
+      : failureWindow(now, 1);
+    const { changes } = saveFailure(this.connection).run(
+      sourceHash, next.windowStartedAt, next.failureCount, next.blockedUntil, now,
+    );
+    assertChangedOnce(changes, "authentication failure record");
+    return next;
   }
 
   resetAuthLimit(sourceHash: string): void {
-    this.connection.prepare("DELETE FROM admin_auth_limits WHERE source_hash = ?").run(sourceHash);
+    clearLimit(this.connection).run(sourceHash);
   }
 
   resetAuthLimitThrough(sourceHash: string, observed: AuthLimit, now: number): AuthLimit | undefined {
@@ -495,174 +492,82 @@ export class IdentityTransaction extends IdentityReadTransaction {
       this.resetAuthLimit(sourceHash);
       return undefined;
     }
-    const blockedUntil = now + authFailureDelay(remaining);
-    this.connection.prepare(
-      `UPDATE admin_auth_limits
-          SET window_started_at = ?, failure_count = ?, blocked_until = ?, updated_at = ?
-        WHERE source_hash = ?`,
-    ).run(now, remaining, blockedUntil, now, sourceHash);
-    return { failureCount: remaining, blockedUntil, windowStartedAt: now };
+    const next = failureWindow(now, remaining);
+    const { changes } = retainFailures(this.connection).run(
+      next.windowStartedAt, next.failureCount, next.blockedUntil, now, sourceHash,
+    );
+    assertChangedOnce(changes, "authentication failure reset");
+    return next;
   }
 
   pruneIdentityState(now: number): void {
-    this.connection
-      .prepare(
-        `DELETE FROM admin_sessions
-          WHERE max(absolute_expires_at, coalesce(revoked_at, 0)) <= ?`,
-      )
-      .run(now - SESSION_RECORD_RETENTION_MS);
-    this.connection
-      .prepare(
-        `DELETE FROM admin_auth_limits
-          WHERE updated_at <= ? AND blocked_until <= ?`,
-      )
-      .run(now - AUTH_WINDOW_MS, now);
+    pruneSessions(this.connection).run(now - SESSION_RECORD_RETENTION_MS);
+    pruneLimits(this.connection).run(now - AUTH_WINDOW_MS, now);
   }
 
   // Orders need an owner even before the administrator issues an API credential.
   // This record is disabled and has neither a secret nor a key-history entry.
   ensureApiClientIdentity(clientId: string, now: number): void {
-    if (this.connection.prepare("SELECT 1 FROM api_client_config WHERE client_id = ?").get(clientId)) return;
-    this.connection.prepare(
-      `INSERT INTO api_client_config(
-         client_id, secret_fingerprint, key_version,
-         enabled, created_at, updated_at
-        ) VALUES (?, NULL, NULL, 0, ?, ?)
-       ON CONFLICT(client_id) DO NOTHING`,
-    ).run(clientId, now, now);
-    const row = this.connection.prepare(
-      "SELECT client_id FROM api_client_config WHERE client_id = ?",
-    ).get(clientId) as { client_id: string };
-    if (row.client_id !== clientId) {
+    const lookup = clientOwner(this.connection);
+    if (lookup.get(clientId)) return;
+    this.connection.prepare(`
+      INSERT INTO api_client_config(
+        client_id, secret_fingerprint, key_version, enabled, created_at, updated_at
+      ) VALUES (?, NULL, NULL, 0, ?, ?)
+      ON CONFLICT(client_id) DO NOTHING
+    `).run(clientId, now, now);
+    if (lookup.get(clientId)?.client_id !== clientId) {
       throw new Error("configured API client ID does not match the initialized client");
     }
   }
 
   syncApiClient(clientId: string, fingerprint: string, now: number): ApiClientKey {
-    const row = this.connection
-      .prepare(
-        `SELECT client_id, enabled, key_version, secret_fingerprint, created_at
-           FROM api_client_config
-          WHERE client_id = ?`,
-      )
-      .get(clientId) as
-      | {
-          client_id: string;
-          created_at: number | bigint;
-          enabled: number | bigint;
-          key_version: number | bigint | null;
-          secret_fingerprint: string | null;
-        }
-      | undefined;
+    const db = this.connection;
+    const row = clientConfig(db).get(clientId) as ClientRow | undefined;
     if (row && row.client_id !== clientId) {
       throw new Error("configured API client ID does not match the initialized client");
     }
-    const existing = row && row.key_version !== null && row.secret_fingerprint !== null
-      ? {
-          clientId: row.client_id,
-          keyVersion: Number(row.key_version),
-          secretFingerprint: row.secret_fingerprint,
-          enabled: Number(row.enabled) === 1,
-        }
-      : undefined;
-    if (!existing) {
-      const activatedAt = Math.max(now, Number(row?.created_at ?? now));
-      this.ensureApiClientIdentity(clientId, activatedAt);
-      this.connection
-        .prepare(
-          `INSERT INTO api_client_keys(
-             client_id, key_version, secret_fingerprint, activated_at, retired_at
-           ) VALUES (?, 1, ?, ?, NULL)`,
-        )
-        .run(clientId, fingerprint, activatedAt);
-      this.connection.prepare(
-        `UPDATE api_client_config
-            SET secret_fingerprint = ?, key_version = 1, enabled = 1, updated_at = ?
-          WHERE client_id = ?`,
-      ).run(fingerprint, activatedAt, clientId);
-      return { clientId, keyVersion: 1, secretFingerprint: fingerprint, enabled: true };
-    }
-
-    if (existing.secretFingerprint === fingerprint) {
-      const active = this.connection
-        .prepare(
-          `SELECT 1
-             FROM api_client_keys
-            WHERE client_id = ? AND key_version = ?
-              AND secret_fingerprint = ? AND retired_at IS NULL`,
-        )
-        .get(clientId, existing.keyVersion, fingerprint);
+    if (!row) this.ensureApiClientIdentity(clientId, now);
+    const existing = configuredKey(row);
+    let activatedAt = Math.max(now, Number(row?.created_at ?? now));
+    if (existing) {
+      const rotating = existing.secretFingerprint !== fingerprint;
+      if (rotating && db.prepare("SELECT 1 FROM api_client_keys WHERE secret_fingerprint = ?").get(fingerprint)) {
+        throw new Error("configured API secret was previously retired and cannot be reused");
+      }
+      const active = db.prepare(`
+        SELECT activated_at FROM api_client_keys
+         WHERE client_id = ? AND key_version = ? AND secret_fingerprint = ? AND retired_at IS NULL
+      `).get(clientId, existing.keyVersion, existing.secretFingerprint);
       if (!active) throw new Error("active API client key history is inconsistent");
-      this.connection
-        .prepare("UPDATE api_client_config SET enabled = 1, updated_at = ? WHERE client_id = ?")
-        .run(now, clientId);
-      return { ...existing, enabled: true };
+      if (!rotating) {
+        const { changes } = db.prepare("UPDATE api_client_config SET enabled = 1, updated_at = ? WHERE client_id = ?")
+          .run(now, clientId);
+        assertChangedOnce(changes, "API client activation");
+        return { ...existing, enabled: true };
+      }
+      activatedAt = Math.max(now, Number(active.activated_at));
+      const retired = db.prepare(`
+        UPDATE api_client_keys SET retired_at = ?
+         WHERE client_id = ? AND key_version = ? AND retired_at IS NULL
+      `).run(activatedAt, clientId, existing.keyVersion);
+      if (Number(retired.changes) !== 1) throw new Error("active API client key could not be retired");
     }
 
-    const historical = this.connection
-      .prepare("SELECT key_version FROM api_client_keys WHERE secret_fingerprint = ?")
-      .get(fingerprint) as { key_version: bigint | number } | undefined;
-    if (historical) {
-      throw new Error("configured API secret was previously retired and cannot be reused");
-    }
-    const active = this.connection
-      .prepare(
-        `SELECT activated_at
-           FROM api_client_keys
-          WHERE client_id = ? AND key_version = ?
-            AND secret_fingerprint = ? AND retired_at IS NULL`,
-      )
-      .get(clientId, existing.keyVersion, existing.secretFingerprint) as
-      | { activated_at: bigint | number }
-      | undefined;
-    if (!active) throw new Error("active API client key history is inconsistent");
-    const activatedAt = Math.max(now, Number(active.activated_at));
-    const retired = this.connection
-      .prepare(
-        `UPDATE api_client_keys
-            SET retired_at = ?
-          WHERE client_id = ? AND key_version = ? AND retired_at IS NULL`,
-      )
-      .run(activatedAt, clientId, existing.keyVersion);
-    if (Number(retired.changes) !== 1) {
-      throw new Error("active API client key could not be retired");
-    }
-    const keyVersion = existing.keyVersion + 1;
-    this.connection
-      .prepare(
-        `INSERT INTO api_client_keys(
-           client_id, key_version, secret_fingerprint, activated_at, retired_at
-         ) VALUES (?, ?, ?, ?, NULL)`,
-      )
-      .run(clientId, keyVersion, fingerprint, activatedAt);
-    this.connection
-      .prepare(
-        `UPDATE api_client_config
-            SET secret_fingerprint = ?, key_version = ?, enabled = 1, updated_at = ?
-          WHERE client_id = ?`,
-      )
-      .run(fingerprint, keyVersion, activatedAt, clientId);
+    const keyVersion = (existing?.keyVersion ?? 0) + 1;
+    const inserted = db.prepare(`
+      INSERT INTO api_client_keys(
+        client_id, key_version, secret_fingerprint, activated_at, retired_at
+      ) VALUES (?, ?, ?, ?, NULL)
+    `).run(clientId, keyVersion, fingerprint, activatedAt);
+    assertChangedOnce(inserted.changes, "API key activation");
+    const updated = db.prepare(`
+      UPDATE api_client_config
+         SET secret_fingerprint = ?, key_version = ?, enabled = 1, updated_at = ?
+       WHERE client_id = ?
+    `).run(fingerprint, keyVersion, activatedAt, clientId);
+    assertChangedOnce(updated.changes, "API client key assignment");
     return { clientId, keyVersion, secretFingerprint: fingerprint, enabled: true };
-  }
-
-  consumeApiNonce(
-    clientId: string,
-    nonce: string,
-    requestTimestamp: number,
-    expectedKeyVersion: number,
-    expectedSecretFingerprint: string,
-    now: number,
-  ): boolean {
-    return (
-      this.consumeApiNonceWithStatus(
-        clientId,
-        nonce,
-        requestTimestamp,
-        expectedKeyVersion,
-        expectedSecretFingerprint,
-        now,
-      ) === "accepted"
-    );
   }
 
   consumeApiNonceWithStatus(
@@ -678,12 +583,8 @@ export class IdentityTransaction extends IdentityReadTransaction {
       requestTimestamp < 1 ||
       !Number.isSafeInteger(now) ||
       now < 0 ||
-      !/^[A-Za-z0-9_-]{43}$/.test(nonce)
+      !API_NONCE_PATTERN.test(nonce)
     ) {
-      return "credential_mismatch";
-    }
-    const decodedNonce = Buffer.from(nonce, "base64url");
-    if (decodedNonce.byteLength !== 32 || decodedNonce.toString("base64url") !== nonce) {
       return "credential_mismatch";
     }
     const nowSeconds = Math.floor(now / 1000);
@@ -696,31 +597,21 @@ export class IdentityTransaction extends IdentityReadTransaction {
       client.keyVersion !== expectedKeyVersion ||
       client.secretFingerprint !== expectedSecretFingerprint
     ) {
-      return "credential_mismatch";
+      // A request read under the previous key may finish during rotation. Re-check
+      // key identity and expiry while holding the same write lock as nonce insertion.
+      const previous = previousApiKey(this.connection)
+        .get(clientId, expectedKeyVersion, expectedSecretFingerprint, now);
+      if (!previous) return "credential_mismatch";
     }
-    this.connection
-      .prepare(
-        `DELETE FROM api_nonces
-          WHERE rowid IN (
-            SELECT rowid FROM api_nonces WHERE expires_at <= ? LIMIT 256
-          )`,
-      )
-      .run(now);
-    const result = this.connection
-      .prepare(
-        `INSERT INTO api_nonces(
-           client_id, key_version, nonce, request_timestamp_seconds, expires_at, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?)
-         ON CONFLICT(client_id, key_version, nonce) DO NOTHING`,
-      )
-      .run(
-        clientId,
-        client.keyVersion,
-        nonce,
-        requestTimestamp,
-        (requestTimestamp * 1000) + API_SIGNATURE_SKEW_MS + 1000,
-        now,
-      );
+    pruneNonces(this.connection).run(now);
+    const result = insertNonce(this.connection).run(
+      clientId,
+      expectedKeyVersion,
+      nonce,
+      requestTimestamp,
+      (requestTimestamp * 1000) + API_SIGNATURE_SKEW_MS + 1000,
+      now,
+    );
     return Number(result.changes) === 1 ? "accepted" : "replayed";
   }
 
@@ -728,6 +619,19 @@ export class IdentityTransaction extends IdentityReadTransaction {
     return appendAuditEvent(this.connection, input);
   }
 }
+
+const writeAuditContext = statementFor(`
+  INSERT INTO audit_event_context(
+    event_id, activity_id, source_address, user_agent, site_id, site_name,
+    context_json, context_fingerprint
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+`);
+const writeAuditEvent = statementFor(`
+  INSERT INTO audit_events(
+    event_id, occurred_at, actor_type, actor_id, action, outcome,
+    subject_type, subject_id, request_id, remote_address_hash, details_json
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`);
 
 /**
  * Appends one core audit entry inside an existing database transaction.
@@ -741,49 +645,43 @@ export function appendAuditEvent(
   validateAuditInput(input);
   const scope = currentAuditContext();
   const requestId = input.requestId ?? scope?.requestId ?? undefined;
-  const context = auditContextAvailable(connection) ? serializeAuditContext({
+  const context = serializeAuditContext({
     ...input.context,
     requestId: input.context?.requestId ?? requestId,
-  }) : null;
-  const detailsJson = serializeAuditDetails({ ...(input.details ?? {}), ...(context ? { context_fingerprint: context.fingerprint } : {}) });
+  });
+  const detailsJson = serializeAuditDetails({ ...input.details, context_fingerprint: context.fingerprint });
+  // All writable schemas require a context. Prepare it before inserting the event.
+  const insertContext = writeAuditContext(connection);
   const eventId = randomUUID();
-  const result = connection
-    .prepare(
-      `INSERT INTO audit_events(
-         event_id, occurred_at, actor_type, actor_id, action, outcome,
-         subject_type, subject_id, request_id, remote_address_hash,
-         details_json
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      eventId,
-      input.occurredAt,
-      input.actorType,
-      input.actorId ?? null,
-      input.action,
-      input.outcome,
-      input.subjectType ?? null,
-      input.subjectId ?? null,
-      requestId ?? null,
-      input.remoteAddressHash ?? null,
-      detailsJson,
-    );
+  const result = writeAuditEvent(connection).run(
+    eventId,
+    input.occurredAt,
+    input.actorType,
+    input.actorId ?? null,
+    input.action,
+    input.outcome,
+    input.subjectType ?? null,
+    input.subjectId ?? null,
+    requestId ?? null,
+    input.remoteAddressHash ?? null,
+    detailsJson,
+  );
   if (Number(result.changes) !== 1) throw new Error("audit event was not appended");
-  if (context) {
-    connection.prepare(`INSERT INTO audit_event_context(event_id, activity_id, source_address, user_agent, site_id, site_name, context_json, context_fingerprint)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(eventId, context.value.activity_id, context.value.source_address, context.value.user_agent,
-        context.value.site_id, context.value.site_name, context.json, context.fingerprint);
-    scope?.coreEventIds.push(eventId);
-  }
+  const { value } = context;
+  const inserted = insertContext.run(
+    eventId, value.activity_id, value.source_address, value.user_agent, value.site_id, value.site_name,
+    context.json, context.fingerprint,
+  );
+  if (Number(inserted.changes) !== 1) throw new Error("audit context was not appended");
+  scope?.coreEventIds.push(eventId);
   const sequence = Number(result.lastInsertRowid);
   return { sequence, eventId };
 }
 
-function authFailureDelay(failureCount: number): number {
-  const exponent = Math.max(0, failureCount - AUTH_FAILURE_THRESHOLD);
-  return failureCount >= AUTH_FAILURE_THRESHOLD
-    ? Math.min(AUTH_WINDOW_MS, 30_000 * 2 ** Math.min(exponent, 5))
-    : 0;
+function failureWindow(now: number, failureCount: number, windowStartedAt = now): AuthLimit {
+  const exponent = failureCount - AUTH_FAILURE_THRESHOLD;
+  const delay = exponent >= 0 ? Math.min(AUTH_WINDOW_MS, 30_000 * 2 ** Math.min(exponent, 5)) : 0;
+  return { failureCount, blockedUntil: now + delay, windowStartedAt };
 }
 
 function validateAuditInput(input: AuditInput): void {
@@ -809,30 +707,6 @@ function validateAuditInput(input: AuditInput): void {
   ) {
     throw new Error("audit remote address hash is invalid");
   }
-}
-
-function mapSession(row: {
-  session_id: string;
-  token_digest: string;
-  csrf_digest: string;
-  generation: bigint | number;
-  created_at: bigint | number;
-  last_seen_at: bigint | number;
-  idle_expires_at: bigint | number;
-  absolute_expires_at: bigint | number;
-  username: string;
-}): AdminSession {
-  return {
-    sessionId: row.session_id,
-    tokenDigest: row.token_digest,
-    csrfDigest: row.csrf_digest,
-    generation: Number(row.generation),
-    createdAt: Number(row.created_at),
-    lastSeenAt: Number(row.last_seen_at),
-    idleExpiresAt: Number(row.idle_expires_at),
-    absoluteExpiresAt: Number(row.absolute_expires_at),
-    username: row.username,
-  };
 }
 
 function serializeAuditDetails(details: Readonly<Record<string, unknown>>): string {

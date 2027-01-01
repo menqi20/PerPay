@@ -1,13 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { cn } from "cn";
 import {
   siteDisplayToPublic,
   type SiteCheckoutDisplay,
 } from "../../../../src/shared/checkout-display";
 import type { ResolvedCheckoutLocale } from "../../../../src/shared/checkout-i18n";
-import type { CheckoutInitial } from "../../../../src/shared/checkout-view";
 import { CheckoutApp } from "../../checkout/CheckoutApp";
 import {
+  buildStudioPreview,
   type CheckoutStudioIframeToParentMessage,
   type CheckoutStudioParentToIframeMessage,
   type CheckoutStudioPreviewPayload,
@@ -36,61 +36,6 @@ function clampEvenScale(rawRatio: number): number {
   const clamped = Math.max(0.2, Math.min(1, rawRatio));
   const percent = Math.floor((clamped * 100) / 2) * 2;
   return Math.max(20, Math.min(100, percent));
-}
-
-function buildInlineInitial(
-  payload: CheckoutStudioPreviewPayload,
-): CheckoutInitial {
-  const now = Date.now();
-  const { sample, orderState, display, locale, assetUrls } = payload;
-  const isUnpaid = orderState === "UNPAID";
-  const isConfirmed = orderState === "CONFIRMED";
-  const isDisputed = orderState === "DISPUTED";
-  const isClosed = orderState === "CLOSED";
-  const isExpired = orderState === "EXPIRED";
-
-  return {
-    previewMode: true,
-    resolvedLocale: locale,
-    systemName: display.name,
-    helpUrl: display.help_url,
-    showProductName: display.show_product_name,
-    serverTime: now,
-    apiUrl: "",
-    qrUrl: "/api/public/v1/checkouts/preview/qr.svg",
-    qrAvailable: isUnpaid,
-    alipayLaunchAvailable: isUnpaid,
-    initialError: null,
-    previewAssetUrls: {
-      logo: payload.logoPngBase64 ? `data:image/png;base64,${payload.logoPngBase64}` : null,
-      banner: assetUrls.banner,
-      background: assetUrls.background,
-      support_qr: assetUrls.support_qr,
-    },
-    checkout: {
-      display,
-      merchant_order_no: sample.merchantOrderNo,
-      requested_amount_cents: sample.requestedAmountCents,
-      currency: "CNY",
-      product_name: sample.productName,
-      return_url: sample.hasReturnUrl ? "https://merchant.example/return" : null,
-      payment_instructions: isUnpaid
-        ? { payable_amount_cents: sample.payableAmountCents, currency: "CNY" }
-        : null,
-      checkout: {
-        status: isClosed ? "CLOSED" : isExpired ? "EXPIRED" : "OPEN",
-        expires_at: new Date(now + (isExpired ? -60_000 : 298_000)).toISOString(),
-        closed_at: isClosed ? new Date(now - 30_000).toISOString() : null,
-      },
-      payment: {
-        status: isConfirmed ? "CONFIRMED" : isDisputed ? "DISPUTED" : "UNPAID",
-        basis: isConfirmed ? "INFERRED" : "NONE",
-        received_amount_cents:
-          isConfirmed || isDisputed ? sample.payableAmountCents : null,
-      },
-      refund: { status: "NONE" },
-    },
-  };
 }
 
 /**
@@ -139,7 +84,7 @@ export function CheckoutPreviewFrame({
 }) {
   const stageRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
-  const [iframeReady, setIframeReady] = useState(false);
+  const [ready, setReady] = useState<{ frame: Window } | null>(null);
   const [fitScale, setFitScale] = useState<number>(72);
 
   const payload = useMemo<CheckoutStudioPreviewPayload>(
@@ -165,20 +110,9 @@ export function CheckoutPreviewFrame({
     [display, fallbackBrandName, orderState, theme, locale, sample, assetUrls, activeTarget, interactiveHotspots],
   );
 
-  const payloadRef = useRef(payload);
-  payloadRef.current = payload;
-  const onSelectRef = useRef(onSelectTarget);
-  onSelectRef.current = onSelectTarget;
-  const onEditRef = useRef(onEditTarget);
-  onEditRef.current = onEditTarget;
-  const onScaleRef = useRef(onScaleChange);
-  onScaleRef.current = onScaleChange;
-  const onShortcutRef = useRef(onShortcut);
-  onShortcutRef.current = onShortcut;
-
-  useEffect(() => {
-    setIframeReady(false);
-  }, [fullscreen]);
+  const effectiveScale = zoomMode === "100" ? 100 : fitScale;
+  const reportScale = useEffectEvent(() => onScaleChange?.(effectiveScale));
+  useEffect(() => reportScale(), [effectiveScale]);
 
   useEffect(() => {
     if (IS_JSDOM) return;
@@ -194,9 +128,7 @@ export function CheckoutPreviewFrame({
       const availW = Math.max(160, rect.width - padX);
       const availH = Math.max(180, rect.height - padY);
       const ratio = Math.min(availW / target.width, availH / target.height, 1);
-      const next = clampEvenScale(ratio);
-      setFitScale(next);
-      onScaleRef.current?.(zoomMode === "100" ? 100 : next);
+      setFitScale(clampEvenScale(ratio));
     };
 
     measure();
@@ -204,52 +136,42 @@ export function CheckoutPreviewFrame({
     const observer = new ResizeObserver(measure);
     observer.observe(stage);
     return () => observer.disconnect();
-  }, [viewport, zoomMode, fullscreen]);
+  }, [viewport, fullscreen]);
 
-  useEffect(() => {
-    onScaleRef.current?.(zoomMode === "100" ? 100 : fitScale);
-  }, [zoomMode, fitScale]);
+  const receive = useEffectEvent((event: MessageEvent<unknown>) => {
+    if (event.origin !== window.location.origin) return;
+    const frame = iframeRef.current?.contentWindow;
+    if (!frame || event.source !== frame) return;
+    const msg = event.data as CheckoutStudioIframeToParentMessage | null;
+    if (!msg || typeof msg !== "object") return;
+    switch (msg.type) {
+      // A reload can reuse the same WindowProxy. Each ready event starts a fresh subscription.
+      case "perpay:studio-ready": setReady({ frame }); break;
+      case "perpay:studio-select": onSelectTarget?.(msg.target); break;
+      case "perpay:studio-edit": onEditTarget?.(msg.target); break;
+      case "perpay:studio-shortcut": onShortcut?.(msg.shortcut); break;
+    }
+  });
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (IS_JSDOM) return;
-    const handleMessage = (event: MessageEvent<unknown>) => {
-      if (event.origin !== window.location.origin) return;
-      const frameWin = iframeRef.current?.contentWindow;
-      if (!frameWin || event.source !== frameWin) return;
-      const msg = event.data as CheckoutStudioIframeToParentMessage | null;
-      if (!msg || typeof msg !== "object") return;
-      if (msg.type === "perpay:studio-ready") {
-        setIframeReady(true);
-        const updateMsg: CheckoutStudioParentToIframeMessage = {
-          type: "perpay:studio-update",
-          payload: payloadRef.current,
-        };
-        frameWin.postMessage(updateMsg, window.location.origin);
-      } else if (msg.type === "perpay:studio-select") {
-        onSelectRef.current?.(msg.target);
-      } else if (msg.type === "perpay:studio-edit") {
-        onEditRef.current?.(msg.target);
-      } else if (msg.type === "perpay:studio-shortcut") {
-        onShortcutRef.current?.(msg.shortcut);
-      }
-    };
-    window.addEventListener("message", handleMessage);
-    return () => window.removeEventListener("message", handleMessage);
+    window.addEventListener("message", receive);
+    return () => window.removeEventListener("message", receive);
   }, []);
 
   useEffect(() => {
-    if (IS_JSDOM || !iframeReady) return;
-    const win = iframeRef.current?.contentWindow;
-    if (!win) return;
-    const msg: CheckoutStudioParentToIframeMessage = {
-      type: "perpay:studio-update",
-      payload,
-    };
-    win.postMessage(msg, window.location.origin);
-  }, [iframeReady, payload]);
+    if (!ready || ready.frame !== iframeRef.current?.contentWindow) return;
+    const message: CheckoutStudioParentToIframeMessage = { type: "perpay:studio-update", payload };
+    ready.frame.postMessage(message, window.location.origin);
+  }, [ready, payload]);
 
   if (IS_JSDOM) {
-    const inlineInitial = buildInlineInitial(payload);
+    const inlineInitial = buildStudioPreview(
+      payload,
+      Date.now(),
+      "/api/public/v1/checkouts/preview/qr.svg",
+      payload.logoPngBase64 ? `data:image/png;base64,${payload.logoPngBase64}` : null,
+    );
     return (
       <div
         role="region"
@@ -276,8 +198,6 @@ export function CheckoutPreviewFrame({
       </div>
     );
   }
-
-  const effectiveScale = zoomMode === "100" ? 100 : fitScale;
 
   return (
     <div
@@ -320,17 +240,6 @@ export function CheckoutPreviewFrame({
             title="收银台 1:1 实时预览"
             data-checkout-preview-iframe
             className="block size-full flex-1 border-0 bg-background"
-            onLoad={() => {
-              const win = iframeRef.current?.contentWindow;
-              if (win) {
-                setIframeReady(true);
-                const msg: CheckoutStudioParentToIframeMessage = {
-                  type: "perpay:studio-update",
-                  payload: payloadRef.current,
-                };
-                win.postMessage(msg, window.location.origin);
-              }
-            }}
           />
         </div>
       </div>

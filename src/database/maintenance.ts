@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
 import { safeErrorCode } from "../audit/activity.ts";
-import { verifyAlipayAccountSecrets } from "../alipay-accounts/integrity.ts";
 import {
   constants as fsConstants,
   copyFileSync,
@@ -17,24 +16,26 @@ import { basename, dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 
-import { DATABASE_COMPATIBILITY } from "../version.ts";
-
 import { inspectFileLock } from "../infrastructure/storage/file-lock.ts";
+import { loadMasterKeyFromEnvOrFile } from "../infrastructure/storage/master-key.ts";
 import {
-  isFileSystemError,
-  loadMasterKeyFromEnvOrFile,
   removeSqliteArtifacts,
   sha256FileSync as sha256File,
   syncFile,
 } from "../infrastructure/storage/fs.ts";
 
-import { RuntimeSecretCipher, type EncryptedSecret } from "../settings/crypto.ts";
+import {
+  assertBackupMasterKey, inspectQuarantine, inspectRestoreImage, inspectRestoreSource,
+} from "../backup/inspection.ts";
+export { verifyBackupRestoreReadiness } from "../backup/inspection.ts";
 
 import {
   createVerifiedDatabaseBackup,
   assertDatabaseIntegrity,
 } from "./database.ts";
-import { openIntegrityDatabase } from "./connection.ts";
+import { assertChangedOnce } from "./statement.ts";
+import { openIntegrityDatabase, tableExists } from "./connection.ts";
+import { acquireLease, hasLiveLease, maintenanceLeaseToken, readLease, releaseLease } from "./lease.ts";
 import { inspectDatabaseStorage, readDatabaseStoragePages, type DatabaseStoragePages } from "./storage.ts";
 import { BACKUP_WRITE_RESERVE_BYTES, inspectStorageHeadroom, StorageCapacityError } from "../infrastructure/storage/capacity.ts";
 import {
@@ -54,23 +55,24 @@ import {
   hardenProcessFileCreation,
   hardenSqliteArtifacts,
 } from "../infrastructure/storage/permissions.ts";
+import {
+  artifactTimestamp, assertExpectedSha256, backupClock, compareCodeUnits, formatArtifactError, formatArtifactTimestamp,
+  inspectOrdinaryFile, pathEntryExists, sameFile, snapshotFile, sqliteSidecar,
+  LOCAL_BACKUP_NAME_PATTERN, MAXIMUM_ARTIFACT_ERROR_LENGTH, type FileIdentity,
+} from "../backup/files.ts";
 
 const DATABASE_NAME = "perpay.sqlite3";
 const BACKUP_NAME_PATTERN =
   /^perpay\.sqlite3\.pre-migration-v(0|[1-9]\d*)-to-v([1-9]\d*)\.sqlite3$/;
-const OPERATIONAL_BACKUP_NAME_PATTERN =
-  /^perpay\.sqlite3\.backup-((?:\d{4}|[+-]\d{6})-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}\.\d{3}Z)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.sqlite3$/u;
 const PRE_RESTORE_QUARANTINE_NAME_PATTERN =
   /^perpay\.sqlite3\.before-restore-((?:\d{4}|[+-]\d{6})-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}\.\d{3}Z)-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 const RESTORE_STAGING_NAME_PATTERN =
   /^\.perpay\.sqlite3\.restore-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.tmp$/u;
 const UNREADABLE_QUARANTINE_NAME_PATTERN = /^perpay-unreadable-before-restore-/u;
-const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
 const SQLITE_TIMEOUT_MILLISECONDS = 5_000;
 const BACKUP_PUBLICATION_LOCK_ANCHOR = ".perpay-source-publication";
 const RESTORE_CONFIRMATION_ARGUMENT = "--confirm-replace-current-database";
 const MAX_PRE_RESTORE_QUARANTINES = 4_096;
-const MAX_QUARANTINE_ERROR_LENGTH = 256;
 const CURRENT_SQLITE_SUFFIXES = ["", "-wal", "-shm", "-journal"] as const;
 
 class MaintenanceLeaseClaimedError extends Error {
@@ -211,13 +213,6 @@ export interface ClearStaleMaintenanceLockOptions {
   readonly now?: number | undefined;
 }
 
-interface FileIdentity {
-  readonly device: bigint;
-  readonly inode: bigint;
-  readonly size: bigint;
-  readonly modifiedAtNanoseconds: bigint;
-}
-
 interface CurrentSqliteArtifact {
   readonly suffix: typeof CURRENT_SQLITE_SUFFIXES[number];
   readonly identity: FileIdentity;
@@ -249,29 +244,27 @@ export function listMigrationBackups(dataDirectory: string): readonly MigrationB
 
 /** Reclaims unused pages in place after the application has stopped. */
 export function compactDatabase(options: CompactDatabaseOptions): CompactDatabaseResult {
-  return runStoppedDatabaseMaintenance(options, "compact-database");
-}
-
-function runStoppedDatabaseMaintenance(
-  options: CompactDatabaseOptions,
-  command: "compact-database",
-  operation?: (connection: DatabaseSync, dataDirectory: string, now: number, instanceId: string) => void,
-): CompactDatabaseResult {
   if (!options.confirmStoppedServices) throw new Error("database compaction requires confirmation that app and backup services are stopped");
   const now = inspectMaintenanceNow(options.now);
   const directory = inspectDataDirectory(options.dataDirectory, true);
   const target = join(directory, DATABASE_NAME);
   const identity = inspectOrdinaryFile(target, "application database", false);
-  const probe = new DatabaseSync(target, { readOnly: true, defensive: true, readBigInts: true, timeout: SQLITE_TIMEOUT_MILLISECONDS });
+  const probe = new DatabaseSync(target, {
+    readOnly: true, defensive: true, readBigInts: true, timeout: SQLITE_TIMEOUT_MILLISECONDS,
+  });
   let before: DatabaseStoragePages;
+  let instanceId: string;
   try {
+    probe.exec("BEGIN");
     if (hasLiveLease(probe, now)) throw new Error("application database is still owned; stop app and backup before compaction");
     before = readDatabaseStoragePages(probe, target);
-  } finally { probe.close(); }
-  const instanceId = assertBackupMasterKey(target, options.masterKey, true)!;
+    instanceId = assertBackupMasterKey(probe, options.masterKey, true)!;
+  } finally {
+    probe.close();
+  }
   const headroom = inspectStorageHeadroom(directory, BigInt(before.totalBytes) * 2n + BACKUP_WRITE_RESERVE_BYTES);
   if (!headroom.sufficient) throw new StorageCapacityError(headroom.availableBytes, headroom.requiredBytes);
-  const lock = acquireDatabaseMaintenanceLock(target, command, now);
+  const lock = acquireDatabaseMaintenanceLock(target, "compact-database", now);
   let claimed = false, retainLock = false;
   try {
     assertFilePathIdentity(target, identity, "application database", false, "compaction was being prepared");
@@ -289,7 +282,6 @@ function runStoppedDatabaseMaintenance(
         throw new Error("SQLite cannot place compaction temporary files in the data directory");
       }
       assertDatabaseIntegrity(database, "database failed integrity checks before compaction");
-      operation?.(database, directory, now, instanceId);
       database.exec("VACUUM");
       assertDatabaseIntegrity(database, "database failed integrity checks after compaction");
       deleteMaintenanceLease(database, lock.token);
@@ -327,7 +319,7 @@ export function listPreRestoreQuarantines(
   dataDirectory: string,
   now: number = Date.now(),
 ): readonly PreRestoreQuarantine[] {
-  const clock = inspectMaintenanceNow(now);
+  inspectMaintenanceNow(now);
   const directory = inspectDataDirectory(dataDirectory);
   const names = readdirSync(directory).filter((name) =>
     PRE_RESTORE_QUARANTINE_NAME_PATTERN.test(name),
@@ -339,7 +331,7 @@ export function listPreRestoreQuarantines(
   }
   return Object.freeze(
     names
-      .map((name) => inspectPreRestoreQuarantine(directory, name, clock))
+      .map((name) => inspectPreRestoreQuarantine(directory, name, "list"))
       .sort(comparePreRestoreQuarantinesNewestFirst),
   );
 }
@@ -372,15 +364,11 @@ export function deletePreRestoreQuarantine(
     now,
   );
   try {
-    const inspected = inspectDeletablePreRestoreQuarantine(
-      directory,
-      options.quarantineName,
-      now,
-    );
+    const inspected = inspectPreRestoreQuarantine(directory, options.quarantineName, "delete");
     if (inspected.sha256 !== options.expectedSha256) {
       throw new Error("restore quarantine SHA-256 does not match the expected value");
     }
-    unlinkPreRestoreQuarantine(directory, inspected, options.expectedSha256);
+    unlinkPreRestoreQuarantine(directory, inspected);
     return Object.freeze({ deleted: inspected });
   } finally {
     lock.release();
@@ -416,30 +404,27 @@ export function prunePreRestoreQuarantines(
     // Invalid quarantines are never part of count-based deletion.  Preserve
     // them for the exact name/digest cleanup path, and keep N independently
     // verified recovery points even when a newer invalid file exists.
-    const invalid = quarantines.filter((candidate) => candidate.status === "invalid");
-    const verified = quarantines.filter((candidate) => candidate.status === "verified");
-    const candidates = verified.slice(options.keepCount);
-    const kept = [...invalid, ...verified.slice(0, options.keepCount)]
-      .sort(comparePreRestoreQuarantinesNewestFirst);
-    // Preflight every deletion before unlinking the first file.  This keeps a
-    // race or unsafe artifact from producing a partially applied retention set.
-    const deletable = candidates.map((candidate) => {
+    const kept: PreRestoreQuarantine[] = [];
+    const deletable: PreRestoreQuarantine[] = [];
+    let remaining = options.keepCount;
+    // Verify the entire deletion set before removing the first file.
+    for (const candidate of quarantines) {
+      if (candidate.status === "invalid" || remaining > 0) {
+        kept.push(candidate);
+        if (candidate.status === "verified") remaining--;
+        continue;
+      }
       const expectedSha256 = candidate.sha256;
       if (expectedSha256 === null) {
         throw new Error(`restore quarantine ${candidate.name} cannot be verified for deletion`);
       }
-      const inspected = inspectDeletablePreRestoreQuarantine(directory, candidate.name, now);
+      const inspected = inspectPreRestoreQuarantine(directory, candidate.name, "delete");
       if (inspected.status !== "verified" || inspected.sha256 !== expectedSha256) {
         throw new Error("restore quarantine SHA-256 changed before retention deletion");
       }
-      return inspected;
-    });
-    for (const candidate of deletable) {
-      if (candidate.sha256 === null) {
-        throw new Error(`restore quarantine ${candidate.name} cannot be verified for deletion`);
-      }
-      unlinkPreRestoreQuarantine(directory, candidate, candidate.sha256);
+      deletable.push(inspected);
     }
+    for (const candidate of deletable) unlinkPreRestoreQuarantine(directory, candidate);
     return Object.freeze({
       kept: Object.freeze(kept),
       deleted: Object.freeze(deletable),
@@ -453,11 +438,7 @@ export function prunePreRestoreQuarantines(
 export async function createOperationalBackup(
   options: CreateOperationalBackupOptions,
 ): Promise<OperationalBackupResult> {
-  const now = options.now ?? Date.now();
-  const timestamp = new Date(now);
-  if (!Number.isSafeInteger(now) || now < 0 || Number.isNaN(timestamp.getTime())) {
-    throw new RangeError("maintenance clock is invalid");
-  }
+  const now = inspectMaintenanceNow(options.now);
   const sourceReadOnly = options.backupDirectory !== undefined;
   const directory = inspectDataDirectory(options.dataDirectory, sourceReadOnly);
   const backupDirectory = options.backupDirectory === undefined
@@ -478,7 +459,7 @@ export async function createOperationalBackup(
     const sourceIdentity = inspectOrdinaryFile(source, "application database", !sourceReadOnly);
     assertDatabaseMaintenanceIdle(source);
 
-    const name = `${DATABASE_NAME}.backup-${timestamp.toISOString().replaceAll(":", "-")}-${randomUUID()}.sqlite3`;
+    const name = `${DATABASE_NAME}.backup-${formatArtifactTimestamp(now)}-${randomUUID()}.sqlite3`;
     const target = resolve(backupDirectory, name);
     const staging = resolve(backupDirectory, `.creating-${randomUUID()}.tmp`);
     const database = new DatabaseSync(source, {
@@ -725,9 +706,7 @@ export function clearStaleMaintenanceLock(
     });
     try {
       if (tableExists(database, "app_lease")) {
-        const lease = database
-          .prepare("SELECT owner_token, expires_at FROM app_lease WHERE lease_key = 1")
-          .get() as { owner_token: string; expires_at: bigint | number } | undefined;
+        const lease = readLease(database);
         if (lease !== undefined) {
           const expectedMaintenanceToken = maintenanceLeaseToken(record.token);
           if (lease.owner_token === expectedMaintenanceToken) {
@@ -758,243 +737,127 @@ export function clearStaleMaintenanceLock(
 export function restoreMigrationBackup(
   options: RestoreMigrationBackupOptions,
 ): RestoreMigrationBackupResult {
-  if (!options.confirmReplaceCurrentDatabase) {
-    throw new Error(
-      "restoring replaces the active database; explicit replacement confirmation is required",
-    );
-  }
-  const now = options.now ?? Date.now();
-  const timestamp = new Date(now);
-  if (!Number.isSafeInteger(now) || now < 0 || Number.isNaN(timestamp.getTime())) {
-    throw new RangeError("maintenance clock is invalid");
-  }
-
-  const directory = inspectDataDirectory(options.dataDirectory);
-  const parsedName = parseMigrationBackupName(options.backupName);
-  if (parsedName === null || basename(options.backupName) !== options.backupName) {
-    throw new TypeError("migration backup name is invalid");
-  }
-  const source = resolve(directory, options.backupName);
-  const target = resolve(directory, DATABASE_NAME);
-  if (dirname(source) !== directory || source === target) {
-    throw new Error("migration backup escaped the data directory");
-  }
-  // Complete source preflight before claiming the live database. Historical
-  // migration backups may predate runtime_master_key_guard, so verify it only
-  // when present; current-state backups below require it unconditionally.
-  const preflightSourceIdentity = inspectOrdinaryFile(source, "migration backup");
-  assertSelfContainedSqlite(source, "migration backup");
-  const preflightSourceHash = sha256File(source);
-  const preflightSchemaVersion = inspectDatabase(source, now, true, "migration backup", {
-    allowRecoverableAdminAccess: true,
-  });
-  if (preflightSchemaVersion !== parsedName.fromVersion) {
-    throw new Error("migration backup schema does not match its filename");
-  }
-  const sourceInstanceId = assertBackupMasterKey(source, options.masterKey, false);
-
-  const lock = acquireDatabaseMaintenanceLock(
-    target,
-    `restore-migration-backup:${parsedName.name}`,
-    now,
-  );
-  let maintenanceLeaseClaimed = false;
-  let targetReplaced = false;
-  let replacementDurable = false;
-  let retainMaintenanceLock = false;
-  const transactionId = randomUUID();
-  const staging = join(directory, `.${DATABASE_NAME}.restore-${transactionId}.tmp`);
-  const quarantine = join(
-    directory,
-    `${DATABASE_NAME}.before-restore-${timestamp.toISOString().replaceAll(":", "-")}-${transactionId}`,
-  );
-  const quarantineStaging = `${quarantine}.staging`;
-
-  try {
-    const preQuiesceTargetIdentity = inspectOrdinaryFile(target, "application database");
-    maintenanceLeaseClaimed = claimAndQuiesceApplicationDatabase(target, now, lock.token);
-    const targetIdentity = assertFilePathIdentity(
-      target,
-      preQuiesceTargetIdentity,
-      "application database",
-      true,
-      "the database restore was being prepared",
-    );
-    assertSelfContainedSqlite(target, "application database");
-
-    const sourceIdentity = inspectOrdinaryFile(source, "migration backup");
-    if (
-      sourceIdentity.device !== preflightSourceIdentity.device ||
-      sourceIdentity.inode !== preflightSourceIdentity.inode ||
-      sourceIdentity.size !== preflightSourceIdentity.size ||
-      sourceIdentity.modifiedAtNanoseconds !== preflightSourceIdentity.modifiedAtNanoseconds
-    ) {
-      throw new Error("migration backup changed after source preflight");
-    }
-    assertSelfContainedSqlite(source, "migration backup");
-    const sourceHash = sha256File(source);
-    if (sourceHash !== preflightSourceHash) {
-      throw new Error("migration backup changed after source preflight");
-    }
-    const backupSchemaVersion = inspectDatabase(source, now, true, "migration backup", {
-      allowRecoverableAdminAccess: true,
-    });
-    if (backupSchemaVersion !== preflightSchemaVersion) {
-      throw new Error("migration backup changed after source preflight");
-    }
-    assertBackupMasterKey(source, options.masterKey, false);
-
-    assertFileIdentity(target, targetIdentity, "application database");
-    assertSelfContainedSqlite(target, "application database");
-    const targetHash = sha256File(target);
-
-    copyFileSync(source, staging, fsConstants.COPYFILE_EXCL);
-    hardenExistingPrivateFile(staging);
-    assertFileIdentity(source, sourceIdentity, "migration backup");
-    assertSelfContainedSqlite(source, "migration backup");
-    assertSelfContainedSqlite(staging, "restored database staging file");
-    if (sha256File(staging) !== sourceHash) {
-      throw new Error("restored database staging bytes differ from the selected backup");
-    }
-    const stagedSchemaVersion = inspectDatabase(staging, now, true, "migration backup", {
-      allowRecoverableAdminAccess: true,
-    });
-    if (stagedSchemaVersion !== backupSchemaVersion) {
-      throw new Error("restored database staging schema changed while copying");
-    }
-    assertBackupMasterKey(staging, options.masterKey, false);
-    revokeRestoredAdminSessions(staging, now, { allowRecoverableAdminAccess: true });
-    assertSelfContainedSqlite(staging, "restored database staging file");
-    syncFile(staging);
-
-    copyFileSync(target, quarantineStaging, fsConstants.COPYFILE_EXCL);
-    hardenExistingPrivateFile(quarantineStaging);
-    assertFileIdentity(target, targetIdentity, "application database");
-    inspectOrdinaryFile(quarantineStaging, "quarantined application database staging file");
-    if (sha256File(quarantineStaging) !== targetHash) {
-      throw new Error("quarantined application database bytes differ from the active database");
-    }
-    syncFile(quarantineStaging);
-    renameSync(quarantineStaging, quarantine);
-    inspectOrdinaryFile(quarantine, "quarantined application database");
-    syncDirectory(directory);
-
-    // The atomic rename replaces the active path after preserving a verified quarantine copy.
-    assertFileIdentity(target, targetIdentity, "application database");
-    assertSelfContainedSqlite(target, "application database");
-    renameSync(staging, target);
-    targetReplaced = true;
-    syncDirectory(directory);
-    replacementDurable = true;
-
-    return Object.freeze({
-      backupName: parsedName.name,
-      restoredSchemaVersion: backupSchemaVersion,
-      quarantinedDatabaseName: basename(quarantine),
-      sha256: preflightSourceHash,
-      instanceId: sourceInstanceId,
-    });
-  } catch (error) {
-    if (error instanceof MaintenanceLeaseClaimedError) {
-      maintenanceLeaseClaimed = true;
-    }
-    const cleanupErrors: unknown[] = [];
-    try {
-      removeSqliteArtifacts(staging);
-    } catch (cleanupError) {
-      cleanupErrors.push(cleanupError);
-    }
-    try {
-      removeSqliteArtifacts(quarantineStaging);
-    } catch (cleanupError) {
-      cleanupErrors.push(cleanupError);
-    }
-    if (!targetReplaced && maintenanceLeaseClaimed) {
-      try {
-        releaseMaintenanceLease(target, lock.token);
-      } catch (releaseError) {
-        retainMaintenanceLock = true;
-        cleanupErrors.push(releaseError);
-      }
-    }
-    if (targetReplaced && !replacementDurable) {
-      retainMaintenanceLock = true;
-    }
-    if (cleanupErrors.length > 0) {
-      throw new AggregateError([error, ...cleanupErrors], "database restore failed during cleanup");
-    }
-    throw error;
-  } finally {
-    if (!retainMaintenanceLock && (!targetReplaced || replacementDurable)) {
-      lock.release();
-    }
-  }
+  return restoreBackup({ kind: "migration", options });
 }
 
 /** Restores a current-state online backup. The application service must be stopped first. */
 export function restoreOperationalBackup(
   options: RestoreOperationalBackupOptions,
 ): RestoreOperationalBackupResult {
+  return restoreBackup({ kind: "operational", options });
+}
+
+type MigrationRestore = { kind: "migration"; options: RestoreMigrationBackupOptions };
+type OperationalRestore = { kind: "operational"; options: RestoreOperationalBackupOptions };
+
+function preflightRestore(request: MigrationRestore | OperationalRestore) {
+  const { options } = request;
   if (!options.confirmReplaceCurrentDatabase) {
     throw new Error(
       "restoring replaces the active database; explicit replacement confirmation is required",
     );
   }
-  if (!SHA256_PATTERN.test(options.expectedSha256)) {
-    throw new TypeError("expected backup SHA-256 must be 64 lowercase hexadecimal characters");
-  }
-  const now = options.now ?? Date.now();
-  const timestamp = new Date(now);
-  if (!Number.isSafeInteger(now) || now < 0 || Number.isNaN(timestamp.getTime())) {
-    throw new RangeError("maintenance clock is invalid");
-  }
-
-  // Do not chmod any current SQLite artifacts before probing and preserving
-  // them. The restore-specific checks below validate files without mutation.
-  const directory = inspectDataDirectory(options.dataDirectory, false, true);
-  const backupDirectory = options.backupDirectory === undefined
+  const operational = request.kind === "operational" ? request.options : null;
+  if (operational) assertExpectedSha256(operational.expectedSha256);
+  const now = inspectMaintenanceNow(options.now);
+  // Operational restores may need to isolate unreadable files. Do not chmod
+  // any current SQLite artifacts before probing and preserving them.
+  const directory = inspectDataDirectory(options.dataDirectory, false, operational !== null);
+  const backupDirectory = operational?.backupDirectory === undefined
     ? directory
-    : inspectBackupDirectory(options.backupDirectory);
-  if (
-    basename(options.backupName) !== options.backupName ||
-    !OPERATIONAL_BACKUP_NAME_PATTERN.test(options.backupName)
-  ) {
-    throw new TypeError("operational backup name is invalid");
+    : inspectBackupDirectory(operational.backupDirectory);
+  const label = operational ? "operational backup" : "migration backup";
+  const migration = operational ? null : parseMigrationBackupName(options.backupName);
+  if (basename(options.backupName) !== options.backupName ||
+      (operational ? !LOCAL_BACKUP_NAME_PATTERN.test(options.backupName) : !migration)) {
+    throw new TypeError(`${label} name is invalid`);
   }
   const source = resolve(backupDirectory, options.backupName);
   const target = resolve(directory, DATABASE_NAME);
   if (dirname(source) !== backupDirectory || source === target) {
-    throw new Error("operational backup escaped the backup directory");
+    throw new Error(operational
+      ? "operational backup escaped the backup directory"
+      : "migration backup escaped the data directory");
   }
-  // Complete source preflight before claiming either maintenance lock.  This
-  // keeps malformed/forged files from being reported as key failures and
-  // ensures digest, schema, and key checks all precede any replacement.
-  const preflightSourceIdentity = inspectOrdinaryFile(source, "operational backup");
-  assertSelfContainedSqlite(source, "operational backup");
-  const preflightSourceHash = sha256File(source);
-  if (preflightSourceHash !== options.expectedSha256) {
+
+  // All source checks precede both locks. Under the locks, check this same
+  // file and digest again before treating it as the source of the copy.
+  const identity = inspectOrdinaryFile(source, label);
+  assertSelfContainedSqlite(source, label);
+  const sha256 = sha256File(source);
+  if (operational && sha256 !== operational.expectedSha256) {
     throw new Error("operational backup SHA-256 does not match the expected value");
   }
-  const preflightSchemaVersion = inspectDatabase(source, now, true, "operational backup", {
-    allowRecoverableAdminAccess: true,
-  });
-  assertBackupMasterKey(source, options.masterKey, true);
+  const { schemaVersion, instanceId } = inspectRestoreSource(source, now, options.masterKey,
+    migration ? { version: migration.fromVersion, mismatch: "migration backup schema does not match its filename" } : undefined,
+  );
+  const command = operational ? "restore-backup" : "restore-migration-backup";
+  return {
+    source, target, directory, backupDirectory, now, operational, label, identity, sha256,
+    schemaVersion, instanceId, masterKey: options.masterKey, operation: `${command}:${options.backupName}`,
+  };
+}
 
-  const publicationLock = options.backupDirectory === undefined
+type RestorePlan = ReturnType<typeof preflightRestore>;
+
+function recheckRestoreSource(plan: RestorePlan): FileIdentity {
+  const { source, now, label, operational, schemaVersion } = plan;
+  const changed = `${label} changed after source preflight`;
+  const identity = inspectOrdinaryFile(source, label);
+  if (!sameFile(identity, plan.identity)) throw new Error(changed);
+  assertSelfContainedSqlite(source, label);
+  const sha256 = sha256File(source);
+  if (operational) {
+    if (sha256 !== operational.expectedSha256) {
+      throw new Error("operational backup SHA-256 does not match the expected value");
+    }
+    if (inspectRestoreImage(source, now, label) !== schemaVersion || sha256 !== plan.sha256) throw new Error(changed);
+  } else {
+    if (sha256 !== plan.sha256) throw new Error(changed);
+    inspectRestoreSource(source, now, plan.masterKey, { version: schemaVersion, mismatch: changed });
+  }
+  return identity;
+}
+
+function stageRestore(plan: RestorePlan, sourceIdentity: FileIdentity, staging: string): void {
+  const { source, label, schemaVersion, now } = plan;
+  copyFileSync(source, staging, fsConstants.COPYFILE_EXCL);
+  hardenExistingPrivateFile(staging);
+  assertFileIdentity(source, sourceIdentity, label);
+  assertSelfContainedSqlite(source, label);
+  assertSelfContainedSqlite(staging, "restored database staging file");
+  if (sha256File(staging) !== plan.sha256) {
+    throw new Error("restored database staging bytes differ from the selected backup");
+  }
+  const mismatch = "restored database staging schema changed while copying";
+  if (!plan.operational) {
+    inspectRestoreSource(staging, now, plan.masterKey, { version: schemaVersion, mismatch });
+  } else if (inspectRestoreImage(staging, now, "restored database staging file") !== schemaVersion) {
+    throw new Error(mismatch);
+  }
+  resetRestoredAccess(staging, now);
+  assertSelfContainedSqlite(staging, "restored database staging file");
+  syncFile(staging);
+}
+
+function restoreBackup(request: MigrationRestore): RestoreMigrationBackupResult;
+function restoreBackup(request: OperationalRestore): RestoreOperationalBackupResult;
+function restoreBackup(
+  request: MigrationRestore | OperationalRestore,
+): RestoreMigrationBackupResult | RestoreOperationalBackupResult {
+  const plan = preflightRestore(request);
+  const { now, directory, target, operational, operation } = plan;
+  const transactionId = randomUUID();
+  const staging = join(directory, `.${DATABASE_NAME}.restore-${transactionId}.tmp`);
+  const quarantine = join(directory, `${DATABASE_NAME}.before-restore-${formatArtifactTimestamp(now)}-${transactionId}`);
+  const quarantineStaging = `${quarantine}.staging`;
+
+  const publicationLock = operational?.backupDirectory === undefined
     ? null
-    : acquireDatabaseMaintenanceLock(
-      join(backupDirectory, BACKUP_PUBLICATION_LOCK_ANCHOR),
-      `restore-backup:${options.backupName}`,
-      now,
-    );
-
+    : acquireDatabaseMaintenanceLock(publicationLockAnchor(plan.backupDirectory), operation, now);
   let lock: ReturnType<typeof acquireDatabaseMaintenanceLock>;
   try {
-    lock = acquireDatabaseMaintenanceLock(
-      target,
-      `restore-backup:${options.backupName}`,
-      now,
-    );
+    lock = acquireDatabaseMaintenanceLock(target, operation, now);
   } catch (error) {
     try {
       publicationLock?.release();
@@ -1006,102 +869,64 @@ export function restoreOperationalBackup(
     }
     throw error;
   }
-  let maintenanceLeaseClaimed = false;
-  let targetPublished = false;
-  let replacementDurable = false;
-  let retainMaintenanceLock = false;
+  // Before replacement a claimed lease can be released on the original file.
+  // Once a move starts or the target is published, keep the maintenance lock
+  // until the new directory entries are durable and isolation is complete.
+  let recovery: "release" | "release-lease" | "retain" = "release";
+  function checkFreshTarget() {
+    try {
+      assertSelfContainedSqlite(target, "fresh restore target");
+    } catch (error) {
+      // Never let a later application pair a new database with orphaned sidecars.
+      recovery = "retain";
+      throw error;
+    }
+  }
   let restoreFailure: unknown;
-  const transactionId = randomUUID();
-  const staging = join(directory, `.${DATABASE_NAME}.restore-${transactionId}.tmp`);
-  const quarantine = join(
-    directory,
-    `${DATABASE_NAME}.before-restore-${timestamp.toISOString().replaceAll(":", "-")}-${transactionId}`,
-  );
-  const quarantineStaging = `${quarantine}.staging`;
   let quarantinedDatabaseName: string | null = null;
   let targetIdentity: FileIdentity | null = null;
   let unreadableArtifacts: readonly CurrentSqliteArtifact[] | null = null;
 
   try {
-    if (pathEntryExists(target)) {
+    if (!operational) {
+      // A migration rollback always replaces an existing, readable database.
+      targetIdentity = inspectOrdinaryFile(target, "application database");
+    } else if (pathEntryExists(target)) {
       const inspected = inspectCurrentSqliteForRestore(target, now);
       if (inspected.unreadable) {
-        if (!options.quarantineUnreadableCurrent) {
+        if (!operational.quarantineUnreadableCurrent) {
           throw new Error("application database is unreadable; explicit isolation is required after stopping all writers");
         }
         unreadableArtifacts = inspected.artifacts;
       } else {
-        const preQuiesceTargetIdentity = inspected.artifacts[0]!.identity;
-        maintenanceLeaseClaimed = claimAndQuiesceApplicationDatabase(target, now, lock.token);
-        targetIdentity = assertFilePathIdentity(
-          target,
-          preQuiesceTargetIdentity,
-          "application database",
-          true,
-          "the database restore was being prepared",
-        );
-        assertSelfContainedSqlite(target, "application database");
+        targetIdentity = inspected.artifacts[0]!.identity;
       }
     } else {
-      try {
-        assertSelfContainedSqlite(target, "fresh restore target");
-      } catch (error) {
-        // Do not release the lock while orphaned SQLite state remains beside a
-        // missing main file: a subsequent application start could pair the new
-        // database with that unrelated WAL/SHM/journal.  Leave the exact lock
-        // and sidecars for an operator to inspect and clear explicitly.
-        retainMaintenanceLock = true;
-        throw error;
-      }
+      checkFreshTarget();
+    }
+    if (targetIdentity) {
+      if (claimAndQuiesceApplicationDatabase(target, now, lock.token)) recovery = "release-lease";
+      targetIdentity = assertFilePathIdentity(
+        target, targetIdentity, "application database", true, "the database restore was being prepared",
+      );
+      assertSelfContainedSqlite(target, "application database");
     }
 
-    const sourceIdentity = inspectOrdinaryFile(source, "operational backup");
-    if (
-      sourceIdentity.device !== preflightSourceIdentity.device ||
-      sourceIdentity.inode !== preflightSourceIdentity.inode ||
-      sourceIdentity.size !== preflightSourceIdentity.size ||
-      sourceIdentity.modifiedAtNanoseconds !== preflightSourceIdentity.modifiedAtNanoseconds
-    ) {
-      throw new Error("operational backup changed after source preflight");
-    }
-    assertSelfContainedSqlite(source, "operational backup");
-    const sourceHash = sha256File(source);
-    if (sourceHash !== options.expectedSha256) {
-      throw new Error("operational backup SHA-256 does not match the expected value");
-    }
-    const backupSchemaVersion = inspectDatabase(source, now, true, "operational backup", {
-      allowRecoverableAdminAccess: true,
-    });
-    if (backupSchemaVersion !== preflightSchemaVersion || sourceHash !== preflightSourceHash) {
-      throw new Error("operational backup changed after source preflight");
-    }
-
-    copyFileSync(source, staging, fsConstants.COPYFILE_EXCL);
-    hardenExistingPrivateFile(staging);
-    assertFileIdentity(source, sourceIdentity, "operational backup");
-    assertSelfContainedSqlite(source, "operational backup");
-    assertSelfContainedSqlite(staging, "restored database staging file");
-    if (sha256File(staging) !== options.expectedSha256) {
-      throw new Error("restored database staging bytes differ from the selected backup");
-    }
-    const stagedSchemaVersion = inspectDatabase(
-      staging,
-      now,
-      true,
-      "restored database staging file",
-      { allowRecoverableAdminAccess: true },
-    );
-    if (stagedSchemaVersion !== backupSchemaVersion) {
-      throw new Error("restored database staging schema changed while copying");
-    }
-    revokeRestoredAdminSessions(staging, now, { allowRecoverableAdminAccess: true });
-    assertSelfContainedSqlite(staging, "restored database staging file");
-    syncFile(staging);
-
-    if (targetIdentity !== null && options.preserveCurrentDatabase !== false) {
+    const sourceIdentity = recheckRestoreSource(plan);
+    let targetHash: string | undefined;
+    if (!operational && targetIdentity) {
+      // Migration rollback also guards the original bytes across staging.
       assertFileIdentity(target, targetIdentity, "application database");
-      const targetHash = sha256File(target);
+      assertSelfContainedSqlite(target, "application database");
+      targetHash = sha256File(target);
+    }
+    stageRestore(plan, sourceIdentity, staging);
 
+    if (targetIdentity && operational?.preserveCurrentDatabase !== false) {
+      if (targetHash === undefined) {
+        assertFileIdentity(target, targetIdentity, "application database");
+        targetHash = sha256File(target);
+      }
       copyFileSync(target, quarantineStaging, fsConstants.COPYFILE_EXCL);
       hardenExistingPrivateFile(quarantineStaging);
       assertFileIdentity(target, targetIdentity, "application database");
@@ -1116,102 +941,78 @@ export function restoreOperationalBackup(
       quarantinedDatabaseName = basename(quarantine);
     }
 
-    // Notify state writers once, immediately before the first destructive
-    // target syscall (unreadable move, atomic rename, or fresh hard-link), so
-    // non-destructive preflight/directory checks never pollute backup state.
-    let notifiedBeforePublish = false;
-    const notifyBeforePublish = () => {
-      if (notifiedBeforePublish) return;
-      notifiedBeforePublish = true;
-      options.onBeforePublish?.();
-    };
-
+    // Publish state once, immediately before the first destructive syscall.
     if (unreadableArtifacts !== null) {
       assertCurrentSqliteArtifacts(target, unreadableArtifacts);
       const unreadableDirectory = createRestoreDirectory(
         directory,
-        `perpay-unreadable-before-restore-${timestamp.toISOString().replaceAll(":", "-")}-${transactionId}`,
+        `perpay-unreadable-before-restore-${formatArtifactTimestamp(now)}-${transactionId}`,
       );
       try {
         assertCurrentSqliteArtifacts(target, unreadableArtifacts);
-        notifyBeforePublish();
+        operational?.onBeforePublish?.();
       } catch (error) {
         rmSync(unreadableDirectory.path, { recursive: true, force: true });
         throw error;
       }
       // A multi-file move cannot be atomic. Persist the existing maintenance
       // barrier throughout every partial state; never undo a completed move.
-      retainMaintenanceLock = true;
+      recovery = "retain";
       moveUnreadableSqliteArtifacts(target, unreadableArtifacts, unreadableDirectory);
       quarantinedDatabaseName = basename(unreadableDirectory.path);
+      checkFreshTarget();
+    } else {
+      if (targetIdentity) {
+        assertFileIdentity(target, targetIdentity, "application database");
+        assertSelfContainedSqlite(target, "application database");
+      } else {
+        checkFreshTarget();
+      }
+      operational?.onBeforePublish?.();
     }
 
-    if (targetIdentity !== null) {
-      assertFileIdentity(target, targetIdentity, "application database");
-      assertSelfContainedSqlite(target, "application database");
-      notifyBeforePublish();
-      // Replacing an existing path is atomic; its verified safety copy is durable first.
-      renameSync(staging, target);
-      targetPublished = true;
-      syncDirectory(directory);
-    } else {
-      // link() provides atomic no-replace publication on the data volume. It
-      // cannot silently overwrite a database created after the initial check.
-      try {
-        assertSelfContainedSqlite(target, "fresh restore target");
-      } catch (error) {
-        retainMaintenanceLock = true;
-        throw error;
-      }
-      notifyBeforePublish();
-      linkSync(staging, target);
-      targetPublished = true;
-      syncDirectory(directory);
+    // Never replace a database created after an empty target was checked.
+    if (targetIdentity) renameSync(staging, target);
+    else linkSync(staging, target);
+    recovery = "retain";
+    syncDirectory(directory);
+    if (!targetIdentity) {
       rmSync(staging);
       syncDirectory(directory);
     }
-    replacementDurable = true;
-    if (unreadableArtifacts !== null) {
-      assertSelfContainedSqlite(target, "restored application database");
-      retainMaintenanceLock = false;
-    }
+    if (unreadableArtifacts) assertSelfContainedSqlite(target, "restored application database");
+    recovery = "release";
 
-    return Object.freeze({
-      backupName: options.backupName,
-      restoredSchemaVersion: backupSchemaVersion,
-      sha256: options.expectedSha256,
-      quarantinedDatabaseName,
-    });
+    const backupName = request.options.backupName;
+    const { schemaVersion: restoredSchemaVersion, sha256 } = plan;
+    if (!operational) {
+      return Object.freeze({
+        backupName, restoredSchemaVersion, quarantinedDatabaseName: basename(quarantine),
+        sha256, instanceId: plan.instanceId,
+      });
+    }
+    return Object.freeze({ backupName, restoredSchemaVersion, sha256, quarantinedDatabaseName });
   } catch (error) {
-    if (error instanceof MaintenanceLeaseClaimedError) {
-      maintenanceLeaseClaimed = true;
-    }
     const cleanupErrors: unknown[] = [];
-    try {
-      removeSqliteArtifacts(staging);
-    } catch (cleanupError) {
-      cleanupErrors.push(cleanupError);
+    for (const path of [staging, quarantineStaging]) {
+      try {
+        removeSqliteArtifacts(path);
+      } catch (cleanupError) {
+        cleanupErrors.push(cleanupError);
+      }
     }
-    try {
-      removeSqliteArtifacts(quarantineStaging);
-    } catch (cleanupError) {
-      cleanupErrors.push(cleanupError);
-    }
-    if (!targetPublished && maintenanceLeaseClaimed) {
+    if (recovery === "release-lease" || (recovery === "release" && error instanceof MaintenanceLeaseClaimedError)) {
       try {
         releaseMaintenanceLease(target, lock.token);
       } catch (releaseError) {
-        retainMaintenanceLock = true;
+        recovery = "retain";
         cleanupErrors.push(releaseError);
       }
-    }
-    if (targetPublished && !replacementDurable) {
-      retainMaintenanceLock = true;
     }
     restoreFailure = cleanupErrors.length > 0
       ? new AggregateError([error, ...cleanupErrors], "database restore failed during cleanup")
       : error;
-    if (unreadableArtifacts !== null && retainMaintenanceLock) {
+    if (unreadableArtifacts !== null && recovery === "retain") {
       restoreFailure = new Error(
         "unreadable database isolation or publication failed; preserve original files, quarantine directory, and maintenance lock before recovery",
         { cause: restoreFailure },
@@ -1220,10 +1021,11 @@ export function restoreOperationalBackup(
     throw restoreFailure;
   } finally {
     const releaseErrors: unknown[] = [];
-    if (!retainMaintenanceLock && (!targetPublished || replacementDurable)) {
+    if (recovery !== "retain") {
       try {
         lock.release();
       } catch (error) {
+        if (!operational) throw error;
         releaseErrors.push(error);
       }
     }
@@ -1328,13 +1130,11 @@ function inspectCurrentSqliteArtifact(path: string): FileIdentity {
   if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1n) {
     throw new Error("application database and sidecars must be ordinary files with one link");
   }
-  return { device: stat.dev, inode: stat.ino, size: stat.size, modifiedAtNanoseconds: stat.mtimeNs };
+  return snapshotFile(stat);
 }
 
 function assertCurrentSqliteIdentity(path: string, expected: FileIdentity): void {
-  const actual = inspectCurrentSqliteArtifact(path);
-  if (actual.device !== expected.device || actual.inode !== expected.inode ||
-    actual.size !== expected.size || actual.modifiedAtNanoseconds !== expected.modifiedAtNanoseconds) {
+  if (!sameFile(inspectCurrentSqliteArtifact(path), expected)) {
     throw new Error("application database or sidecar identity changed during restore");
   }
 }
@@ -1423,17 +1223,23 @@ function moveUnreadableSqliteArtifacts(
 function inspectPreRestoreQuarantine(
   directory: string,
   name: string,
-  now: number,
+  purpose: "list" | "delete",
 ): PreRestoreQuarantine {
   const parsed = PRE_RESTORE_QUARANTINE_NAME_PATTERN.exec(name);
   if (parsed === null || parsed[1] === undefined || basename(name) !== name) {
     throw new TypeError("restore quarantine name is invalid");
   }
-  parseFilenameTimestamp(parsed[1]);
+  if (purpose === "list") parseFilenameTimestamp(parsed[1]);
   const path = resolve(directory, name);
   if (dirname(path) !== directory) {
     throw new Error("restore quarantine escaped the data directory");
   }
+
+  const checkedDigest = (expected: FileIdentity) => {
+    const digest = sha256File(path);
+    assertFileIdentity(path, expected, "restore quarantine");
+    return digest;
+  };
 
   let identity: FileIdentity | null = null;
   let sizeBytes: number | null = null;
@@ -1447,102 +1253,43 @@ function inspectPreRestoreQuarantine(
     if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 1) {
       throw new Error("restore quarantine size is outside the safe integer range");
     }
-    const modifiedAtMilliseconds = Number(identity.modifiedAtNanoseconds / 1_000_000n);
-    const modifiedDate = new Date(modifiedAtMilliseconds);
-    if (!Number.isSafeInteger(modifiedAtMilliseconds) || Number.isNaN(modifiedDate.getTime())) {
+    const milliseconds = Number(identity.modifiedAtNanoseconds / 1_000_000n);
+    const modifiedDate = new Date(milliseconds);
+    if (!Number.isSafeInteger(milliseconds) || Number.isNaN(modifiedDate.getTime())) {
       throw new Error("restore quarantine modification time is invalid");
     }
     modifiedAt = modifiedDate.toISOString();
     assertSelfContainedSqlite(path, "restore quarantine");
-    sha256 = sha256File(path);
-    assertFileIdentity(path, identity, "restore quarantine");
-    schemaVersion = inspectDatabase(path, now, false, "restore quarantine");
-    return Object.freeze({
-      name,
-      status: "verified",
-      schemaVersion,
-      sizeBytes,
-      modifiedAt,
-      sha256,
-      error: null,
-    });
+    sha256 = checkedDigest(identity);
+    schemaVersion = inspectQuarantine(path);
   } catch (error) {
-    errors.push(formatQuarantineError(error));
-  }
-
-  // A corrupt SQLite payload is still safely removable when it is an ordinary
-  // one-link file and its digest can be recorded.  Best-effort metadata keeps
-  // the cleanup command usable without weakening its deletion preflight.
-  if (identity !== null) {
-    try {
-      sha256 = sha256File(path);
-      assertFileIdentity(path, identity, "restore quarantine");
-    } catch (error) {
-      errors.push(formatQuarantineError(error));
-      sha256 = null;
+    // Exact cleanup may delete a damaged payload, never an unverified file.
+    // Listing is best effort and does not authorize a subsequent unlink.
+    if (purpose === "delete" && sha256 === null) throw error;
+    errors.push(formatArtifactError(error));
+    if (purpose === "list" && identity) {
+      try {
+        sha256 = checkedDigest(identity);
+      } catch (digestError) {
+        errors.push(formatArtifactError(digestError));
+        sha256 = null;
+      }
     }
   }
   return Object.freeze({
     name,
-    status: "invalid",
+    status: errors.length === 0 ? "verified" : "invalid",
     schemaVersion,
     sizeBytes,
     modifiedAt,
     sha256,
-    error: errors.join("; ").slice(0, MAX_QUARANTINE_ERROR_LENGTH),
-  });
-}
-
-function inspectDeletablePreRestoreQuarantine(
-  directory: string,
-  name: string,
-  now: number,
-): PreRestoreQuarantine {
-  const parsed = PRE_RESTORE_QUARANTINE_NAME_PATTERN.exec(name);
-  if (parsed === null || parsed[1] === undefined || basename(name) !== name) {
-    throw new TypeError("restore quarantine name is invalid");
-  }
-  const path = resolve(directory, name);
-  if (dirname(path) !== directory) {
-    throw new Error("restore quarantine escaped the data directory");
-  }
-  const identity = inspectOrdinaryFile(path, "restore quarantine");
-  const sizeBytes = Number(identity.size);
-  if (!Number.isSafeInteger(sizeBytes) || sizeBytes < 1) {
-    throw new Error("restore quarantine size is outside the safe integer range");
-  }
-  const modifiedAtMilliseconds = Number(identity.modifiedAtNanoseconds / 1_000_000n);
-  const modifiedDate = new Date(modifiedAtMilliseconds);
-  if (!Number.isSafeInteger(modifiedAtMilliseconds) || Number.isNaN(modifiedDate.getTime())) {
-    throw new Error("restore quarantine modification time is invalid");
-  }
-  assertSelfContainedSqlite(path, "restore quarantine");
-  const sha256 = sha256File(path);
-  assertFileIdentity(path, identity, "restore quarantine");
-  let schemaVersion: number | null = null;
-  let status: "verified" | "invalid" = "verified";
-  let error: string | null = null;
-  try {
-    schemaVersion = inspectDatabase(path, now, false, "restore quarantine");
-  } catch (inspectionError) {
-    status = "invalid";
-    error = formatQuarantineError(inspectionError);
-  }
-  return Object.freeze({
-    name,
-    status,
-    schemaVersion,
-    sizeBytes,
-    modifiedAt: modifiedDate.toISOString(),
-    sha256,
-    error,
+    error: errors.length === 0 ? null : errors.join("; ").slice(0, MAXIMUM_ARTIFACT_ERROR_LENGTH),
   });
 }
 
 function unlinkPreRestoreQuarantine(
   directory: string,
   quarantine: PreRestoreQuarantine,
-  expectedSha256: string,
 ): void {
   const path = resolve(directory, quarantine.name);
   if (dirname(path) !== directory) {
@@ -1550,7 +1297,7 @@ function unlinkPreRestoreQuarantine(
   }
   const identity = inspectOrdinaryFile(path, "restore quarantine");
   assertSelfContainedSqlite(path, "restore quarantine");
-  if (sha256File(path) !== expectedSha256) {
+  if (quarantine.sha256 === null || sha256File(path) !== quarantine.sha256) {
     throw new Error("restore quarantine SHA-256 changed before deletion");
   }
   assertFileIdentity(path, identity, "restore quarantine");
@@ -1572,45 +1319,19 @@ function comparePreRestoreQuarantinesNewestFirst(
     compareCodeUnits(right.name, left.name);
 }
 
-function formatQuarantineError(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  return message.replace(/\s+/gu, " ").slice(0, MAX_QUARANTINE_ERROR_LENGTH);
-}
-
 function parseFilenameTimestamp(value: string): number {
-  const iso = value.replace(
-    /T(\d{2})-(\d{2})-(\d{2})\.(\d{3})Z$/u,
-    "T$1:$2:$3.$4Z",
-  );
-  const timestamp = Date.parse(iso);
+  const timestamp = artifactTimestamp(value);
   if (!Number.isSafeInteger(timestamp) || timestamp < 0) {
     throw new Error("backup artifact timestamp is invalid");
   }
-  if (new Date(timestamp).toISOString().replaceAll(":", "-") !== value) {
+  if (formatArtifactTimestamp(timestamp) !== value) {
     throw new Error("backup artifact timestamp is not canonical");
   }
   return timestamp;
 }
 
-function compareCodeUnits(left: string, right: string): number {
-  if (left < right) return -1;
-  if (left > right) return 1;
-  return 0;
-}
-
 function inspectMaintenanceNow(input: number | undefined): number {
-  const now = input ?? Date.now();
-  const timestamp = new Date(now);
-  if (!Number.isSafeInteger(now) || now < 0 || Number.isNaN(timestamp.getTime())) {
-    throw new RangeError("maintenance clock is invalid");
-  }
-  return now;
-}
-
-function assertExpectedSha256(value: string): void {
-  if (!SHA256_PATTERN.test(value)) {
-    throw new TypeError("expected backup SHA-256 must be 64 lowercase hexadecimal characters");
-  }
+  return backupClock(input ?? Date.now(), "maintenance");
 }
 
 function inspectDataDirectory(input: string, readOnly = false, preserveCurrentEvidence = false): string {
@@ -1668,28 +1389,8 @@ function inspectBackupDirectory(input: string, harden = true): string {
   return directory;
 }
 
-function inspectOrdinaryFile(path: string, label: string, harden = true): FileIdentity {
-  const stat = lstatSync(path, { bigint: true });
-  if (stat.isSymbolicLink() || !stat.isFile() || stat.size < 1n || stat.nlink !== 1n) {
-    throw new Error(`${label} must be a non-empty ordinary file with one link`);
-  }
-  if (harden) hardenExistingPrivateFile(path);
-  return Object.freeze({
-    device: stat.dev,
-    inode: stat.ino,
-    size: stat.size,
-    modifiedAtNanoseconds: stat.mtimeNs,
-  });
-}
-
 function assertFileIdentity(path: string, expected: FileIdentity, label: string): void {
-  const actual = inspectOrdinaryFile(path, label);
-  if (
-    actual.device !== expected.device ||
-    actual.inode !== expected.inode ||
-    actual.size !== expected.size ||
-    actual.modifiedAtNanoseconds !== expected.modifiedAtNanoseconds
-  ) {
+  if (!sameFile(inspectOrdinaryFile(path, label), expected)) {
     throw new Error(`${label} changed while it was being copied`);
   }
 }
@@ -1722,12 +1423,20 @@ function assertNoUnpublishedRestoreEvidence(directory: string): void {
   }
 }
 
-/**
- * Invalidates active admin sessions captured in a backup before publication so
- * CLI/offline restores can never revive sessions logged out after the backup.
- * Avoids mutating staging bytes when the backup contains no active sessions.
- */
-function hasUnrevokedAdminSessions(path: string): boolean {
+function hasUnrevokedCredentials(database: DatabaseSync): boolean {
+  return ["admin_api_tokens", "admin_sessions"].some(table =>
+    tableExists(database, table) &&
+    database.prepare(`SELECT 1 FROM ${table} WHERE revoked_at IS NULL LIMIT 1`).get() !== undefined
+  );
+}
+
+// Even a backup taken before the first API key can reuse later event positions.
+// Keep the transformation deterministic for interrupted publication verification.
+function hasNativeCursorScope(db: DatabaseSync): boolean {
+  return tableExists(db, "native_event_log");
+}
+
+function needsRestoreReset(path: string, sessionsOnly = false): boolean {
   const probe = new DatabaseSync(path, {
     readOnly: true,
     timeout: SQLITE_TIMEOUT_MILLISECONDS,
@@ -1735,22 +1444,14 @@ function hasUnrevokedAdminSessions(path: string): boolean {
     defensive: true,
   });
   try {
-    if (!tableExists(probe, "admin_sessions")) return false;
-    const row = probe
-      .prepare("SELECT 1 AS present FROM admin_sessions WHERE revoked_at IS NULL LIMIT 1")
-      .get() as { present: number | bigint } | undefined;
-    return row !== undefined && Number(row.present) === 1;
+    return (!sessionsOnly && hasNativeCursorScope(probe)) || hasUnrevokedCredentials(probe);
   } finally {
     probe.close();
   }
 }
 
-function revokeRestoredAdminSessions(
-  stagingPath: string,
-  now: number,
-  options: { readonly allowRecoverableAdminAccess?: boolean | undefined } = {},
-): boolean {
-  if (!hasUnrevokedAdminSessions(stagingPath)) return false;
+function resetRestoredAccess(stagingPath: string, now: number): void {
+  if (!needsRestoreReset(stagingPath)) return;
 
   const writable = new DatabaseSync(stagingPath, {
     enableForeignKeyConstraints: true,
@@ -1769,24 +1470,31 @@ function revokeRestoredAdminSessions(
     }
     writable.exec("BEGIN IMMEDIATE");
     try {
-      const revoked = writable
-        .prepare(
-          `UPDATE admin_sessions
-              SET revoked_at = CASE WHEN created_at > ? THEN created_at ELSE ? END,
-                  revoke_reason = 'backup_restore'
-            WHERE revoked_at IS NULL`,
-        )
-        .run(now, now);
-      if (Number(revoked.changes) > 0 && tableExists(writable, "admin_identity")) {
-        writable
-          .prepare(
-            `UPDATE admin_identity
-                SET session_generation = session_generation + 1,
-                    updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END
-              WHERE singleton_key = 1`,
-          )
-          .run(now, now);
+      if (hasNativeCursorScope(writable)) {
+        const previous = writable.prepare("SELECT value FROM system_metadata WHERE key='native_cursor_generation'").get();
+        if (typeof previous?.value !== "string") throw new Error("invalid native cursor generation");
+        const generation = createHash("sha256").update(`restore\n${previous.value}\n${now}`).digest("hex").slice(0, 32);
+        const rotated = writable.prepare(
+          "UPDATE system_metadata SET value=?,updated_at=? WHERE key='native_cursor_generation'",
+        ).run(generation, new Date(now).toISOString());
+        assertChangedOnce(rotated.changes, "restore cursor generation");
       }
+      if (tableExists(writable, "admin_api_tokens")) {
+        writable.prepare("UPDATE admin_api_tokens SET revoked_at=max(created_at,?) WHERE revoked_at IS NULL").run(now);
+      }
+      const revoked = writable.prepare(`
+        UPDATE admin_sessions
+           SET revoked_at = max(created_at, ?), revoke_reason = 'backup_restore'
+         WHERE revoked_at IS NULL`).run(now);
+      if (Number(revoked.changes) > 0 && tableExists(writable, "admin_identity")) {
+        const updated = writable.prepare(`
+          UPDATE admin_identity
+             SET session_generation = session_generation + 1, updated_at = max(updated_at, ?)
+           WHERE singleton_key = 1`).run(now);
+        assertChangedOnce(updated.changes, "restore session generation");
+      }
+      // A nonzero change count cannot rule out partial revocation.
+      if (hasUnrevokedCredentials(writable)) throw new Error("restore credential reset is incomplete");
       writable.exec("COMMIT");
     } catch (error) {
       if (writable.isTransaction) writable.exec("ROLLBACK");
@@ -1795,8 +1503,7 @@ function revokeRestoredAdminSessions(
   } finally {
     writable.close();
   }
-  inspectDatabase(stagingPath, now, true, "restored database staging file", options);
-  return true;
+  inspectRestoreImage(stagingPath, now, "restored database staging file");
 }
 
 function expectedPublishedRestoreHash(
@@ -1805,7 +1512,7 @@ function expectedPublishedRestoreHash(
   sourceHash: string,
   restoreTimestamp: number,
 ): string {
-  if (!hasUnrevokedAdminSessions(source)) return sourceHash;
+  if (!needsRestoreReset(source)) return sourceHash;
   if (!Number.isSafeInteger(restoreTimestamp) || restoreTimestamp < 0) {
     throw new Error("maintenance lock timestamp is invalid for interrupted restore verification");
   }
@@ -1817,9 +1524,7 @@ function expectedPublishedRestoreHash(
     hardenExistingPrivateDirectory(verificationDirectory);
     copyFileSync(source, expectedCopy, fsConstants.COPYFILE_EXCL);
     hardenExistingPrivateFile(expectedCopy);
-    revokeRestoredAdminSessions(expectedCopy, restoreTimestamp, {
-      allowRecoverableAdminAccess: true,
-    });
+    resetRestoredAccess(expectedCopy, restoreTimestamp);
     assertSelfContainedSqlite(expectedCopy, "interrupted restore verification copy");
     return sha256File(expectedCopy);
   } finally {
@@ -1839,7 +1544,7 @@ function finalizeInterruptedFreshRestorePublication(
     throw new Error("maintenance lock does not describe a fresh operational backup restore");
   }
   const backupName = record.operation.slice(operationPrefix.length);
-  if (!OPERATIONAL_BACKUP_NAME_PATTERN.test(backupName)) {
+  if (!LOCAL_BACKUP_NAME_PATTERN.test(backupName)) {
     throw new Error("maintenance lock contains an invalid operational backup name");
   }
 
@@ -1877,19 +1582,11 @@ function finalizeInterruptedFreshRestorePublication(
   if (sha256File(target) !== expectedTargetHash) {
     throw new Error("interrupted restored database bytes differ from the selected backup");
   }
-  if (hasUnrevokedAdminSessions(target)) {
+  if (needsRestoreReset(target, true)) {
     throw new Error("interrupted restored database still contains unrevoked administrator sessions");
   }
-  const sourceSchemaVersion = inspectDatabase(source, now, true, "operational backup", {
-    allowRecoverableAdminAccess: true,
-  });
-  const targetSchemaVersion = inspectDatabase(
-    target,
-    now,
-    true,
-    "interrupted restored database",
-    { allowRecoverableAdminAccess: true },
-  );
+  const sourceSchemaVersion = inspectRestoreImage(source, now, "operational backup");
+  const targetSchemaVersion = inspectRestoreImage(target, now, "interrupted restored database");
   if (targetSchemaVersion !== sourceSchemaVersion) {
     throw new Error("interrupted restored database schema differs from the selected backup");
   }
@@ -1909,11 +1606,7 @@ function finalizeInterruptedFreshRestorePublication(
   if (sha256File(target) !== expectedTargetHash) {
     throw new Error("finalized application database bytes differ from the selected backup");
   }
-  if (
-    inspectDatabase(target, now, true, "application database", {
-      allowRecoverableAdminAccess: true,
-    }) !== sourceSchemaVersion
-  ) {
+  if (inspectRestoreImage(target, now, "application database") !== sourceSchemaVersion) {
     throw new Error("finalized application database schema differs from the selected backup");
   }
 }
@@ -1923,12 +1616,7 @@ function inspectLinkedRestoreFile(path: string, label: string): FileIdentity {
   if (stat.isSymbolicLink() || !stat.isFile() || stat.size < 1n || stat.nlink !== 2n) {
     throw new Error(`${label} must be a non-empty ordinary file with exactly two links`);
   }
-  return Object.freeze({
-    device: stat.dev,
-    inode: stat.ino,
-    size: stat.size,
-    modifiedAtNanoseconds: stat.mtimeNs,
-  });
+  return snapshotFile(stat);
 }
 
 function assertLinkedRestoreIdentity(
@@ -1936,33 +1624,14 @@ function assertLinkedRestoreIdentity(
   expected: FileIdentity,
   label: string,
 ): void {
-  const actual = inspectLinkedRestoreFile(path, label);
-  if (
-    actual.device !== expected.device ||
-    actual.inode !== expected.inode ||
-    actual.size !== expected.size ||
-    actual.modifiedAtNanoseconds !== expected.modifiedAtNanoseconds
-  ) {
+  if (!sameFile(inspectLinkedRestoreFile(path, label), expected)) {
     throw new Error(`${label} changed while the interrupted restore was being finalized`);
   }
 }
 
 function assertSelfContainedSqlite(path: string, label: string): void {
-  for (const suffix of ["-wal", "-shm", "-journal"] as const) {
-    if (pathEntryExists(`${path}${suffix}`)) {
-      throw new Error(`${label} is not self-contained because ${suffix} exists`);
-    }
-  }
-}
-
-function pathEntryExists(path: string): boolean {
-  try {
-    lstatSync(path);
-    return true;
-  } catch (error) {
-    if (isFileSystemError(error, "ENOENT")) return false;
-    throw error;
-  }
+  const suffix = sqliteSidecar(path);
+  if (suffix) throw new Error(`${label} is not self-contained because ${suffix} exists`);
 }
 
 function parseMigrationBackupName(name: string): MigrationBackup | null {
@@ -1980,172 +1649,6 @@ function parseMigrationBackupName(name: string): MigrationBackup | null {
   return Object.freeze({ name, fromVersion, toVersion });
 }
 
-/** Verifies that a backup payload satisfies restore-preflight SQLite and key checks. */
-export function verifyBackupRestoreReadiness(
-  path: string,
-  options: {
-    readonly now: number;
-    readonly expectedSchemaVersion?: number | null | undefined;
-    readonly expectedInstanceId?: string | null | undefined;
-    readonly masterKey?: Uint8Array | undefined;
-  },
-): void {
-  const schemaVersion = inspectDatabase(path, options.now, true, "backup", {
-    allowRecoverableAdminAccess: true,
-  });
-  if (
-    schemaVersion < DATABASE_COMPATIBILITY.minimum ||
-    schemaVersion > DATABASE_COMPATIBILITY.maximum
-  ) {
-    throw new Error(
-      `backup schema ${schemaVersion} is outside application compatibility ` +
-      `${DATABASE_COMPATIBILITY.minimum}-${DATABASE_COMPATIBILITY.maximum}`,
-    );
-  }
-  if (
-    options.expectedSchemaVersion !== undefined &&
-    options.expectedSchemaVersion !== null &&
-    schemaVersion !== options.expectedSchemaVersion
-  ) {
-    throw new Error("backup schema version does not match recorded backup state");
-  }
-  const database = new DatabaseSync(path, {
-    readOnly: true,
-    timeout: SQLITE_TIMEOUT_MILLISECONDS,
-    readBigInts: true,
-    defensive: true,
-  });
-  let instanceId: string;
-  try {
-    const instance = database
-      .prepare("SELECT value FROM system_metadata WHERE key = 'instance_id'")
-      .get() as { value: unknown } | undefined;
-    instanceId = typeof instance?.value === "string" ? instance.value : "";
-    if (!/^[0-9a-f]{32}$/u.test(instanceId)) {
-      throw new Error("backup application instance ID is invalid");
-    }
-    const lease = database.prepare("SELECT COUNT(*) AS count FROM app_lease").get() as
-      | { count: bigint | number }
-      | undefined;
-    if (Number(lease?.count ?? -1) !== 0) {
-      throw new Error("backup contains an application lease");
-    }
-  } finally {
-    database.close();
-  }
-  if (
-    options.expectedInstanceId !== undefined &&
-    options.expectedInstanceId !== null &&
-    instanceId !== options.expectedInstanceId
-  ) {
-    throw new Error("backup application instance ID does not match recorded backup state");
-  }
-  if (options.masterKey !== undefined) {
-    assertBackupMasterKey(path, options.masterKey, true);
-  }
-}
-
-/** Verify the deployment key before any restore operation claims the live database. */
-function assertBackupMasterKey(
-  path: string,
-  masterKey: Uint8Array,
-  required: boolean,
-): string | null {
-  if (masterKey === undefined) {
-    throw new Error("deployment master key is required to restore a backup");
-  }
-  if (masterKey.byteLength !== 32) {
-    throw new RangeError("restore master key must contain exactly 32 bytes");
-  }
-  const database = new DatabaseSync(path, {
-    readOnly: true,
-    enableForeignKeyConstraints: true,
-    timeout: SQLITE_TIMEOUT_MILLISECONDS,
-    readBigInts: true,
-    defensive: true,
-  });
-  try {
-    if (!tableExists(database, "runtime_master_key_guard")) {
-      if (!required) return null;
-      throw new Error("selected backup does not contain a runtime master key guard");
-    }
-    const instance = database.prepare(
-      "SELECT value FROM system_metadata WHERE key = 'instance_id'",
-    ).get() as { readonly value: string } | undefined;
-    if (instance === undefined || !/^[0-9a-f]{32}$/u.test(instance.value)) {
-      throw new Error("selected backup is missing a valid instance identity");
-    }
-    const guard = database.prepare(
-      `SELECT cipher_version, nonce, ciphertext, authentication_tag
-         FROM runtime_master_key_guard WHERE singleton_key = 1`,
-    ).get() as {
-      readonly cipher_version: bigint | number;
-      readonly nonce: Uint8Array;
-      readonly ciphertext: Uint8Array;
-      readonly authentication_tag: Uint8Array;
-    } | undefined;
-    if (guard === undefined) {
-      if (!required) {
-        const encryptedSecret = tableExists(database, "runtime_secrets")
-          ? database.prepare("SELECT 1 AS present FROM runtime_secrets LIMIT 1").get()
-          : undefined;
-        if (encryptedSecret === undefined) return null;
-      }
-      throw new Error("selected backup is missing its runtime master key guard");
-    }
-    const encrypted: EncryptedSecret = {
-      cipherVersion: Number(guard.cipher_version) as 1,
-      nonce: Buffer.from(guard.nonce),
-      ciphertext: Buffer.from(guard.ciphertext),
-      authenticationTag: Buffer.from(guard.authentication_tag),
-    };
-    const cipher = new RuntimeSecretCipher(masterKey, instance.value);
-    cipher.verifyGuard(encrypted);
-    verifyAlipayAccountSecrets(database, cipher);
-    return instance.value;
-  } finally {
-    database.close();
-  }
-}
-
-function inspectDatabase(
-  path: string,
-  now: number,
-  requireReleasedLease: boolean,
-  label = "migration backup",
-  integrityOptions: { readonly allowRecoverableAdminAccess?: boolean | undefined } = {},
-): number {
-  const database = openIntegrityDatabase(path, {
-    readOnly: true,
-    enableForeignKeyConstraints: true,
-    timeout: SQLITE_TIMEOUT_MILLISECONDS,
-    readBigInts: true,
-    defensive: true,
-  });
-  try {
-    const journal = database.prepare("PRAGMA journal_mode").get() as
-      | { journal_mode: string }
-      | undefined;
-    if (journal?.journal_mode.toLowerCase() !== "delete") {
-      throw new Error(`${label} must use self-contained DELETE journal mode`);
-    }
-    assertDatabaseIntegrity(database, `${label} failed application integrity checks`, integrityOptions);
-    const row = database.prepare("SELECT max(version) AS version FROM schema_migrations").get() as
-      | { version: bigint | number | null }
-      | undefined;
-    const version = Number(row?.version ?? Number.NaN);
-    if (!Number.isSafeInteger(version) || version < 1) {
-      throw new Error(`${label} schema version is invalid`);
-    }
-    if (requireReleasedLease && hasLiveLease(database, now)) {
-      throw new Error(`${label} contains a live application lease`);
-    }
-    return version;
-  } finally {
-    database.close();
-  }
-}
-
 function claimAndQuiesceApplicationDatabase(path: string, now: number, token: string, operation = "restore"): boolean {
   const database = new DatabaseSync(path, {
     enableForeignKeyConstraints: true,
@@ -2156,39 +1659,8 @@ function claimAndQuiesceApplicationDatabase(path: string, now: number, token: st
   let claimed = false;
   try {
     if (tableExists(database, "app_lease")) {
-      database.exec("BEGIN IMMEDIATE");
-      try {
-        if (hasLiveLease(database, now)) {
-          throw new Error(`application database is still owned; stop the app service before ${operation}`);
-        }
-        const maintenanceToken = maintenanceLeaseToken(token);
-        const expiresAt = now + 24 * 60 * 60 * 1_000;
-        if (!Number.isSafeInteger(expiresAt)) {
-          throw new RangeError("maintenance lease expiration is outside the safe integer range");
-        }
-        const existing = database
-          .prepare("SELECT 1 AS present FROM app_lease WHERE lease_key = 1")
-          .get();
-        if (existing === undefined) {
-          database.prepare(
-            `INSERT INTO app_lease(
-               lease_key, owner_token, owner_pid, owner_host, acquired_at, expires_at
-             ) VALUES (1, ?, ?, 'maintenance', ?, ?)`,
-          ).run(maintenanceToken, process.pid, now, expiresAt);
-        } else {
-          database.prepare(
-            `UPDATE app_lease
-                SET owner_token = ?, owner_pid = ?, owner_host = 'maintenance',
-                    acquired_at = ?, expires_at = ?
-              WHERE lease_key = 1`,
-          ).run(maintenanceToken, process.pid, now, expiresAt);
-        }
-        database.exec("COMMIT");
-        claimed = true;
-      } catch (error) {
-        if (database.isTransaction) database.exec("ROLLBACK");
-        throw error;
-      }
+      acquireLease(database, maintenanceLeaseToken(token), { now, operation });
+      claimed = true;
     }
 
     const checkpoint = database.prepare("PRAGMA wal_checkpoint(TRUNCATE)").get() as
@@ -2232,37 +1704,7 @@ function releaseMaintenanceLease(path: string, token: string): void {
 
 function deleteMaintenanceLease(database: DatabaseSync, token: string): void {
   if (!tableExists(database, "app_lease")) return;
-  database.exec("BEGIN IMMEDIATE");
-  try {
-    const result = database.prepare(
-      "DELETE FROM app_lease WHERE lease_key = 1 AND owner_token = ?",
-    ).run(maintenanceLeaseToken(token));
-    if (Number(result.changes) !== 1) {
-      throw new Error("database maintenance lease ownership changed before it was released");
-    }
-    database.exec("COMMIT");
-  } catch (error) {
-    if (database.isTransaction) database.exec("ROLLBACK");
-    throw error;
-  }
-}
-
-function maintenanceLeaseToken(lockToken: string): string {
-  return `maintenance:${lockToken}`;
-}
-
-function tableExists(database: DatabaseSync, name: string): boolean {
-  return database
-    .prepare("SELECT 1 AS present FROM sqlite_schema WHERE type = 'table' AND name = ?")
-    .get(name) !== undefined;
-}
-
-function hasLiveLease(database: DatabaseSync, now: number): boolean {
-  if (!tableExists(database, "app_lease")) return false;
-  const row = database
-    .prepare("SELECT expires_at FROM app_lease WHERE lease_key = 1")
-    .get() as { expires_at: bigint | number } | undefined;
-  return row !== undefined && Number(row.expires_at) > now;
+  releaseLease(database, maintenanceLeaseToken(token), true);
 }
 
 function assertNoLiveApplicationLease(path: string, now: number): void {
@@ -2320,8 +1762,26 @@ export function artifactLogTarget(kind: "backup" | "restore_quarantine", artifac
   };
 }
 
-export function emitMaintenanceLog(entry: Record<string, unknown>): void {
-  try { process.stderr.write(`${JSON.stringify({ event: "maintenance_audit", ...entry })}\n`); } catch { /* Best-effort CLI audit log. */ }
+export function logMaintenanceResult(
+  action: string,
+  startedAt: number,
+  ok: boolean,
+  target: MaintenanceLogTarget | undefined,
+  details: Readonly<Record<string, unknown>>,
+): void {
+  try {
+    const entry = {
+      event: "maintenance_audit",
+      level: ok ? "info" : "error",
+      action,
+      outcome: ok ? "SUCCESS" : "FAILURE",
+      duration_ms: Math.max(0, Date.now() - startedAt),
+      subject_type: target?.subjectType ?? null,
+      subject_id: target?.subjectId ?? null,
+      details: { ...target?.details, command: action, ...details },
+    };
+    process.stderr.write(`${JSON.stringify(entry)}\n`);
+  } catch { /* Best-effort CLI audit log. */ }
 }
 
 export async function runMaintenanceCommand(arguments_: readonly string[], environment: NodeJS.ProcessEnv = process.env): Promise<void> {
@@ -2332,28 +1792,20 @@ export async function runMaintenanceCommand(arguments_: readonly string[], envir
     "list-migration-backups": "maintenance.backups.list", "list-pre-restore-quarantines": "maintenance.quarantine.list",
     "inspect-maintenance-lock": "maintenance.lock.inspect",
     "inspect-storage": "maintenance.storage.inspect", "compact-database": "maintenance.database.compact" };
-  const action = actions[command] ?? "maintenance.command.invalid";
+  const action = Object.hasOwn(actions, command) ? actions[command]! : "maintenance.command.invalid";
   const startedAt = Date.now(), operationId = randomUUID();
   let targets: readonly MaintenanceLogTarget[] = [];
-  const details = { command: action, operation_id: operationId,
+  const details = { operation_id: operationId,
     force_unreadable_lock: arguments_.includes("--force-unreadable-lock"), force_abandon_lease: arguments_.includes("--force-abandon-maintenance-lease"),
     finalize_interrupted_restore: arguments_.includes("--finalize-interrupted-fresh-restore"),
     allow_missing_database: arguments_.includes("--allow-missing-database") };
   try {
     await executeCommand(arguments_, environment, value => { targets = value; });
     for (const target of targets.length ? targets : [undefined]) {
-      emitMaintenanceLog({
-        level: "info", action, outcome: "SUCCESS", duration_ms: Math.max(0, Date.now() - startedAt),
-        subject_type: target?.subjectType ?? null, subject_id: target?.subjectId ?? null,
-        details: { ...details, ...target?.details },
-      });
+      logMaintenanceResult(action, startedAt, true, target, details);
     }
   } catch (error) {
-    emitMaintenanceLog({
-      level: "error", action, outcome: "FAILURE", duration_ms: Math.max(0, Date.now() - startedAt),
-      subject_type: null, subject_id: null,
-      details: { ...details, error_code: safeErrorCode(error) },
-    });
+    logMaintenanceResult(action, startedAt, false, undefined, { ...details, error_code: safeErrorCode(error) });
     throw error;
   }
 }
@@ -2382,102 +1834,28 @@ async function executeCommand(arguments_: readonly string[], environment: NodeJS
     process.stdout.write(`${JSON.stringify(inspectMaintenanceLock(dataDirectory))}\n`);
     return;
   }
-  if (
-    arguments_.length === 3 &&
-    arguments_[0] === "clear-stale-maintenance-lock" &&
-    arguments_[1] === "--force-unreadable-lock" &&
-    arguments_[2] === "--confirm-no-maintenance-process"
-  ) {
-    output(clearStaleMaintenanceLock({
-      dataDirectory,
-      backupDirectory,
-      confirmNoMaintenanceProcess: true,
-      forceUnreadableLock: true,
-    }), result => [lockLogTarget("database", result)]);
-    return;
-  }
-  if (
-    arguments_.length === 4 &&
-    arguments_[0] === "clear-stale-maintenance-lock" &&
-    arguments_[1] === "--force-unreadable-lock" &&
-    arguments_[2] === "--confirm-no-maintenance-process" &&
-    arguments_[3] === "--allow-missing-database"
-  ) {
-    output(clearStaleMaintenanceLock({
-      dataDirectory,
-      backupDirectory,
-      confirmNoMaintenanceProcess: true,
-      forceUnreadableLock: true,
-      allowMissingDatabase: true,
-    }), result => [lockLogTarget("database", result)]);
-    return;
-  }
-  if (
-    arguments_.length === 4 &&
-    arguments_[0] === "clear-stale-maintenance-lock" &&
-    arguments_[1] !== undefined &&
-    !arguments_[1].startsWith("--") &&
-    arguments_[2] === "--confirm-no-maintenance-process" &&
-    arguments_[3] === "--force-abandon-maintenance-lease"
-  ) {
-    output(clearStaleMaintenanceLock({
-      dataDirectory,
-      backupDirectory,
-      lockToken: arguments_[1],
-      confirmNoMaintenanceProcess: true,
-      forceAbandonMaintenanceLease: true,
-    }), result => [lockLogTarget("database", result)]);
-    return;
-  }
-  if (
-    arguments_.length === 4 &&
-    arguments_[0] === "clear-stale-maintenance-lock" &&
-    arguments_[1] !== undefined &&
-    !arguments_[1].startsWith("--") &&
-    arguments_[2] === "--confirm-no-maintenance-process" &&
-    arguments_[3] === "--finalize-interrupted-fresh-restore"
-  ) {
-    output(clearStaleMaintenanceLock({
-      dataDirectory,
-      backupDirectory,
-      lockToken: arguments_[1],
-      confirmNoMaintenanceProcess: true,
-      finalizeInterruptedFreshRestore: true,
-    }), result => [lockLogTarget("database", result)]);
-    return;
-  }
-  if (
-    arguments_.length === 4 &&
-    arguments_[0] === "clear-stale-maintenance-lock" &&
-    arguments_[1] !== undefined &&
-    !arguments_[1].startsWith("--") &&
-    arguments_[2] === "--confirm-no-maintenance-process" &&
-    arguments_[3] === "--allow-missing-database"
-  ) {
-    output(clearStaleMaintenanceLock({
-      dataDirectory,
-      backupDirectory,
-      lockToken: arguments_[1],
-      confirmNoMaintenanceProcess: true,
-      allowMissingDatabase: true,
-    }), result => [lockLogTarget("database", result)]);
-    return;
-  }
-  if (
-    arguments_.length === 3 &&
-    arguments_[0] === "clear-stale-maintenance-lock" &&
-    arguments_[1] !== undefined &&
-    !arguments_[1].startsWith("--") &&
-    arguments_[2] === "--confirm-no-maintenance-process"
-  ) {
-    output(clearStaleMaintenanceLock({
-      dataDirectory,
-      backupDirectory,
-      lockToken: arguments_[1],
-      confirmNoMaintenanceProcess: true,
-      forceAbandonMaintenanceLease: false,
-    }), result => [lockLogTarget("database", result)]);
-    return;
+  if (arguments_[0] === "clear-stale-maintenance-lock" && arguments_[2] === "--confirm-no-maintenance-process") {
+    const [, token, , option] = arguments_;
+    const forceUnreadableLock = token === "--force-unreadable-lock";
+    const allowMissingDatabase = option === "--allow-missing-database";
+    const forceAbandonMaintenanceLease = option === "--force-abandon-maintenance-lease";
+    const finalizeInterruptedFreshRestore = option === "--finalize-interrupted-fresh-restore";
+    // Lease abandonment and restore finalization require a readable, matching lock.
+    const validOption = allowMissingDatabase ||
+      (!forceUnreadableLock && (forceAbandonMaintenanceLease || finalizeInterruptedFreshRestore));
+    if (token !== undefined && (forceUnreadableLock || !token.startsWith("--")) &&
+        (arguments_.length === 3 || (arguments_.length === 4 && validOption))) {
+      output(clearStaleMaintenanceLock({
+        dataDirectory,
+        backupDirectory,
+        confirmNoMaintenanceProcess: true,
+        ...(forceUnreadableLock ? { forceUnreadableLock } : { lockToken: token }),
+        forceAbandonMaintenanceLease,
+        finalizeInterruptedFreshRestore,
+        allowMissingDatabase,
+      }), result => [lockLogTarget("database", result)]);
+      return;
+    }
   }
   if (arguments_.length === 1 && arguments_[0] === "list-migration-backups") {
     process.stdout.write(`${JSON.stringify({ backups: listMigrationBackups(dataDirectory) })}\n`);

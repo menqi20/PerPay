@@ -1,17 +1,17 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, type ReactNode } from "react";
+import { isFieldTarget, shortcutBlocked, useWindowShortcut } from "@/hooks/use-window-shortcut";
 import { createPortal } from "react-dom";
 import { XIcon } from "lucide-react";
 import { cn } from "cn";
 import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
+import { useBarPresence } from "@/hooks/use-bar-presence";
 
 /**
  * Viewport-fixed floating batch selection bar so selected-row actions remain
  * reachable after scrolling long desktop tables or mobile card lists.
  * Press `Escape` (when no modal/popover/input is active) to clear selection.
  */
-let activeSelectionBarCount = 0;
-
 export function SelectionBar({
   count,
   onClear,
@@ -24,64 +24,20 @@ export function SelectionBar({
   children: ReactNode;
 }) {
   const active = count > 0;
-  const onClearRef = useRef(onClear);
-  onClearRef.current = onClear;
   const lastCountRef = useRef(count);
-  if (count > 0) lastCountRef.current = count;
-  const [rendered, setRendered] = useState(active);
-  if (active && !rendered) {
-    setRendered(true);
-  }
-  useEffect(() => {
-    if (active || !rendered) return;
-    const timer = window.setTimeout(() => setRendered(false), 160);
-    return () => window.clearTimeout(timer);
-  }, [active, rendered]);
+  useLayoutEffect(() => {
+    if (count > 0) lastCountRef.current = count;
+  }, [count]);
+  const rendered = useBarPresence("selectionBar", active);
 
-  useEffect(() => {
-    if (!active) return;
-    const root = document.documentElement;
-    activeSelectionBarCount += 1;
-    root.dataset.selectionBar = "true";
-    return () => {
-      activeSelectionBarCount = Math.max(0, activeSelectionBarCount - 1);
-      if (activeSelectionBarCount === 0) {
-        delete root.dataset.selectionBar;
-      }
-    };
-  }, [active]);
+  useWindowShortcut(active && !disabled, (event) => {
+    if (event.key !== "Escape" || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (isFieldTarget(event.target) || shortcutBlocked("all")) return;
+    event.preventDefault();
+    onClear();
+  });
 
-  useEffect(() => {
-    if (!active || disabled) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.isComposing || event.metaKey || event.ctrlKey || event.altKey) {
-        return;
-      }
-      const target = event.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-      if (
-        document.querySelector(
-          '[data-slot="dialog-content"], [data-slot="alert-dialog-content"], [data-slot="sheet-content"], [data-slot="popover-content"], [data-slot="dropdown-menu-content"], [data-slot="select-content"], [data-slot="context-menu-content"]',
-        )
-      ) {
-        return;
-      }
-      event.preventDefault();
-      onClearRef.current();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [active, disabled]);
-
-  if (!rendered || typeof document === "undefined") return null;
+  if (!rendered) return null;
 
   const shownCount = active ? count : lastCountRef.current;
 

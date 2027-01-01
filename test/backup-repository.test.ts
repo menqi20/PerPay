@@ -37,7 +37,6 @@ import { DATABASE_COMPATIBILITY } from "../src/version.ts";
 import { IdentityService } from "../src/identity/service.ts";
 import { RuntimeSettingsStore } from "../src/settings/store.ts";
 import {
-  createUnsupportedPreV1Database,
   createV1Database,
   seedV1Admin,
 } from "./v1-schema-fixture.ts";
@@ -183,6 +182,72 @@ describe("local SQLite backup repository", () => {
     );
     assert.deepEqual(result.deleted.map((backup) => backup.name), [backups[0]?.name]);
     assert.equal(existsSync(join(config.backupDirectory, backups[0]!.name)), false);
+  });
+
+  it("retains both failures if a partial prune and its directory sync fail", async () => {
+    const config = configuration();
+    const database = await AppDatabase.open(join(config.dataDirectory, "perpay.sqlite3"));
+    const { backupDirectory } = config;
+    const now = Date.now();
+    try {
+      const oldest = await createLocalBackup(config, { now: now - 2 });
+      const middle = await createLocalBackup(config, { now: now - 1 });
+      await createLocalBackup(config, { now });
+
+      const denied = Object.assign(new Error("unlink"), { code: "EACCES" });
+      const io = Object.assign(new Error("directory"), { code: "EIO" });
+      const { unlinkSync, openSync } = fs;
+      fs.unlinkSync = path => {
+        if (path === join(backupDirectory, oldest.name)) throw denied;
+        unlinkSync(path);
+      };
+      fs.openSync = (path, ...args) => {
+        if (path === backupDirectory) throw io;
+        return openSync(path, ...args);
+      };
+      syncBuiltinESMExports();
+      try {
+        assert.throws(() => pruneLocalBackups(backupDirectory, 1, now), error => {
+          assert.ok(error instanceof AggregateError);
+          assert.deepEqual(error.errors, [denied, io]);
+          return true;
+        });
+        assert.equal(existsSync(join(backupDirectory, oldest.name)), true);
+        assert.equal(existsSync(join(backupDirectory, middle.name)), false);
+      } finally {
+        Object.assign(fs, { unlinkSync, openSync });
+        syncBuiltinESMExports();
+      }
+    } finally {
+      database.close();
+    }
+  });
+
+  it("keeps a verified backup if a SQLite sidecar appears during retention planning", async () => {
+    const config = configuration();
+    const database = await AppDatabase.open(join(config.dataDirectory, "perpay.sqlite3"));
+    const now = Date.now();
+    let older: LocalBackup;
+    try {
+      older = await createLocalBackup(config, { now: now - 1 });
+      await createLocalBackup(config, { now });
+    } finally {
+      database.close();
+    }
+    const path = join(config.backupDirectory, older.name);
+    const original = fs.existsSync;
+    fs.existsSync = entry => {
+      if (entry === path + ".restore-safety") writeFileSync(path + "-wal", "busy");
+      return original(entry);
+    };
+    syncBuiltinESMExports();
+    try {
+      assert.throws(() => pruneLocalBackups(config.backupDirectory, 1, now), /self-contained/u);
+      assert.equal(existsSync(path), true);
+    } finally {
+      fs.existsSync = original;
+      syncBuiltinESMExports();
+    }
   });
 
   it("never deletes the state-referenced recovery point", async () => {
@@ -491,7 +556,7 @@ describe("local SQLite backup repository", () => {
     const path = join(config.dataDirectory, "perpay.sqlite3");
     const backupName = "perpay.sqlite3.backup-2026-08-17T09-00-00.000Z-12345678-1234-4123-8123-123456789abc.sqlite3";
     const backupPath = join(config.backupDirectory, backupName);
-    const legacy = createV1Database(path, { schemaVersion: 51 });
+    const legacy = createV1Database(path, { schemaVersion: 54 });
     let backup: LocalBackup;
     try {
       new RuntimeSettingsStore(legacy.owner, RESTORE_MASTER_KEY).initialize();
@@ -501,7 +566,7 @@ describe("local SQLite backup repository", () => {
     } finally {
       legacy.owner.close();
     }
-    assert.equal(backup.schemaVersion, 51);
+    assert.equal(backup.schemaVersion, 54);
     assert.ok(backup.schemaVersion >= DATABASE_COMPATIBILITY.minimum);
     assert.ok(backup.schemaVersion < DATABASE_COMPATIBILITY.maximum);
 
@@ -543,7 +608,7 @@ describe("local SQLite backup repository", () => {
     const backupName = "perpay.sqlite3.backup-2026-08-17T09-00-00.000Z-12345678-1234-4123-8123-123456789abc.sqlite3";
     const backupPath = join(config.backupDirectory, backupName);
     const schemaVersion = DATABASE_COMPATIBILITY.minimum - 1;
-    createUnsupportedPreV1Database(backupPath, schemaVersion, "DELETE");
+    createV1Database(backupPath, { schemaVersion: 53, journalMode: "DELETE" }).owner.close();
     const sourceBytes = readFileSync(backupPath);
     const digest = createHash("sha256").update(sourceBytes).digest("hex");
     assert.throws(

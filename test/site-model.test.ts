@@ -4,22 +4,38 @@ import {
   createSiteInputSchema,
   generateSiteClientId,
   siteClientIdSchema,
+  siteDisplaySchema,
   siteConfigurationSchema,
   sitePolicySchema,
   updateSiteDefaultsInputSchema,
   updateSiteInputSchema,
   type SitePolicy,
 } from "../src/sites/model.ts";
-import { DEFAULT_SITE_CHECKOUT_DISPLAY_EXTRAS } from "../src/shared/checkout-display.ts";
+import { DEFAULT_SITE_CHECKOUT_DISPLAY_EXTRAS, siteDisplayToPublic } from "../src/shared/checkout-display.ts";
 
 const policy = (): SitePolicy => ({
-  orders: { order_ttl_seconds: 300, allow_zero_amount_offset: false, amount_offset_maximum_cents: 99, amount_reduction_maximum_cents: 0, amount_reuse_cooldown_seconds: 60, pending_order_limit: null },
+  orders: { order_ttl_seconds: 300, amount_offset_mode: "INCREASE", allow_zero_amount_offset: false, amount_offset_maximum_cents: 99, amount_reuse_cooldown_seconds: 60, pending_order_limit: null },
   display: { checkout_name: "PerPay", checkout_help_url: null, checkout_show_product_name: true, ...DEFAULT_SITE_CHECKOUT_DISPLAY_EXTRAS },
   notification_delivery: { timeout_milliseconds: 5000, maximum_attempts: 12, retry_base_seconds: 5, retry_maximum_seconds: 3600 },
 });
 const configuration = () => ({ name: "网站 A", accepting_orders: true, notifications_enabled: false, notification_origin: null as string | null, return_origin: null as string | null, policy: policy() });
 
 describe("complete website configuration", () => {
+  it("keeps display defaults isolated and site-only fields out of the checkout", () => {
+    const identity = { checkout_name: "Shop", checkout_help_url: null, checkout_show_product_name: true };
+    const display = siteDisplaySchema.parse(identity);
+    const other = siteDisplaySchema.parse(identity);
+    display.checkout_summary_blocks.reverse();
+    display.checkout_trust_badges.push("本店专属");
+    assert.deepEqual(other, { ...identity, ...DEFAULT_SITE_CHECKOUT_DISPLAY_EXTRAS });
+    assert.notDeepEqual(other.checkout_summary_blocks, display.checkout_summary_blocks);
+    assert.deepEqual(other.checkout_trust_badges, []);
+
+    const view = siteDisplayToPublic({ ...display, checkout_theme_id: "private-theme" });
+    assert.ok(!Object.hasOwn(view, "theme_id"));
+    assert.ok(!Object.hasOwn(view, "logo_png_base64"));
+    assert.deepEqual(view.trust_badges, ["本店专属"]);
+  });
   it("accepts a website without credentials or callback origins", () => {
     assert.deepEqual(siteConfigurationSchema.parse(configuration()), configuration());
   });
@@ -76,7 +92,7 @@ describe("complete website configuration", () => {
     }
   });
   it("retains TTL, offset, cooldown and retry safety bounds", () => {
-    for (const patch of [{ order_ttl_seconds: 59 }, { order_ttl_seconds: 1801 }, { amount_offset_maximum_cents: 0 }, { amount_offset_maximum_cents: 100 }, { amount_reduction_maximum_cents: -1 }, { amount_reduction_maximum_cents: 100 }, { amount_reuse_cooldown_seconds: -1 }]) {
+    for (const patch of [{ order_ttl_seconds: 59 }, { order_ttl_seconds: 1801 }, { amount_offset_maximum_cents: 0 }, { amount_offset_maximum_cents: 100 }, { amount_reuse_cooldown_seconds: -1 }]) {
       assert.equal(sitePolicySchema.safeParse({ ...policy(), orders: { ...policy().orders, ...patch } }).success, false);
     }
     assert.equal(sitePolicySchema.safeParse({ ...policy(), notification_delivery: { ...policy().notification_delivery, retry_base_seconds: 10, retry_maximum_seconds: 9 } }).success, false);
@@ -85,6 +101,8 @@ describe("complete website configuration", () => {
     const legacyOrders = { order_ttl_seconds: 300, amount_offset_maximum_cents: 99, amount_reuse_cooldown_seconds: 60, pending_order_limit: null };
     const parsedLegacy = sitePolicySchema.parse({ ...policy(), orders: legacyOrders });
     assert.equal(parsedLegacy.orders.allow_zero_amount_offset, false);
+    assert.equal(parsedLegacy.orders.amount_offset_mode, "INCREASE");
+    assert.equal(sitePolicySchema.safeParse({ ...policy(), orders: { ...legacyOrders, amount_offset_mode: "RANDOM" } }).success, false);
 
     const zeroOnly = sitePolicySchema.parse({
       ...policy(),
@@ -98,15 +116,6 @@ describe("complete website configuration", () => {
       orders: { ...policy().orders, allow_zero_amount_offset: false, amount_offset_maximum_cents: 0 },
     });
     assert.equal(zeroRejectedWhenDisabled.success, false);
-
-    const reductionOnly = sitePolicySchema.parse({
-      ...policy(),
-      orders: { ...policy().orders, allow_zero_amount_offset: false, amount_offset_maximum_cents: 0, amount_reduction_maximum_cents: 5 },
-    });
-    assert.equal(reductionOnly.orders.amount_offset_maximum_cents, 0);
-    assert.equal(reductionOnly.orders.amount_reduction_maximum_cents, 5);
-    const legacyReductionDefault = sitePolicySchema.parse({ ...policy(), orders: legacyOrders });
-    assert.equal(legacyReductionDefault.orders.amount_reduction_maximum_cents, 0);
   });
   it("rejects unsafe display configuration and normalizes optional custom copy defaults", () => {
     for (const patch of [

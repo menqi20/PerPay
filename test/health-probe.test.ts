@@ -8,7 +8,7 @@ import { describe, it } from "node:test";
 import { AppDatabase } from "../src/database/database.ts";
 import { acquireDatabaseMaintenanceLock } from "../src/database/maintenance-lock.ts";
 import { HealthProbeCache } from "../src/infrastructure/health-probe-cache.ts";
-import { signApiRequest } from "../src/security/api-signature.ts";
+import { signFixtureRequest } from "./native-requests.ts";
 import { createApp } from "../src/http/app.ts";
 import { LedgerStore } from "../src/ledger/store.ts";
 import { ReconciliationStore } from "../src/reconciliation/store.ts";
@@ -64,6 +64,48 @@ describe("public health probe caching", () => {
       assert.equal(database.probeHealth().ok, false);
       now += 1_000; assert.equal(database.probeHealth().ok, true);
     } finally { database.close(); rmSync(directory, { recursive: true, force: true }); }
+  });
+
+  it("reuses only the unchanged catalog for financial checks and rechecks migration records every time", async t => {
+    const dir = mkdtempSync(join(tmpdir(), "perpay-strict-catalog-"));
+    const path = join(dir, "db.sqlite3");
+    const database = await AppDatabase.open(path);
+    const other = new DatabaseSync(path);
+    try {
+      const connection = database.read(db => db);
+      let catalogs = 0;
+      const prepare = connection.prepare.bind(connection);
+      t.mock.method(connection, "prepare", (sql: string) => {
+        if (sql.includes("SELECT type, name, tbl_name AS table_name, sql")) catalogs++;
+        return prepare(sql);
+      });
+      for (let n = 0; n < 8; n++) assert.equal(database.health().ok, true);
+      assert.equal(catalogs, 1);
+      const checksum = connection.prepare("SELECT checksum FROM schema_migrations ORDER BY version DESC LIMIT 1").get()!.checksum;
+      connection.exec("UPDATE schema_migrations SET checksum = lower(hex(randomblob(32))) WHERE version = (SELECT max(version) FROM schema_migrations)");
+      assert.equal(database.health().result, "database_schema_invalid");
+      connection.prepare("UPDATE schema_migrations SET checksum=? WHERE version = (SELECT max(version) FROM schema_migrations)").run(String(checksum));
+      assert.equal(database.health().ok, true);
+      // Commits by another connection invalidate the proof even without DDL.
+      const previous = catalogs;
+      other.prepare("UPDATE system_metadata SET updated_at = ? WHERE key = 'native_cursor_generation'").run(new Date().toISOString());
+      assert.equal(database.health().ok, true);
+      assert.equal(catalogs, previous + 1);
+      other.exec("CREATE TABLE outside_change(n INTEGER)");
+      assert.equal(database.health().result, "database_schema_invalid");
+      other.exec("DROP TABLE outside_change");
+      assert.equal(database.health().ok, true);
+      connection.exec("BEGIN; CREATE TABLE transient_change(n INTEGER)");
+      assert.equal(database.health().result, "database_schema_invalid");
+      connection.exec("ROLLBACK");
+      assert.equal(database.health().ok, true);
+      connection.exec("CREATE TABLE local_change(n INTEGER)");
+      assert.equal(database.health().result, "database_schema_invalid");
+    } finally {
+      other.close();
+      database.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("does not cache maintenance, lease, clock or closed-database admission", async () => {
@@ -143,7 +185,12 @@ describe("public health probe caching", () => {
       account = "other-account"; await app.request("/readyz");
       assert.equal(conflicts.mock.callCount(), 5);
       const previousStatus = services.settings.status();
-      t.mock.method(services.settings, "status", () => ({ ...previousStatus, revision: previousStatus.revision + 1 }));
+      await services.settings.saveInstanceDisplay({
+        revision: previousStatus.revision,
+        system_name: "探针缓存测试",
+        dashboard_chart_type: "BAR",
+      }, { actorId: "admin" });
+      assert.equal(services.settings.status().revision, previousStatus.revision + 1);
       await app.request("/readyz"); assert.equal(conflicts.mock.callCount(), 6);
       // Failures are cached as unavailable summaries, not replaced with old successful data.
       conflicts.mock.restore(); const failing = t.mock.method(ledger, "conflictSummary", () => { throw new Error("unavailable"); });
@@ -152,12 +199,12 @@ describe("public health probe caching", () => {
       // Financial admission must not trust the public probe's fresh schema snapshot.
       assert.equal((await app.request("/healthz")).status, 200);
       services.database.read(c => c.exec("CREATE TABLE probe_extra(value TEXT)"));
-      const target = "/api/v1/orders";
+      const target = "/api/v2/orders";
       const body = Buffer.from(JSON.stringify({ idempotency_key: "probe-strict", merchant_order_no: "probe-strict", amount_cents: 100 }));
-      const signed = signApiRequest({ secret: Buffer.alloc(32, 7), method: "POST", target, body,
+      const signed = signFixtureRequest({ secret: Buffer.alloc(32, 7), method: "POST", target, body,
         clientId: "default", timestamp: String(Math.floor(Date.now() / 1000)), nonce: Buffer.alloc(32, 9).toString("base64url") });
       const result = await app.request(target, { method: "POST", body, headers: {
-        "content-type": "application/json", "x-perpay-signature-version": signed.version,
+        "content-type": "application/json", "x-perpay-key-id": signed.keyId,
         "x-perpay-client-id": signed.clientId, "x-perpay-timestamp": signed.timestamp,
         "x-perpay-nonce": signed.nonce, "x-perpay-signature": signed.signature,
       } });

@@ -12,9 +12,9 @@
 
 | 版本 | 重点 | 数据库结构版本（schema） |
 | --- | --- | --- |
-| [1.3.0](v1.3.0.md) | 业务网站订单金额策略新增「最多减价（分）」；易支付商户 PID 可在无订单时修改并迁移至结构版本 56 | 56 |
+| [2.0.0-alpha.1](v2.0.0-alpha.1.md) | 内部验收，原生 v2、双向调价、事件补拉、管理令牌与 MCP | 56 |
 
-可下载的版本以 [GitHub Releases](https://github.com/Mashiro0619/PerPay/releases) 为准。源码变更见[待发布变更](unreleased.md)，验收记录见[开发清单](../development/handoff-and-roadmap.md#发布验收)。
+可下载的版本以 [GitHub Releases](https://github.com/Mashiro0619/PerPay/releases) 为准。源码变更见[待发布变更](unreleased.md)，已发布版本的演练结果见 [1.2.0 发布验收](../development/v1.2.0-acceptance.md#发布验收)。
 
 ## 已发布版本
 

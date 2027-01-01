@@ -12,6 +12,7 @@ import { ANONYMOUS_PASSWORD_BURST, ANONYMOUS_PASSWORD_INTERVAL_MS, AUTH_FAILURE_
 import { PasswordInputError } from "../src/identity/crypto.ts";
 import { IDENTITY_LIMITS, IdentityError, IdentityService } from "../src/identity/service.ts";
 
+const invalidSession = (error: unknown) => error instanceof IdentityError && error.code === "session_invalid";
 const adminPassword = "a-secure-local-password";
 const masterKey = "0123456789abcdef".repeat(4);
 
@@ -228,6 +229,56 @@ describe("IdentityService", () => {
         connection.exec("DROP TRIGGER IF EXISTS injected_setup_identity_failure"));
       test.close();
     }
+  });
+
+  it("does not report login or global revocation when the required write is skipped", async () => {
+    const test = await fixture();
+    try {
+      const execute = (sql: string) => test.database.write(db => db.exec(sql));
+      const audits = () => test.identity.store.read(tx => tx.auditEvents());
+      const before = audits();
+      execute("CREATE TEMP TRIGGER skip_insert BEFORE INSERT ON admin_sessions BEGIN SELECT RAISE(IGNORE); END");
+      await assert.rejects(test.identity.login(adminPassword), /session creation changed 0 rows/);
+      assert.deepEqual(audits(), before);
+      execute("DROP TRIGGER skip_insert");
+
+      const login = await test.identity.login(adminPassword);
+      const current = test.identity.authenticate(login.sessionToken)!;
+      const loggedIn = audits();
+      execute("CREATE TEMP TRIGGER skip_generation BEFORE UPDATE OF session_generation ON admin_identity BEGIN SELECT RAISE(IGNORE); END");
+      assert.throws(() => test.identity.revokeAllSessions(current), /session generation changed 0 rows/);
+      assert.deepEqual(audits(), loggedIn);
+      assert.ok(test.identity.verifyCsrf(current, login.csrfToken));
+      execute("DROP TRIGGER skip_generation");
+      assert.equal(test.identity.revokeAllSessions(current), 1);
+      assert.equal(test.identity.authenticate(login.sessionToken), undefined);
+    } finally {
+      test.close();
+    }
+  });
+
+  it("does not acknowledge a partial logout or let a mismatched token revoke other sessions", async () => {
+    const test = await fixture();
+    try {
+      const { identity, database } = test;
+      const login = await identity.login(adminPassword);
+      const current = identity.authenticate(login.sessionToken)!;
+      const other = await identity.login(adminPassword);
+      const second = identity.authenticate(other.sessionToken)!;
+      const before = identity.store.read(tx => tx.auditEvents());
+      database.write(db => db.exec(`CREATE TEMP TRIGGER skip BEFORE UPDATE OF revoked_at ON admin_sessions
+        WHEN OLD.session_id = '${second.session.sessionId}' BEGIN SELECT RAISE(IGNORE); END`));
+      assert.throws(() => identity.logout(second));
+      assert.throws(() => identity.revokeSession(current, second.session.sessionId));
+      assert.throws(() => identity.revokeOtherSessions(current));
+      assert.throws(() => identity.revokeAllSessions(current));
+      database.write(db => db.exec("DROP TRIGGER temp.skip"));
+      assert.throws(() => identity.revokeAllSessions({ ...current, token: other.sessionToken }), invalidSession);
+      identity.logout({ ...second, token: login.sessionToken });
+      assert.deepEqual(identity.store.read(tx => tx.auditEvents()), before);
+      assert.equal(identity.listSessions(current).length, 2);
+      assert.equal(identity.revokeAllSessions(current), 2);
+    } finally { test.close(); }
   });
 
   it("creates an opaque session, enforces CSRF, idle expiry, and logout revocation", async () => {
@@ -652,7 +703,7 @@ describe("IdentityService", () => {
       assert.ok(test.identity.authenticate(other.sessionToken));
       test.database.write((connection) => connection.exec("DROP TRIGGER injected_session_audit_failure"));
       test.identity.logout(current);
-      const invalidSession = (error: unknown) => error instanceof IdentityError && error.code === "session_invalid";
+
       assert.throws(() => test.identity.listSessions(current), invalidSession);
       assert.throws(() => test.identity.revokeSession(current, otherId), invalidSession);
       assert.throws(() => test.identity.revokeOtherSessions(current), invalidSession);

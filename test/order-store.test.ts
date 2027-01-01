@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { constants } from "node:sqlite";
 import { describe, it } from "node:test";
 
 import { AppDatabase } from "../src/database/database.ts";
@@ -35,6 +36,68 @@ describe("OrderStore", () => {
         () => syncProfile(store, "y".repeat(MAX_COLLECTION_CODE_PAYLOAD_BYTES + 1)),
         /constraint|collection_profiles/i,
       );
+    });
+  });
+
+  it("checks account ownership even when the submitted collection profile is already active", async () => {
+    await withStore(async ({ store }) => {
+      const codePayload = "https://qr.example.test/active-owner";
+      const active = syncProfile(store, codePayload);
+      const input = { codePayload, ...fingerprintCollectionCodeProfile(codePayload), activate: false };
+      assert.throws(
+        () => store.syncCollectionProfile({ ...input, alipayAccountId: "another-account" }),
+        /another Alipay account/,
+      );
+      const same = store.syncCollectionProfile({ ...input, alipayAccountId: active.profile.alipayAccountId });
+      assert.equal(same.profile.profileId, active.profile.profileId);
+      assert.equal(same.changed, false);
+      assert.equal(same.previousProfileId, active.profile.profileId);
+    });
+  });
+
+  it("requires all drawn profiles and preserves their order before allocating an amount", async () => {
+    await withStore(({ store }) => {
+      const first = syncProfile(store, "https://qr.example.test/first").profile.profileId;
+      const second = syncProfile(store, "https://qr.example.test/second").profile.profileId;
+      const input = createInput(requestFor("draw", "merchant-draw", 1_000), 1);
+      const place = (...collectionProfileIds: string[]) => store.createOrder({ ...input, collectionProfileIds });
+      assert.throws(() => place(first, "missing", second), /profile is not initialized/);
+      const order = createdAggregate(place(first, second, first));
+      assert.equal(order.collectionProfile.profileId, first);
+      assert.equal(order.order.payableAmountCents, 1_001);
+      assert.equal(place(second, "missing").kind, "existing");
+    });
+  });
+
+  it("keeps pre-v14 idempotency under the original website through conflicts and expiry", async () => {
+    await withStore(async ({ database, store, setNow }) => {
+      syncProfile(store, "https://qr.example.test/legacy-key");
+      const namespace = "old-client";
+      const request = requestFor("legacy-key", "legacy-no", 200);
+      const input = createInput(request);
+      const old = createdAggregate(store.createOrder({
+        ...input,
+        idempotencyKeyDigest: digestIdempotencyKey(namespace, request.idempotency_key),
+      }));
+      database.write((connection) => {
+        connection.prepare(
+          "INSERT INTO api_client_idempotency_namespaces(client_id, namespace_id, recorded_at) VALUES (?, ?, ?)",
+        ).run(API_CLIENT_ID, namespace, TEST_START_MS);
+      });
+
+      const again = store.createOrder(input);
+      assert.equal(again.kind, "existing");
+      if (again.kind !== "existing") assert.fail("expected legacy replay");
+      assert.equal(again.aggregate.checkoutToken, old.checkoutToken);
+      assert.deepEqual(store.createOrder(createInput({ ...request, amount_cents: 201 })), {
+        kind: "idempotency_conflict", orderId: old.order.orderId,
+      });
+      setNow(old.order.expiresAt);
+      const expired = store.createOrder(input);
+      if (expired.kind !== "existing") assert.fail("expected expired legacy replay");
+      assert.equal(expired.aggregate.order.orderId, old.order.orderId);
+      assert.equal(expired.aggregate.order.checkoutStatus, "EXPIRED");
+      assert.equal(database.read(db => Number(db.prepare("SELECT COUNT(*) AS n FROM payment_orders").get()!.n)), 1);
     });
   });
 
@@ -152,6 +215,12 @@ describe("OrderStore", () => {
         assert.equal(
           store.orderById(API_CLIENT_ID, first.aggregate.order.orderId)?.checkoutToken,
           first.aggregate.checkoutToken,
+        );
+
+        const page = [rotated.aggregate, first.aggregate, beforeBoundary.aggregate, rotated.aggregate];
+        assert.deepEqual(
+          store.ordersById(API_CLIENT_ID, page.map(row => row.order.orderId)).map(row => row.checkoutToken),
+          page.map(row => row.checkoutToken),
         );
 
         setNow(initial.activatedAt + 2 * rotationMilliseconds);
@@ -459,6 +528,28 @@ describe("OrderStore", () => {
     });
   });
 
+  it("rolls back the entire order if a trigger silently skips a required row", async () => {
+    await withStore(({ database, store }) => {
+      syncProfile(store, "https://qr.example.test/atomic");
+      const origin = "https://hooks.example.test";
+      const request = { ...requestFor("retry", "atomic", 800), notify_url: origin + "/paid" };
+      const input = { ...createInput(request), webhookTarget: prepareWebhookTarget(request.notify_url, origin) };
+      const tables = ["payment_orders", "webhook_targets", "checkout_sessions", "amount_slots", "order_events"];
+      for (const table of tables) {
+        database.write(db => db.exec(`
+          CREATE TEMP TRIGGER skip_row BEFORE INSERT ON ${table} BEGIN SELECT RAISE(IGNORE); END
+        `));
+        assert.throws(() => store.createOrder(input), /changed 0 rows/);
+        database.write(db => {
+          db.exec("DROP TRIGGER skip_row");
+          for (const name of tables) assert.equal(db.prepare(`SELECT 1 FROM ${name}`).get(), undefined);
+        });
+      }
+      assert.equal(store.createOrder(input).kind, "created");
+      assert.equal(store.createOrder(input).kind, "existing");
+    });
+  });
+
   it("persists one immutable notification target and binds it to idempotent replay", async () => {
     await withStore(async ({ database, store }) => {
       syncProfile(store, "https://qr.example.test/profile-a");
@@ -568,7 +659,7 @@ describe("OrderStore", () => {
           webhookTargetRejection: {
             url: targetUrl,
             code: "webhook_disabled",
-            format: "NATIVE_JSON_V1",
+            format: "NATIVE_JSON_V2",
           },
         }).kind,
         "idempotency_conflict",
@@ -694,6 +785,54 @@ describe("OrderStore", () => {
       assert.deepEqual(store.createOrder(next), { kind: "amount_slots_exhausted", retryAfterSeconds: 1 });
       setNow(TEST_START_MS + 900_000);
       assert.equal(createdAggregate(store.createOrder(next)).order.payableAmountCents, 1_001);
+    });
+  });
+
+  it("takes the first bidirectional gap and reports the earliest reuse across occupied blocks", async () => {
+    await withStore(({ store, setNow }) => {
+      syncProfile(store, "https://qr.example.test/alternating");
+      const input = (id: string) => ({
+        ...createInput(requestFor(id, id, 1_000), 16),
+        allowZeroAmountOffset: true,
+        amountOffsetMode: "BIDIRECTIONAL" as const,
+      });
+      for (let i = 0; i < 33; i++) {
+        const { order } = createdAggregate(store.createOrder({
+          ...input("paired-" + i),
+          amountReuseCooldownSeconds: i === 23 ? 60 : 600,
+        }));
+        const offset = i % 2 ? (i + 1) / 2 : -i / 2;
+        assert.equal(order.payableAmountCents, 1_000 + offset);
+      }
+      const next = input("paired-next");
+      assert.deepEqual(store.createOrder(next), { kind: "amount_slots_exhausted", retryAfterSeconds: 360 });
+      setNow(TEST_START_MS + 360_000);
+      assert.equal(createdAggregate(store.createOrder(next)).order.payableAmountCents, 1_012);
+    });
+  });
+
+  it("uses the latest cooling generation among open, closed and late-expired amounts", async () => {
+    await withStore(({ store, setNow }) => {
+      syncProfile(store, "https://qr.example.test/mixed-generations");
+      const input = (id: string, ttl = 300_000) => createInput(requestFor(id, id, 1_000), 32, ttl);
+      for (let i = 1; i <= 32; i++) {
+        const { order } = createdAggregate(store.createOrder({
+          ...input("mixed-" + i, i === 24 ? 60_000 : 300_000),
+          amountReuseCooldownSeconds: i === 24 ? 60 : 600,
+        }));
+        if (i % 2 === 1) store.closeOrder(API_CLIENT_ID, order.orderId);
+      }
+
+      const next = input("mixed-next");
+      setNow(TEST_START_MS + 119_999);
+      assert.deepEqual(store.createOrder(next), { kind: "amount_slots_exhausted", retryAfterSeconds: 1 });
+      setNow(TEST_START_MS + 120_000);
+      const { order } = createdAggregate(store.createOrder(next));
+      assert.equal(order.payableAmountCents, 1_024);
+      store.closeOrder(API_CLIENT_ID, order.orderId);
+      assert.deepEqual(store.createOrder(input("mixed-again")), {
+        kind: "amount_slots_exhausted", retryAfterSeconds: 480,
+      });
     });
   });
 
@@ -868,6 +1007,24 @@ describe("OrderStore", () => {
     });
   });
 
+  it("expires each distinct checkout once while preserving repeated positions in a requested page", async () => {
+    await withStore(({ store, setNow, database }) => {
+      syncProfile(store, "https://qr.example.test/page-expiry");
+      const keys = ["a", "b"].map(id => createdAggregate(
+        store.createOrder(createInput(requestFor(id, id, 1_000), 2, 60_000)),
+      ).order.orderId);
+      setNow(TEST_START_MS + 60_000);
+      const requested = [keys[1]!, ...keys, ...keys];
+      const page = store.ordersById(API_CLIENT_ID, requested);
+      assert.deepEqual(page.map(row => row.order.orderId), requested);
+      assert.ok(page.every(({ order }) => order.checkoutStatus === "EXPIRED" && order.version === 2));
+      const events = database.read(db => db.prepare(
+        "SELECT order_id FROM order_events WHERE event_type = 'CHECKOUT_EXPIRED' ORDER BY rowid",
+      ).all());
+      assert.deepEqual(events.map(event => event.order_id), [keys[1], keys[0]]);
+    });
+  });
+
   it("resolves a close request at the expiry boundary as EXPIRED", async () => {
     await withStore(async ({ setNow, store }) => {
       syncProfile(store, "https://qr.example.test/profile-a");
@@ -1000,6 +1157,30 @@ describe("OrderStore", () => {
         undefined,
       );
       assert.equal(store.closeOrder("different-client", created.aggregate.order.orderId), undefined);
+    });
+  });
+
+  it("lists administrator orders without reading checkout credentials or QR payloads", async () => {
+    await withStore(async ({ database, store }) => {
+      syncProfile(store, "https://qr.example.test/admin-list");
+      const created = store.createOrder(createInput(requestFor("list-private", "list-private", 1500)));
+      assert.equal(created.kind, "created");
+      const connection = database.read(db => db);
+      connection.setAuthorizer((action, table, column) => {
+        if (action === constants.SQLITE_READ && (
+          (table === "checkout_sessions" && column === "token_digest") ||
+          (table === "collection_profiles" && column === "code_payload")
+        )) return constants.SQLITE_DENY;
+        return constants.SQLITE_OK;
+      });
+      try {
+        const filters = { checkoutStatus: null, paymentStatus: null };
+        const page = store.adminOrderPage(filters, null, 20);
+        assert.deepEqual(page.orders, [{ order: created.aggregate.order, webhookTarget: null }]);
+        assert.equal(store.adminOrderPage({ ...filters, checkoutStatus: "EXPIRED" }, null, 20).orders.length, 0);
+      } finally {
+        connection.setAuthorizer(null);
+      }
     });
   });
 

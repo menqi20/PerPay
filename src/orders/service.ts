@@ -3,7 +3,7 @@ import { decodeVerifiedCheckoutLogoPng } from "../sites/checkout-logo.ts";
 import { siteDisplayToPublic } from "../shared/checkout-display.ts";
 import { checkoutLogoVersion } from "../shared/checkout-logo.ts";
 import { type CheckoutAssetKind } from "../shared/checkout-asset.ts";
-import { CheckoutThemeStore, type CheckoutAssetRecord } from "../checkout-themes/index.ts";
+import { CheckoutThemeStore } from "../checkout-themes/index.ts";
 import type { EpayOrderCreation } from "../epay/order.ts";
 import type { AlipayAccountSnapshot } from "../alipay-accounts/model.ts";
 import { collectionCandidates } from "./account-allocation.ts";
@@ -14,18 +14,17 @@ import {
   OrderClockError,
   OrderStore,
   type AdminCloseOrderInput,
+  type CreateStoredOrderInput,
   type StoredAdminOrder,
   type StoredAdminOrderDetail,
   type StoredOrderAggregate,
   type SyncCollectionProfileResult,
 } from "../database/order-store.ts";
 import { digestCheckoutToken, isCanonicalCheckoutToken } from "./checkout-token.ts";
-import { fingerprintCollectionCodeProfile } from "./collection-profile.ts";
 import { prepareReturnUrl, ReturnUrlError, type ReturnUrlErrorCode } from "./return-url.ts";
 import {
   prepareWebhookTarget,
   WebhookTargetError,
-  type PreparedWebhookTarget,
   type WebhookTargetErrorCode,
   type WebhookTargetFormat,
 } from "../notifications/model.ts";
@@ -46,6 +45,8 @@ import {
   type AdminOrderSummaryProjection,
   type CreateOrderRequest,
   type OrderProjection,
+  type OrderStateProjection,
+  type PaymentOrder,
   type PublicCheckoutProjection,
 } from "./model.ts";
 
@@ -64,13 +65,13 @@ export type OrderErrorCode =
   | "merchant_order_no_conflict"
   | "order_archived"
   | "amount_slots_exhausted"
+  | "no_eligible_amount"
+  | "order_close_not_allowed"
   | "checkout_not_found"
   | "order_clock_unavailable"
   | "system_not_configured"
   | "alipay_accounts_unavailable"
-  | "webhook_disabled"
-  | "webhook_target_invalid"
-  | "webhook_target_not_allowed"
+  | WebhookTargetErrorCode
   | ReturnUrlErrorCode;
 
 export class OrderError extends Error {
@@ -90,21 +91,10 @@ export interface CreateOrderResult {
   readonly order: OrderProjection;
 }
 
-interface WebhookTargetDecision {
-  readonly target: PreparedWebhookTarget | null;
-  readonly rejection?: {
-    readonly url: string;
-    readonly code: WebhookTargetErrorCode;
-    readonly format: WebhookTargetFormat;
-  } | undefined;
-}
-
-interface ReturnUrlDecision {
-  readonly url: string | null;
-  readonly rejection?: {
-    readonly url: string;
-    readonly code: ReturnUrlErrorCode;
-  } | undefined;
+interface OrderNotificationPolicy {
+  readonly enabled: boolean;
+  readonly allowedOrigin: string | null;
+  readonly hasSecret: boolean;
 }
 
 export interface OrderAccountOptions {
@@ -114,10 +104,12 @@ export interface OrderAccountOptions {
   readonly random?: () => number;
 }
 
+type OrderDatabase = Pick<AppDatabase, "read" | "write" | "instanceId">;
+
 export class OrderService {
   readonly #store: OrderStore;
   readonly #settings: () => RuntimeSettingsSnapshot | InstanceRuntimeSettingsSnapshot;
-  readonly #database: AppDatabase;
+  readonly #database: OrderDatabase;
   readonly #physicalClock: (() => number) | undefined;
   readonly #sites: SiteStore | undefined;
   readonly #clientId: string | undefined;
@@ -125,7 +117,7 @@ export class OrderService {
   readonly #themes: CheckoutThemeStore;
 
   constructor(
-    database: AppDatabase,
+    database: OrderDatabase,
     settings: () => RuntimeSettingsSnapshot | InstanceRuntimeSettingsSnapshot,
     physicalClock?: () => number,
     sites?: SiteStore,
@@ -174,47 +166,33 @@ export class OrderService {
   }
 
   syncCollectionProfile(
-    collection: Pick<CollectionSettings, "codePayload">,
+    { codePayload }: Pick<CollectionSettings, "codePayload">,
     providerAccountKey: string,
   ): SyncCollectionProfileResult {
-    const { payloadFingerprint, profileFingerprint } = fingerprintCollectionCodeProfile(
-      collection.codePayload,
-      providerAccountKey,
-    );
-    return this.#runStoreOperation(() =>
-      this.#store.syncCollectionProfile({
-        providerAccountKey,
-        codePayload: collection.codePayload,
-        payloadFingerprint,
-        profileFingerprint,
-      }),
-    );
+    return this.#runStoreOperation(() => this.#store.syncCollectionCode(codePayload, providerAccountKey));
   }
 
-  syncAccountCollectionProfile(account: AlipayAccountSnapshot): SyncCollectionProfileResult {
-    if (!account.codePayload || !account.providerAccountKey) throw new OrderError("system_not_configured", "支付宝账号还未完成配置。");
-    return this.#runStoreOperation(() => this.#store.syncCollectionProfile({
-      alipayAccountId: account.id, providerAccountKey: account.providerAccountKey!, codePayload: account.codePayload!,
-      ...fingerprintCollectionCodeProfile(account.codePayload!, account.providerAccountKey!), activate: false,
-    }));
+  syncAccountCollectionProfile({ id, codePayload, providerAccountKey }: AlipayAccountSnapshot): SyncCollectionProfileResult {
+    if (!codePayload || !providerAccountKey) throw new OrderError("system_not_configured", "支付宝账号还未完成配置。");
+    return this.#runStoreOperation(() => this.#store.syncCollectionCode(codePayload, providerAccountKey, id));
   }
 
   create(
     request: CreateOrderRequest,
     beforeCreate?: (() => void) | undefined,
-    epay?: EpayOrderCreation,
+    source?: EpayOrderCreation | "ADMIN_TEST",
   ): CreateOrderResult {
+    const epay = source === "ADMIN_TEST" ? undefined : source;
     const site = this.#site();
-    const settings = this.#configuredSettings(site);
+    const { collection, providerAccountKey, webhook, advanced } = this.#orderPolicy(site);
     const clientId = site?.clientId ?? API_CLIENT_ID;
-    const webhook = settings.webhook;
     const candidates = this.#accounts && site ? collectionCandidates(site.configuration.collection,
       this.#accounts.accounts(), this.#accounts.available ?? (() => true), this.#accounts.random) : null;
     const collectionProfileIds = candidates?.map(account => this.syncAccountCollectionProfile(account).profile.profileId);
-    if (candidates === null) this.syncCollectionProfile(settings.collection, settings.providerAccountKey);
-    const format = epay ? epay.protocol === "epay_v1" ? "EPAY_V1" : "EPAY_V2" : "NATIVE_JSON_V1";
-    const webhookTarget = this.#prepareWebhookTarget(request, webhook, format);
-    const returnUrl = this.#prepareReturnUrl(request, site ? site.configuration.return_origin : webhook.allowedOrigin);
+    if (candidates === null) this.syncCollectionProfile(collection, providerAccountKey);
+    const format = epay ? epay.protocol === "epay_v1" ? "EPAY_V1" : "EPAY_V2" : "NATIVE_JSON_V2";
+    const webhookTarget = prepareOrderWebhook(request.notify_url, webhook, format);
+    const returnUrl = prepareOrderReturnUrl(request.return_url, site ? site.configuration.return_origin : webhook.allowedOrigin);
     const result = this.#runStoreOperation(() =>
       this.#store.createOrder(
         {
@@ -223,21 +201,18 @@ export class OrderService {
           ...(site ? { siteRevision: site.revision } : {}),
           request,
           ...(epay ? { epay } : {}),
+          adminTest: source === "ADMIN_TEST",
           idempotencyKeyDigest: digestIdempotencyKey(clientId, request.idempotency_key),
-          requestFingerprint: fingerprintCreateOrderRequest(request),
-          ttlMilliseconds: settings.collection.orderTtlSeconds * 1000,
-          allowZeroAmountOffset: settings.collection.allowZeroAmountOffset === true,
-          amountOffsetMaximumCents: settings.collection.amountOffsetMaximumCents,
-          amountReductionMaximumCents: settings.collection.amountReductionMaximumCents ?? 0,
-          amountReuseCooldownSeconds: settings.collection.amountReuseCooldownSeconds,
-          checkoutKeyRotationMilliseconds: settings.advanced.checkoutKeyRotationDays *
-            24 * 60 * 60 * 1_000,
-          checkoutTerminalObservationMilliseconds: settings.advanced
-            .checkoutTerminalObservationSeconds * 1_000,
-          webhookTarget: webhookTarget.target,
-          webhookTargetRejection: webhookTarget.rejection,
-          returnUrl: returnUrl.url,
-          returnUrlRejection: returnUrl.rejection,
+          requestFingerprint: fingerprintCreateOrderRequest(request, epay ? 1 : 2),
+          ttlMilliseconds: (request.expires_in_seconds ?? collection.orderTtlSeconds) * 1000,
+          allowZeroAmountOffset: collection.allowZeroAmountOffset === true,
+          amountOffsetMode: collection.amountOffsetMode ?? "INCREASE",
+          amountOffsetMaximumCents: collection.amountOffsetMaximumCents,
+          amountReuseCooldownSeconds: collection.amountReuseCooldownSeconds,
+          checkoutKeyRotationMilliseconds: advanced.checkoutKeyRotationDays * 24 * 60 * 60 * 1_000,
+          checkoutTerminalObservationMilliseconds: advanced.checkoutTerminalObservationSeconds * 1_000,
+          ...webhookTarget,
+          ...returnUrl,
         },
         () => {
           beforeCreate?.();
@@ -247,9 +222,8 @@ export class OrderService {
     );
     switch (result.kind) {
       case "created":
-        return { created: true, order: this.#projectOrder(result.aggregate) };
       case "existing":
-        return { created: false, order: this.#projectOrder(result.aggregate) };
+        return { created: result.kind === "created", order: this.#projectOrder(result.aggregate) };
       case "archived_order":
         throw new OrderError(
           "order_archived",
@@ -266,9 +240,10 @@ export class OrderService {
           "商户订单号已经存在",
         );
       case "webhook_target_rejected":
-        throw webhookTargetOrderError(result.code);
       case "return_url_rejected":
-        throw returnUrlOrderError(result.code);
+        throw new OrderError(result.code, urlRejectionMessages[result.code]);
+      case "no_eligible_amount":
+        throw new OrderError("no_eligible_amount", "按本站调价规则无法生成有效的应付金额，请检查原价和调价方式。");
       case "amount_slots_exhausted":
         throw new OrderError(
           "amount_slots_exhausted",
@@ -284,6 +259,13 @@ export class OrderService {
     );
     if (!aggregate) throw orderNotFound();
     return this.#projectOrder(aggregate);
+  }
+
+  getMany(orderIds: readonly string[]): OrderProjection[] {
+    if (!orderIds.length) return [];
+    const rows = this.#runStoreOperation(() => this.#store.ordersById(this.#owner(), orderIds));
+    if (rows.length !== orderIds.length) throw orderNotFound();
+    return rows.map(row => this.#projectOrder(row));
   }
 
   getByMerchantOrderNumber(merchantOrderNo: string): OrderProjection {
@@ -310,9 +292,9 @@ export class OrderService {
     };
   }
 
-  adminCheckoutToken(orderId: string): string {
+  adminCheckoutToken(orderId: string): string | null {
     const token = this.#store.adminCheckoutToken(orderId);
-    if (!token) throw orderNotFound();
+    if (token === undefined) throw orderNotFound();
     return token;
   }
 
@@ -338,6 +320,17 @@ export class OrderService {
     return this.#projectOrder(aggregate);
   }
 
+  closeNative(identifier: string, byMerchantNo: boolean): OrderProjection {
+    const aggregate = this.#runStoreOperation(() =>
+      this.#store.closeOrder(this.#owner(), identifier, byMerchantNo, true)
+    );
+    if (!aggregate) throw orderNotFound();
+    if (aggregate.order.paymentStatus !== "UNPAID") {
+      throw new OrderError("order_close_not_allowed", "订单已收款或有争议，请查单。");
+    }
+    return this.#projectOrder(aggregate);
+  }
+
   adminClose(input: AdminCloseOrderInput): {
     readonly order: AdminOrderDetailProjection;
     readonly replayed: boolean;
@@ -355,14 +348,24 @@ export class OrderService {
     return this.publicCheckoutContext(token).checkout;
   }
 
-  /** One verified snapshot per read. Only checkout may be sent to the payer. */
-  publicCheckoutContext(token: string) {
+  #readCheckout(token: string) {
     if (!isCanonicalCheckoutToken(token)) throw checkoutNotFound();
     const aggregate = this.#runStoreOperation(() =>
       this.#store.publicCheckoutByTokenDigest(digestCheckoutToken(token)),
     );
     if (!aggregate) throw checkoutNotFound();
     const site = this.#sites?.get(aggregate.order.apiClientId);
+    const identity = {
+      orderId: aggregate.order.orderId,
+      siteId: aggregate.order.apiClientId,
+      siteName: site?.configuration.name ?? null,
+    };
+    return { aggregate, site, identity };
+  }
+
+  /** One verified snapshot per read. Only checkout may be sent to the payer. */
+  publicCheckoutContext(token: string) {
+    const { aggregate, site, identity } = this.#readCheckout(token);
     if (this.#sites && !site) throw new Error("checkout website configuration is missing");
     const assetVersions = site
       ? this.#themes.resolveSiteAssetVersions(
@@ -386,72 +389,28 @@ export class OrderService {
               collectionCodePayload: aggregate.collectionProfile.codePayload,
             }
           : null,
-      checkout: checkoutProjection(aggregate),
-      payment: paymentProjection(aggregate),
-      refund: { status: aggregate.order.refundStatus },
+      ...orderState(aggregate.order),
     };
-    return {
-      checkout,
-      orderId: aggregate.order.orderId,
-      alipayAccountId: aggregate.order.alipayAccountId,
-      siteId: aggregate.order.apiClientId,
-      siteName: site?.configuration.name ?? null,
-    };
+    return { checkout, ...identity, alipayAccountId: aggregate.order.alipayAccountId };
   }
 
-  publicCheckoutLogo(token: string): { readonly version: string; readonly bytes: Uint8Array } | null {
-    if (!isCanonicalCheckoutToken(token)) throw checkoutNotFound();
-    const aggregate = this.#runStoreOperation(() =>
-      this.#store.publicCheckoutByTokenDigest(digestCheckoutToken(token)),
-    );
-    if (!aggregate) throw checkoutNotFound();
-    const site = this.#sites?.get(aggregate.order.apiClientId);
-    const logoBase64 = site?.configuration.policy.display.checkout_logo_png_base64 ?? null;
-    if (!logoBase64) return null;
-    const bytes = decodeVerifiedCheckoutLogoPng(logoBase64);
-    if (!bytes) return null;
-    return {
-      version: checkoutLogoVersion(logoBase64),
-      bytes,
-    };
-  }
-
-  publicCheckoutAsset(token: string, kind: CheckoutAssetKind): CheckoutAssetRecord | null {
-    if (!isCanonicalCheckoutToken(token)) throw checkoutNotFound();
-    const aggregate = this.#runStoreOperation(() =>
-      this.#store.publicCheckoutByTokenDigest(digestCheckoutToken(token)),
-    );
-    if (!aggregate) throw checkoutNotFound();
-    const site = this.#sites?.get(aggregate.order.apiClientId);
-    if (!site) return null;
-    return this.#themes.resolveSiteAsset(
-      site.clientId,
-      site.configuration.policy.display.checkout_theme_id,
-      kind,
-    );
+  publicCheckoutImage(token: string, kind: CheckoutAssetKind | "logo") {
+    const { site, identity } = this.#readCheckout(token);
+    if (!site) return { ...identity, image: null };
+    const display = site.configuration.policy.display;
+    const image = kind === "logo"
+      ? checkoutLogo(display.checkout_logo_png_base64)
+      : this.#themes.resolveSiteAsset(site.clientId, display.checkout_theme_id, kind);
+    return { ...identity, image };
   }
 
   #projectOrder(aggregate: StoredOrderAggregate): OrderProjection {
     return {
-      orderId: aggregate.order.orderId,
-      merchantOrderNo: aggregate.order.merchantOrderNo,
-      requestedAmountCents: aggregate.order.requestedAmountCents,
-      payableAmountCents: aggregate.order.payableAmountCents,
-      receivedAmountCents: aggregate.order.receivedAmountCents,
-      currency: aggregate.order.currency,
-      productName: aggregate.order.productName,
+      ...orderSummary(aggregate.order),
       returnUrl: aggregate.order.returnUrl,
       note: aggregate.order.note,
       checkoutToken: aggregate.checkoutToken,
-      checkout: checkoutProjection(aggregate),
-      payment: paymentProjection(aggregate),
-      refund: { status: aggregate.order.refundStatus },
-      notification: {
-        notifyUrl: aggregate.webhookTarget?.targetUrl ?? null,
-      },
-      createdAt: aggregate.order.createdAt,
-      updatedAt: aggregate.order.updatedAt,
-      version: aggregate.order.version,
+      notification: { notifyUrl: aggregate.webhookTarget?.targetUrl ?? null },
     };
   }
 
@@ -463,37 +422,24 @@ export class OrderService {
 
   #projectAdminOrder(
     aggregate: StoredAdminOrder,
-    accountNames?: ReadonlyMap<string, string> | null,
+    names = this.#accountNameMap(),
   ): AdminOrderSummaryProjection {
-    const names = accountNames !== undefined ? accountNames : this.#accountNameMap();
+    const { order } = aggregate;
     return {
-      orderId: aggregate.order.orderId,
-      apiClientId: aggregate.order.apiClientId,
-      alipayAccountId: aggregate.order.alipayAccountId,
-      alipayAccountName:
-        aggregate.order.alipayAccountId && names
-          ? (names.get(aggregate.order.alipayAccountId) ?? null)
-          : null,
-      providerAccountKey: aggregate.order.providerAccountKey,
-      merchantOrderNo: aggregate.order.merchantOrderNo,
-      requestedAmountCents: aggregate.order.requestedAmountCents,
-      payableAmountCents: aggregate.order.payableAmountCents,
-      receivedAmountCents: aggregate.order.receivedAmountCents,
-      currency: aggregate.order.currency,
-      productName: aggregate.order.productName,
-      checkout: checkoutProjection(aggregate),
-      payment: paymentProjection(aggregate),
-      refund: { status: aggregate.order.refundStatus },
-      eligibleFrom: aggregate.order.eligibleFrom,
-      createdAt: aggregate.order.createdAt,
-      updatedAt: aggregate.order.updatedAt,
-      version: aggregate.order.version,
+      ...orderSummary(order),
+      apiClientId: order.apiClientId,
+      alipayAccountId: order.alipayAccountId,
+      alipayAccountName: order.alipayAccountId ? names?.get(order.alipayAccountId) ?? null : null,
+      providerAccountKey: order.providerAccountKey,
+      eligibleFrom: order.eligibleFrom,
     };
   }
 
   #projectAdminOrderDetail(aggregate: StoredAdminOrderDetail): AdminOrderDetailProjection {
     return {
       ...this.#projectAdminOrder(aggregate),
+      checkoutAvailable: aggregate.checkoutAvailable,
+      origin: aggregate.order.origin,
       note: aggregate.order.note,
       notification: { notifyUrl: aggregate.webhookTarget?.targetUrl ?? null },
       events: aggregate.events,
@@ -515,136 +461,121 @@ export class OrderService {
     }
   }
 
-  #configuredSettings(site: SiteSnapshot | null): {
-    readonly collection: CollectionSettings;
-    readonly providerAccountKey: string;
-    readonly webhook: RuntimeSettingsSnapshot["webhook"];
-    readonly advanced: RuntimeSettingsSnapshot["advanced"];
-  } {
+  #orderPolicy(site: SiteSnapshot | null) {
     const settings = this.#settings();
     if (!this.#accounts && (
       settings.collection === null ||
       !isProductionProvider(settings.provider) ||
       settings.activeProviderAccountKey === null
     )) {
-      throw new OrderError(
-        "system_not_configured",
-        "收款配置未完成",
-      );
+      throw new OrderError("system_not_configured", "收款配置未完成");
     }
-    const policy = site?.configuration.policy;
+
     let collection: CollectionSettings;
-    if (policy) {
-      collection = { codePayload: settings.collection?.codePayload ?? "", orderTtlSeconds: policy.orders.order_ttl_seconds, allowZeroAmountOffset: policy.orders.allow_zero_amount_offset === true, amountOffsetMaximumCents: policy.orders.amount_offset_maximum_cents, amountReductionMaximumCents: policy.orders.amount_reduction_maximum_cents, amountReuseCooldownSeconds: policy.orders.amount_reuse_cooldown_seconds };
-    } else if ("webhook" in settings) {
-      if (!settings.collection) throw new OrderError("system_not_configured", "收款配置未完成");
-      collection = settings.collection;
+    let webhook: OrderNotificationPolicy;
+    if (site) {
+      const { orders } = site.configuration.policy;
+      collection = {
+        codePayload: settings.collection?.codePayload ?? "",
+        orderTtlSeconds: orders.order_ttl_seconds,
+        allowZeroAmountOffset: orders.allow_zero_amount_offset,
+        amountOffsetMode: orders.amount_offset_mode,
+        amountOffsetMaximumCents: orders.amount_offset_maximum_cents,
+        amountReuseCooldownSeconds: orders.amount_reuse_cooldown_seconds,
+      };
+      webhook = {
+        enabled: site.configuration.notifications_enabled,
+        allowedOrigin: site.configuration.notification_origin,
+        // Verify the encrypted record even for a request without a callback. Do not retain the key.
+        hasSecret: this.#sites!.notificationSecret(site.clientId) !== null,
+      };
     } else {
-      throw new Error("website order policy is required");
+      if (!("webhook" in settings)) throw new Error("website order policy is required");
+      if (!settings.collection) throw new OrderError("system_not_configured", "收款配置未完成");
+      if (!settings.webhook) throw new Error("website notification policy is required");
+      collection = settings.collection;
+      const { enabled, allowedOrigin, secret } = settings.webhook;
+      webhook = { enabled, allowedOrigin, hasSecret: secret !== null };
     }
-    const webhook = site && policy ? {
-      enabled: site.configuration.notifications_enabled, allowedOrigin: site.configuration.notification_origin,
-      secret: this.#sites!.notificationSecret(site.clientId), signingKeyFingerprint: null,
-      timeoutMilliseconds: policy.notification_delivery.timeout_milliseconds, maximumAttempts: policy.notification_delivery.maximum_attempts,
-      retryBaseMilliseconds: policy.notification_delivery.retry_base_seconds * 1000, retryMaximumMilliseconds: policy.notification_delivery.retry_maximum_seconds * 1000,
-    } : "webhook" in settings ? settings.webhook : null;
-    if (!webhook) throw new Error("website notification policy is required");
-    return {
-      collection,
-      providerAccountKey: settings.activeProviderAccountKey ?? "primary",
-      webhook,
-      advanced: settings.advanced,
-    };
-  }
-
-  #prepareWebhookTarget(
-    request: CreateOrderRequest,
-    webhook: RuntimeSettingsSnapshot["webhook"],
-    format: WebhookTargetFormat,
-  ): WebhookTargetDecision {
-    if (request.notify_url === undefined) return { target: null };
-    if (!webhook.enabled) {
-      return {
-        target: null,
-        rejection: { url: request.notify_url, code: "webhook_disabled", format },
-      };
-    }
-    if (webhook.allowedOrigin === null || (format === "NATIVE_JSON_V1" && webhook.secret === null)) {
-      throw new OrderError(
-        "system_not_configured",
-        "通知功能尚未完成配置",
-      );
-    }
-    try {
-      return {
-        target: prepareWebhookTarget(request.notify_url, webhook.allowedOrigin, format),
-      };
-    } catch (error) {
-      if (!(error instanceof WebhookTargetError)) throw error;
-      return {
-        target: null,
-        rejection: { url: request.notify_url, code: error.code, format },
-      };
-    }
-  }
-
-  #prepareReturnUrl(
-    request: CreateOrderRequest,
-    allowedOrigin: string | null,
-  ): ReturnUrlDecision {
-    if (request.return_url === undefined) return { url: null };
-    try {
-      return { url: prepareReturnUrl(request.return_url, allowedOrigin) };
-    } catch (error) {
-      if (!(error instanceof ReturnUrlError)) throw error;
-      return {
-        url: null,
-        rejection: { url: request.return_url, code: error.code },
-      };
-    }
+    const providerAccountKey = settings.activeProviderAccountKey ?? "primary";
+    return { collection, providerAccountKey, webhook, advanced: settings.advanced };
   }
 }
 
-function webhookTargetOrderError(code: WebhookTargetErrorCode): OrderError {
-  switch (code) {
-    case "webhook_disabled":
-      return new OrderError(
-        code,
-        "通知功能未启用，不能为新订单设置 notify_url",
-      );
-    case "webhook_target_not_allowed":
-      return new OrderError(
-        code,
-        "notify_url 必须位于部署配置允许的 HTTPS origin",
-      );
-    case "webhook_target_invalid":
-      return new OrderError(code, "notify_url 格式无效");
+// The store must check for a matching replay before rejecting a URL under a changed policy.
+function prepareOrderWebhook(
+  url: string | undefined,
+  policy: OrderNotificationPolicy,
+  format: WebhookTargetFormat,
+): Pick<CreateStoredOrderInput, "webhookTarget" | "webhookTargetRejection"> {
+  if (url === undefined) return { webhookTarget: null };
+  if (!policy.enabled) {
+    return { webhookTargetRejection: { url, code: "webhook_disabled", format } };
+  }
+  if (policy.allowedOrigin === null || (format === "NATIVE_JSON_V2" && !policy.hasSecret)) {
+    throw new OrderError("system_not_configured", "通知功能尚未完成配置");
+  }
+  try {
+    return { webhookTarget: prepareWebhookTarget(url, policy.allowedOrigin, format) };
+  } catch (error) {
+    if (!(error instanceof WebhookTargetError)) throw error;
+    return { webhookTargetRejection: { url, code: error.code, format } };
   }
 }
 
-function returnUrlOrderError(code: ReturnUrlErrorCode): OrderError {
-  switch (code) {
-    case "return_url_invalid":
-      return new OrderError(code, "return_url 格式无效");
-    case "return_url_not_allowed":
-      return new OrderError(code, "return_url 必须位于后台配置允许的 HTTPS origin");
+function prepareOrderReturnUrl(
+  url: string | undefined,
+  allowedOrigin: string | null,
+): Pick<CreateStoredOrderInput, "returnUrl" | "returnUrlRejection"> {
+  if (url === undefined) return { returnUrl: null };
+  try {
+    return { returnUrl: prepareReturnUrl(url, allowedOrigin) };
+  } catch (error) {
+    if (!(error instanceof ReturnUrlError)) throw error;
+    return { returnUrlRejection: { url, code: error.code } };
   }
 }
 
-function checkoutProjection(aggregate: Pick<StoredOrderAggregate, "order">) {
+const urlRejectionMessages: Record<WebhookTargetErrorCode | ReturnUrlErrorCode, string> = {
+  webhook_disabled: "通知功能未启用，不能为新订单设置 notify_url",
+  webhook_target_not_allowed: "notify_url 必须位于部署配置允许的 HTTPS origin",
+  webhook_target_invalid: "notify_url 格式无效",
+  return_url_invalid: "return_url 格式无效",
+  return_url_not_allowed: "return_url 必须位于后台配置允许的 HTTPS origin",
+};
+
+function checkoutLogo(base64: string | null) {
+  if (!base64) return null;
+  const content = decodeVerifiedCheckoutLogoPng(base64);
+  return content ? { content, version: checkoutLogoVersion(base64), mime_type: "image/png" } : null;
+}
+
+function orderState(order: PaymentOrder): OrderStateProjection {
   return {
-    status: aggregate.order.checkoutStatus,
-    expiresAt: aggregate.order.expiresAt,
-    closedAt: aggregate.order.closedAt,
-  } as const;
+    checkout: { status: order.checkoutStatus, expiresAt: order.expiresAt, closedAt: order.closedAt },
+    payment: {
+      status: order.paymentStatus,
+      basis: order.paymentBasis,
+      receivedAmountCents: order.receivedAmountCents,
+    },
+    refund: { status: order.refundStatus },
+  };
 }
 
-function paymentProjection(aggregate: Pick<StoredOrderAggregate, "order">) {
+function orderSummary(order: PaymentOrder) {
   return {
-    status: aggregate.order.paymentStatus,
-    basis: aggregate.order.paymentBasis,
-    receivedAmountCents: aggregate.order.receivedAmountCents,
-  } as const;
+    orderId: order.orderId,
+    merchantOrderNo: order.merchantOrderNo,
+    requestedAmountCents: order.requestedAmountCents,
+    payableAmountCents: order.payableAmountCents,
+    receivedAmountCents: order.receivedAmountCents,
+    currency: order.currency,
+    productName: order.productName,
+    ...orderState(order),
+    createdAt: order.createdAt,
+    updatedAt: order.updatedAt,
+    version: order.version,
+  };
 }
 
 function orderNotFound(): OrderError {

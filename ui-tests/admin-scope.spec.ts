@@ -49,6 +49,91 @@ test("a failed release refresh hides stale commands across navigation and channe
   await expect(failure).toHaveCount(0);
 });
 
+test("expanding release notes and upgrade commands leaves services and backups in place", async ({ page, manifest }) => {
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  await page.route("**/system/update?*", route => route.fulfill({ json: { data: {
+    status: "update_available", current_version: "1.2.0", latest_version: "2.0.0",
+    release_url: "https://github.com/Mashiro0619/PerPay/releases/tag/v2.0.0",
+    checked_at: "2026-10-02T00:00:00Z", published_at: "2026-10-01T00:00:00Z",
+    breaking_changes: "升级前请核对商户接口。", upgrade_notes: "备份数据库并保留原主密钥。",
+    release_notes: "收银台、订单与通知的更新说明。\n".repeat(18),
+  } } }));
+  await login(page, manifest);
+  await page.goto(manifest.origin + "/admin/system");
+  const services = page.locator("section").filter({ has: page.getByRole("heading", { name: "后台服务状态" }) });
+  const backups = page.getByRole("heading", { name: /^备份文件/ });
+  const updates = page.getByRole("heading", { name: "版本与更新" });
+  await expect(page.getByText("支付宝流水同步", { exact: true })).toBeVisible();
+  await expect(page.getByText("此版本包含破坏性变更")).toBeVisible();
+  const measure = async () => ({
+    services: await services.evaluate(el => el.getBoundingClientRect().height),
+    backups: await backups.evaluate(el => el.getBoundingClientRect().top + window.scrollY),
+  });
+  const initial = await measure();
+  await page.getByRole("button", { name: "本次更新内容" }).click();
+  await page.getByRole("button", { name: "Docker 升级命令" }).click();
+  const review = page.getByRole("checkbox", { name: /我已核对/ });
+  await expect(review).toBeVisible();
+  await expect(page.getByText("Bash 升级脚本")).toHaveCount(0);
+  await review.click();
+  await expect(page.getByText("Bash 升级脚本")).toBeVisible();
+  expect(await measure()).toEqual(initial);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect.poll(async () => (await backups.boundingBox())!.y > (await updates.boundingBox())!.y).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+});
+
+test("first collection guide stays after account setup until the first order", async ({ page, manifest }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const orders = (url: URL) => url.origin === manifest.origin && url.pathname === "/api/admin/v1/orders";
+  await page.route(orders, async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), data: [] } });
+  });
+  await login(page, manifest);
+  await expect(page.getByText("3 步完成首次收款配置")).toBeVisible();
+  await expect(page.getByText(/^已绑定「/)).toBeVisible();
+  await page.unroute(orders);
+  await page.reload();
+  await expect(page.locator("main tbody tr").first()).toBeVisible();
+  await expect(page.getByText("3 步完成首次收款配置")).toHaveCount(0);
+});
+
+test("settings labels and site controls fit narrow screens with enlarged text", async ({ page, manifest }) => {
+  await login(page, manifest);
+  const site = manifest.routes.find(path => /^\/sites\/[^/]+\/settings$/.test(path));
+  expect(site).toBeTruthy();
+  for (const [path, label] of [
+    ["/settings/security", "管理员密码"],
+    ["/settings/defaults", "自定义查账间隔"],
+    [`${site}/policy`, "按权重分配"],
+    [`${site}/integration`, "易支付 V2"],
+  ] as const) {
+    await page.goto(manifest.origin + "/admin" + path);
+    await expect(page.getByText(label, { exact: true }).first()).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+    for (const [width, scale] of [[320, 125], [390, 200]] as const) {
+      await page.setViewportSize({ width, height: 844 });
+      const result = await page.evaluate(percent => {
+        document.documentElement.style.fontSize = percent + "%";
+        const labels = [...document.querySelectorAll('main [role="tab"]')].map(tab => {
+          const range = document.createRange();
+          range.selectNodeContents(tab);
+          return range.getBoundingClientRect();
+        });
+        return {
+          width: document.documentElement.scrollWidth,
+          overlap: labels.some((a, i) => labels.slice(i + 1).some(b =>
+            a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom)),
+        };
+      }, scale);
+      expect(result.width, path).toBeLessThanOrEqual(width + 1);
+      expect(result.overlap, path).toBe(false);
+    }
+  }
+});
+
 test("daily amounts and totals fit narrow screens with enlarged text", async ({ page, manifest }) => {
   await page.setViewportSize({ width: 320, height: 812 });
   await page.route("**/system/analytics?*", async route => {
@@ -79,13 +164,34 @@ test("daily amounts and totals fit narrow screens with enlarged text", async ({ 
   }
 });
 
-test("switching sites clears previous orders and treats unavailable counts as unknown", async ({ page, manifest }) => {
-  await login(page, manifest);
-  const response = await page.request.get(manifest.origin + "/api/admin/v1/sites");
+test("encoded route names keep the order request in the selected site", async ({ page, manifest }) => {
+  // The overview starts its own order request after the shell mounts.
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === "/api/admin/v1/orders" && response.ok()),
+    login(page, manifest),
+  ]);
+  const site = manifest.routes.find(path => /^\/sites\/[^/]+\/settings$/.test(path))!.split("/")[2];
+  const requests: string[] = [];
+  page.on("request", request => {
+    const { pathname } = new URL(request.url());
+    if (pathname.startsWith("/api/admin/v1/") && pathname.endsWith("/orders")) requests.push(pathname);
+  });
+  await page.goto(manifest.origin + "/admin/%53it%65s/" + site + "/OrDers");
+  await expect(page.getByRole("navigation", { name: "单站点导航" })).toBeVisible();
+  await expect(page.locator("main tr[data-row-id]").first()).toBeVisible();
+  expect(requests).toEqual(["/api/admin/v1/sites/" + site + "/orders"]);
+});
+
+async function demoWorkspaces(page: Page, origin: string) {
+  const response = await page.request.get(origin + "/api/admin/v1/sites");
   const sites = (await response.json()).data as { client_id: string; configuration: { name: string } }[];
   const id = (name: string) => sites.find(s => s.configuration.name === name)!.client_id;
-  const first = id("示例网站 A");
-  const second = id("示例网站 B");
+  return { first: id("示例网站 A"), second: id("示例网站 B") };
+}
+
+test("switching sites clears previous orders and treats unavailable counts as unknown", async ({ page, manifest }) => {
+  await login(page, manifest);
+  const { first, second } = await demoWorkspaces(page, manifest.origin);
   await page.goto(manifest.origin + "/admin/sites/" + first);
   const metrics = page.getByLabel("核心收款指标");
   const row = page.locator("main tbody tr").first();
@@ -112,6 +218,30 @@ test("switching sites clears previous orders and treats unavailable counts as un
   await recovered;
   await expect(metrics).not.toContainText("暂时无法获取");
 });
+
+for (const [list, resource] of [
+  ["notifications", "webhooks/deliveries"],
+  ["work-items", "work-items"],
+] as const) {
+  test(`switching workspaces removes old ${list} rows before the next response`, async ({ page, manifest }) => {
+    await login(page, manifest);
+    const { first, second } = await demoWorkspaces(page, manifest.origin);
+    await page.goto(`${manifest.origin}/admin/sites/${first}/${list}`);
+    const main = page.locator("main");
+    await expect(main).toContainText("DEMO_ORDER_");
+    const next = `/sites/${second}/${resource}`;
+    const hold = await holdRequest(page, url => url.pathname.endsWith(next));
+    try {
+      await page.locator('[aria-description="切换工作区"]').first().click();
+      await page.getByRole("option").filter({ hasText: "示例网站 B" }).click();
+      await hold.started;
+      await expect(main).not.toContainText("DEMO_ORDER_");
+    } finally {
+      hold.release();
+    }
+    await expect(main).toContainText("DEMO_ORDER_");
+  });
+}
 
 test("the first site status change keeps the tab counts and positions while clearing old cards", async ({ page, manifest }) => {
   await login(page, manifest);
@@ -190,13 +320,14 @@ test("a site beyond the first page remains searchable and keeps its own workspac
     route => route.fulfill({ json: { data: firstPage, page: { next_cursor: firstPage.at(-1)!.client_id } } }));
   await page.goto(manifest.origin + "/admin/sites");
   const switcher = page.locator('[aria-description="切换工作区"]').first();
-  await expect(switcher).toHaveAttribute("aria-label", /全部网站 · \d+\+/u);
+  await expect(switcher).toHaveAccessibleName(/全部网站 · \d+\+/u);
   await switcher.click();
   await page.getByPlaceholder("搜索业务网站…").fill(target.configuration.name);
   await page.getByRole("option").filter({ hasText: target.configuration.name }).click();
-  await expect(switcher).toHaveAttribute("aria-label", /示例网站 B 单站点/u);
+  const scopedName = /^示例网站 B \S+ · 单站点 · (?:接单中|已暂停)$/u;
+  await expect(switcher).toHaveAccessibleName(scopedName);
   await page.goto(manifest.origin + "/admin/sites/" + target.client_id + "/settings");
-  await expect(switcher).toHaveAttribute("aria-label", /示例网站 B 单站点/u);
+  await expect(switcher).toHaveAccessibleName(scopedName);
 });
 
 test("searching orders for uppercase ALL sends q=ALL and preserves the query URL", async ({ page, manifest }) => {
@@ -229,7 +360,7 @@ test("narrow recent orders keep the full order number and show the offset only i
   await page.evaluate(() => document.fonts.ready);
   const number = row.getByTitle(/^DEMO_ORDER/);
   await expect(row).toContainText(/(?:应付|实收) ¥[\d,.]+/);
-  await expect(row).not.toContainText("尾数");
+  await expect(row).not.toContainText(/尾数|调价/);
   await expect(number).toBeVisible();
   const topDelta = await tab.evaluate((el, link) =>
     Math.abs(el.getBoundingClientRect().top - link.getBoundingClientRect().top), await all.elementHandle());
@@ -240,7 +371,8 @@ test("narrow recent orders keep the full order number and show the offset only i
   expect(await number.innerText()).toBe(orderNo);
   await row.click();
   await expect(page.getByRole("dialog")).toContainText(orderNo!);
-  await expect(page.getByRole("dialog")).toContainText("付款尾数");
+  await expect(page.getByRole("dialog")).toContainText("调价金额");
+  await expect(page.getByRole("dialog")).toContainText("+¥0.01");
 });
 
 test("ledger references fit a narrow desktop and matches keep both identifiers", async ({ page, manifest }) => {

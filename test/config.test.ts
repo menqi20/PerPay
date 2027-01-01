@@ -121,6 +121,61 @@ describe("deployment configuration", () => {
     });
   }
 
+  it("rechecks a startup link in progress but refuses a persistent hard link", (t) => {
+    const root = mkdtempSync(resolve(tmpdir(), "perpay-config-publishing-"));
+    const directory = resolve(root, "keys");
+    const env = {
+      PERPAY_DATA_DIR: resolve(root, "data"), PERPAY_BACKUP_DIR: resolve(root, "backups"),
+      PERPAY_SECRETS_DIR: directory,
+    };
+    const key = resolve(directory, "master-key");
+    const staged = resolve(directory, "pending");
+    try {
+      const first = loadConfig(env);
+      fs.linkSync(key, staged);
+      assert.throws(() => loadConfig(env), /private ordinary file/);
+      const inspect = fs.lstatSync;
+      const pending = t.mock.method(fs, "lstatSync", (path: fs.PathLike, options?: fs.StatOptions) => {
+        const stat = inspect(path, options);
+        if (path === key && stat?.nlink === 2) fs.unlinkSync(staged);
+        return stat;
+      });
+      syncBuiltinESMExports();
+      try {
+        assert.deepEqual(loadConfig(env).masterKey, first.masterKey);
+      } finally {
+        pending.mock.restore();
+        syncBuiltinESMExports();
+      }
+    } finally {
+      assert.equal(resolve(root, ".."), resolve(tmpdir()));
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("removes an incomplete master key on a failed write without publishing it", () => {
+    const root = mkdtempSync(resolve(tmpdir(), "perpay-config-short-write-"));
+    const directory = resolve(root, "secrets");
+    const write = fs.writeFileSync;
+    fs.writeFileSync = (file, _data, options) => {
+      write(file, "partial", options);
+      throw Object.assign(new Error("injected write failure"), { code: "ENOSPC" });
+    };
+    syncBuiltinESMExports();
+    try {
+      assert.throws(() => loadConfig({
+        PERPAY_DATA_DIR: resolve(root, "data"), PERPAY_BACKUP_DIR: resolve(root, "backups"),
+        PERPAY_SECRETS_DIR: directory,
+      }), /injected write failure/);
+      assert.deepEqual(readdirSync(directory), []);
+    } finally {
+      fs.writeFileSync = write;
+      syncBuiltinESMExports();
+      assert.equal(resolve(root, ".."), resolve(tmpdir()));
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("fails closed and removes its temporary key on publication errors", () => {
     const root = mkdtempSync(resolve(tmpdir(), "perpay-config-key-error-"));
     const originalLink = fs.linkSync;
@@ -149,6 +204,28 @@ describe("deployment configuration", () => {
       loadConfig({ PERPAY_MASTER_KEY: MASTER_KEY, PERPAY_HOST: "127.0.0.1" }).host,
       "127.0.0.1",
     );
+  });
+
+  it("resolves a directory created by another process during the storage checks", (t) => {
+    const root = mkdtempSync(resolve(tmpdir(), "perpay-config-path-race-"));
+    const directory = resolve(root, "keys");
+    const inspect = fs.lstatSync;
+    const arrival = t.mock.method(fs, "lstatSync", (path: fs.PathLike, options?: fs.StatOptions) => {
+      if (path === directory && !existsSync(directory)) fs.mkdirSync(directory);
+      return inspect(path, options);
+    });
+    syncBuiltinESMExports();
+    try {
+      const env = { PERPAY_DATA_DIR: resolve(root, "data"), PERPAY_SECRETS_DIR: directory, PERPAY_MASTER_KEY: MASTER_KEY };
+      assert.throws(() => loadConfig({ ...env, PERPAY_BACKUP_DIR: resolve(directory, "nested") }), /must be separate/);
+      assert.equal(existsSync(directory), true);
+      assert.equal(loadConfig({ ...env, PERPAY_BACKUP_DIR: resolve(root, "backups") }).port, 6190);
+    } finally {
+      arrival.mock.restore();
+      syncBuiltinESMExports();
+      assert.equal(resolve(root, ".."), resolve(tmpdir()));
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("keeps data and backup storage separate", () => {

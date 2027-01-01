@@ -2,7 +2,7 @@ import { useState } from "react";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
-import { MultiFacetedFilter, type FacetOption } from "../src/components/faceted-filter";
+import { FacetedFilter, MultiFacetedFilter, type FacetOption } from "../src/components/faceted-filter";
 import {
   apiSiteBodyScope,
   apiSiteQueryParam,
@@ -39,7 +39,43 @@ describe("site-filter helpers", () => {
   });
 });
 
+describe("FacetedFilter", () => {
+  it("excludes the all option from search and closes when selecting the same value to clear", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    const props = { label: "网站", value: "site_b", allValue: "ALL", onChange };
+    const options = [{ value: "ALL", label: "全部网站" }, ...OPTIONS];
+    const { rerender } = render(<FacetedFilter {...props} options={options} />);
+    await user.click(screen.getByRole("button", { name: /示例网站 B/ }));
+    expect(screen.getByRole("listbox")).toHaveAccessibleName("搜索结果");
+    expect(screen.queryByPlaceholderText("搜索网站…")).not.toBeInTheDocument();
+    expect(screen.queryByText("全部网站")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("option", { name: "示例网站 B" }));
+    expect(onChange).toHaveBeenLastCalledWith("ALL");
+    expect(screen.getByRole("button", { name: /示例网站 B/ })).toHaveAttribute("aria-expanded", "false");
+
+    rerender(<FacetedFilter {...props} options={[...options, { value: "site_g", label: "示例网站 G" }]} />);
+    await user.click(screen.getByRole("button", { name: /示例网站 B/ }));
+    await user.type(await screen.findByPlaceholderText("搜索网站…"), "site_g{Enter}");
+    expect(onChange).toHaveBeenLastCalledWith("site_g");
+  });
+});
+
 describe("MultiFacetedFilter", () => {
+  it("uses the latest values and handler for an unchanged option in an open popover", async () => {
+    const user = userEvent.setup();
+    const first = vi.fn();
+    const second = vi.fn();
+    const { rerender } = render(
+      <MultiFacetedFilter label="网站" values={[]} options={OPTIONS} onChange={first} />,
+    );
+    await user.click(screen.getByRole("button", { name: /网站/ }));
+    rerender(<MultiFacetedFilter label="网站" values={["hidden"]} options={OPTIONS} onChange={second} />);
+    await user.click(screen.getByText("示例网站 B"));
+    expect(first).not.toHaveBeenCalled();
+    expect(second).toHaveBeenCalledExactlyOnceWith(["hidden", "site_b"]);
+  });
+
   it("keeps the popover open during multi-selection in pill variant and clears cleanly", async () => {
     const user = userEvent.setup();
     const changes: string[][] = [];

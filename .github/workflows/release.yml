@@ -107,6 +107,8 @@ jobs:
           echo "tag_object=${tag_object}" >> "$GITHUB_OUTPUT"
           echo "commit=${release_commit}" >> "$GITHUB_OUTPUT"
 
+      - uses: ./.github/actions/native-v2-baseline
+
       - name: Run release checks
         run: |
           npm run api:check
@@ -329,14 +331,14 @@ jobs:
         run: |
           set -euo pipefail
           docker pull "$CANDIDATE_IMAGE"
-          for baseline in 1.1.0 1.1.1; do
-            docker pull "${IMAGE_NAME}:${baseline}"
+          for baseline in 1.2.0 1.2.1; do
+            docker pull "${IMAGE_NAME}:$baseline"
             node scripts/validation/run-linux-validation.mjs --phase=upgrade \
-              --baseline-image="${IMAGE_NAME}:${baseline}" --baseline-version="$baseline" \
+              --baseline-image="${IMAGE_NAME}:$baseline" --baseline-version="$baseline" \
               --candidate-image="$CANDIDATE_IMAGE"
           done
           node scripts/validation/run-linux-validation.mjs --phase=storage \
-            --baseline-image="${IMAGE_NAME}:1.1.1" --baseline-version=1.1.1 \
+            --baseline-image="${IMAGE_NAME}:1.2.0" --baseline-version=1.2.0 \
             --candidate-image="$CANDIDATE_IMAGE"
           node scripts/validation/run-linux-validation.mjs --phase=recovery \
             --candidate-image="$CANDIDATE_IMAGE"

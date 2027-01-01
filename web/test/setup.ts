@@ -1,11 +1,13 @@
-import "@testing-library/jest-dom/vitest";
+import * as jestDomMatchers from "@testing-library/jest-dom/matchers";
+import type {} from "@testing-library/jest-dom/vitest";
 import { cleanup, configure } from "@testing-library/react";
-import { afterEach, beforeEach, vi } from "vitest";
+import { afterEach, beforeEach, expect, vi } from "vitest";
 
 import { queryClient } from "../src/api/client";
 import { matchesTestMedia } from "./media-query";
 import { alipayAccount } from "./fixtures";
 
+expect.extend(jestDomMatchers);
 configure({ asyncUtilTimeout: 5000 });
 
 class TestResizeObserver {

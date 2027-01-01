@@ -1,6 +1,9 @@
+import { encodeEvidence } from "../infrastructure/evidence.ts";
 import { HealthProbeCache } from "../infrastructure/health-probe-cache.ts";
-import { readAdminAccess, readRecoverableAdminAccess } from "../settings/admin-access.ts";
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { postedWebhookEventsV2, serializeWebhookBodyV2 } from "../orders/native.ts";
+import { inspectAdminAccess } from "../settings/admin-access.ts";
+import { withinCodePointLimit } from "../shared/text.ts";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
   closeSync,
   existsSync,
@@ -18,33 +21,32 @@ import {
 } from "../infrastructure/storage/fs.ts";
 export { sha256FileSync };
 import { basename, dirname, resolve } from "node:path";
-import { performance } from "node:perf_hooks";
+import { databaseTimeMilliseconds, OrderClock, storedOrderTime } from "./order-clock.ts";
 import { DatabaseSync, backup as sqliteBackup } from "node:sqlite";
 
 import {
   BASELINE_V53_MIGRATION,
   BASELINE_V54_MIGRATION,
+  BASELINE_V55_MIGRATION,
   UPGRADE_MIGRATIONS,
   migrationChecksum,
 } from "./migrations.ts";
-import {
-  LEGACY_MIGRATIONS_V1_TO_V52,
-  V51_SCHEMA_CATALOG_SHA256,
-  V52_SCHEMA_CATALOG_SHA256,
-} from "./legacy-manifest.ts";
+import { LEGACY_MIGRATIONS_V1_TO_V52 } from "./legacy-manifest.ts";
 import { currentAuditContext, inspectAuditContexts } from "../audit/context.ts";
 import { countAdminOperationViolations } from "./admin-operation-integrity.ts";
-import { settledPaymentIdentitySql } from "../reconciliation/payment-identity.ts";
+import { preparePaymentIdentity, settledPaymentIdentitySql } from "../reconciliation/payment-identity.ts";
 import { countSiteDomainViolations } from "../sites/integrity.ts";
 import { countEpayDomainViolations } from "../epay/integrity.ts";
 import { epayRequestFingerprint, EMPTY_WEBHOOK_BODY_FINGERPRINT } from "../notifications/epay.ts";
-import type { WebhookTargetFormat } from "../notifications/model.ts";
 import { countAlipayAccountDomainViolations } from "../alipay-accounts/integrity.ts";
 import {
+  type LedgerConflictOperationRequest,
+  type LedgerConflictType,
+  type LedgerDirection,
+  type ParsedOccurredAt,
   conflictFingerprint,
   ledgerConflictOperationEvidence,
-  ledgerConflictOperationFingerprint,
-  ledgerConflictOperationRequest,
+  ledgerConflictOperationKey,
   normalizeProviderIdentity,
   pageVariantConflictFingerprint,
   parseOccurredAtWithPrecision,
@@ -68,23 +70,22 @@ import {
   syncDirectory,
 } from "./maintenance-lock.ts";
 import {
+  type PreparedWebhookTarget,
+  webhookBodyFingerprint,
   prepareWebhookTarget,
   webhookDeliveryRequestFingerprint,
 } from "../notifications/model.ts";
 import {
   candidateEvidence,
-  candidateFingerprint,
   RECONCILIATION_RULE_VERSION,
   financialExceptionDetailsFingerprint,
   financialExceptionFingerprint,
   financialExceptionResolutionFingerprint,
   financialOperationEvidence,
-  financialOperationFingerprint,
   manualSettlementEvidence,
   outboxPayloadFingerprint,
   refundRecordEvidence,
   type FinancialExceptionType,
-  type FinancialOperationFingerprintInput,
   type FinancialOperationType,
 } from "../reconciliation/model.ts";
 import { APP_VERSION, DATABASE_COMPATIBILITY } from "../version.ts";
@@ -101,16 +102,18 @@ import {
   inspectDatabaseStorageHeadroom,
   inspectStorageHeadroom,
 } from "../infrastructure/storage/capacity.ts";
+import { retainReader } from "./search.ts";
 import { StartupLeaseHeartbeat } from "./startup-lease-heartbeat.ts";
-import { configureTemporaryStorage, openIntegrityDatabase } from "./connection.ts";
+import { assertChangedOnce } from "./statement.ts";
+import { configureTemporaryStorage, hasTables, immediateTransaction, openIntegrityDatabase, tableExists } from "./connection.ts";
+import {
+  acquireLease, ensureLeaseTable, readLease, releaseLease, renewLease,
+  LEASE_KEY, LEASE_TTL_MS, LeaseOwnershipChanged,
+} from "./lease.ts";
 
 const SQLITE_TIMEOUT_MS = 5_000;
-const LEASE_TTL_MS = 30_000;
 const LEASE_HEARTBEAT_MS = 10_000;
 const LEASE_BUSY_RETRY_MS = [1_000, 2_000, 4_000] as const;
-const LEASE_KEY = 1;
-
-class LeaseOwnershipChanged extends Error {}
 
 /** The caller must not access business data until ownership is confirmed. */
 export class DatabaseLeaseUnavailable extends Error {}
@@ -163,11 +166,6 @@ interface AppliedMigration {
   readonly checksum: string | null;
 }
 
-interface LeaseRow {
-  readonly owner_token: string;
-  readonly expires_at: bigint | number;
-}
-
 export class AppDatabase {
   readonly #connection: DatabaseSync;
   readonly #databasePath: string;
@@ -175,11 +173,12 @@ export class AppDatabase {
   readonly #leaseHeartbeat: NodeJS.Timeout;
   readonly #onLeaseLost: (() => void) | undefined;
   readonly #file: { dev: bigint; ino: bigint };
+  #closeReader: (() => Promise<void>) | undefined;
   #leaseRetry: NodeJS.Timeout | undefined;
   #leaseRetries = 0;
-  readonly #wallClockAnchorMs: number;
-  readonly #monotonicAnchorMs: number;
+  readonly #clock: OrderClock;
   readonly #probeSchema = new HealthProbeCache<boolean>();
+  readonly #verifiedCatalog = { stamp: "" };
   #closed = false;
   #leaseLost = false;
   #leaseConfirmedUntil: number;
@@ -191,8 +190,7 @@ export class AppDatabase {
     this.#onLeaseLost = options.onLeaseLost;
     this.#file = statSync(databasePath, { bigint: true });
     this.#leaseConfirmedUntil = this.#ownedExpiry();
-    this.#wallClockAnchorMs = Date.now();
-    this.#monotonicAnchorMs = performance.now();
+    this.#clock = new OrderClock();
     this.#leaseHeartbeat = setInterval(() => this.#heartbeat(), LEASE_HEARTBEAT_MS);
     this.#leaseHeartbeat.unref();
   }
@@ -245,8 +243,15 @@ export class AppDatabase {
       }
       startupLeaseHeartbeat.assertHealthy();
       initializeFreshRuntimeConfiguration(connection);
-      initializeRuntimeSecrets(connection);
-      assertDatabaseIntegrity(connection, "database integrity check failed");
+      initializeCheckoutKey(connection);
+      preparePaymentIdentity(connection);
+      // Verify checkout history and the rest of the data on the same WAL snapshot.
+      connection.exec("BEGIN");
+      try {
+        assertIntegrityResult(inspectIntegrity(connection, "startup"), "database integrity check failed");
+      } finally {
+        if (connection.isTransaction) connection.exec("ROLLBACK");
+      }
       recordApplicationVersion(connection);
       startupLeaseHeartbeat.assertHealthy();
       await startupLeaseHeartbeat.stop(true);
@@ -297,9 +302,7 @@ export class AppDatabase {
       if (row === undefined || Number(row.probe) !== 1) {
         return { ok: false, result: "probe_failed" };
       }
-      const lease = this.#connection
-        .prepare("SELECT owner_token, expires_at FROM app_lease WHERE lease_key = ?")
-        .get(LEASE_KEY) as LeaseRow | undefined;
+      const lease = readLease(this.#connection);
       if (!lease || lease.owner_token !== this.#leaseToken || Number(lease.expires_at) <= Date.now()) {
         return { ok: false, result: "database_lease_lost" };
       }
@@ -310,27 +313,18 @@ export class AppDatabase {
       }
       const schemaValid = probe
         ? this.#probeSchema.read("schema", () => validateSchema(this.#connection))
-        : validateSchema(this.#connection);
+        : validateSchema(this.#connection, { catalog: this.#verifiedCatalog });
       if (!probe) this.#probeSchema.replace("schema", schemaValid);
       if (!schemaValid) {
         return { ok: false, result: "database_schema_invalid" };
       }
       if (tableExists(this.#connection, "order_clock")) {
-        const row = this.#connection
-          .prepare("SELECT last_now_ms FROM order_clock WHERE singleton_key = 1")
-          .get() as { last_now_ms: bigint | number } | undefined;
-        const logicalNow = row ? Number(row.last_now_ms) : Number.NaN;
-        if (
-          !Number.isSafeInteger(logicalNow) ||
-          logicalNow - databaseTimeMilliseconds(this.#connection) >
-            MAX_ORDER_CLOCK_AHEAD_MILLISECONDS
-        ) {
+        const logicalNow = Number(storedOrderTime(this.#connection));
+        const physicalNow = databaseTimeMilliseconds(this.#connection);
+        if (!Number.isSafeInteger(logicalNow) || logicalNow - physicalNow > MAX_ORDER_CLOCK_AHEAD_MILLISECONDS) {
           return { ok: false, result: "order_clock_ahead" };
         }
-        const currentPhysical = databaseTimeMilliseconds(this.#connection);
-        const expectedPhysical =
-          this.#wallClockAnchorMs + (performance.now() - this.#monotonicAnchorMs);
-        if (Math.abs(currentPhysical - expectedPhysical) > MAX_ORDER_CLOCK_AHEAD_MILLISECONDS) {
+        if (this.#clock.hasDrifted(physicalNow)) {
           return { ok: false, result: "system_clock_changed" };
         }
       }
@@ -341,6 +335,12 @@ export class AppDatabase {
     } catch {
       return { ok: false, result: "database_probe_failed" };
     }
+  }
+
+  /** Keep the HTTP reader until the host drains all requests, including on restore. */
+  retainReader() {
+    this.#closeReader ??= retainReader(this.#connection, () => this.assertAvailable("reader"));
+    return this.#closeReader;
   }
 
   /** Runs a synchronous read through the single application connection. */
@@ -423,6 +423,7 @@ export class AppDatabase {
       return;
     }
     this.#closed = true;
+    void this.#closeReader?.();
     clearInterval(this.#leaseHeartbeat);
     clearTimeout(this.#leaseRetry);
     try {
@@ -435,16 +436,14 @@ export class AppDatabase {
   #heartbeat(): void {
     if (this.#closed || this.#leaseLost || this.#leaseRetry) return;
     try {
-      this.assertAvailable(true);
+      this.assertAvailable("heartbeat");
     } catch {
       // Admission already recorded failures. A maintenance lock just pauses renewal.
     }
   }
 
   #ownedExpiry(): number {
-    const lease = this.#connection
-      .prepare("SELECT owner_token, expires_at FROM app_lease WHERE lease_key = ?")
-      .get(LEASE_KEY) as LeaseRow | undefined;
+    const lease = readLease(this.#connection);
     if (!lease || lease.owner_token !== this.#leaseToken) {
       throw new LeaseOwnershipChanged(lease ? "owner_changed" : "lease_missing");
     }
@@ -464,6 +463,7 @@ export class AppDatabase {
   #loseLease(reason: string): void {
     if (this.#leaseLost) return;
     this.#leaseLost = true;
+    void this.#closeReader?.();
     clearInterval(this.#leaseHeartbeat);
     clearTimeout(this.#leaseRetry);
     this.#logLease("database_lease_lost", reason);
@@ -504,10 +504,7 @@ export class AppDatabase {
         finally { db.exec(`PRAGMA busy_timeout = ${SQLITE_TIMEOUT_MS}`); }
       }
       if (hasDatabaseMaintenanceLock(this.#databasePath)) return null;
-      const file = statSync(this.#databasePath, { bigint: true });
-      if (file.dev !== this.#file.dev || file.ino !== this.#file.ino) {
-        throw new LeaseOwnershipChanged("database_replaced");
-      }
+      this.#verifyFile();
       const expiresAt = renewLease(db, this.#leaseToken);
       if (ownTransaction) db.exec("COMMIT");
       return expiresAt;
@@ -516,7 +513,14 @@ export class AppDatabase {
     }
   }
 
-  private assertAvailable(heartbeat = false): void {
+  #verifyFile() {
+    const file = statSync(this.#databasePath, { bigint: true });
+    if (file.dev !== this.#file.dev || file.ino !== this.#file.ino) {
+      throw new LeaseOwnershipChanged("database_replaced");
+    }
+  }
+
+  private assertAvailable(check: "operation" | "reader" | "heartbeat" = "operation"): void {
     if (this.#leaseLost) throw new DatabaseLeaseUnavailable("database lease lost");
     if (this.#closed) throw new Error("database is closed");
     if (this.#leaseRetry) throw new DatabaseLeaseUnavailable("database lease renewal pending");
@@ -527,7 +531,10 @@ export class AppDatabase {
       }
       const expiresAt = this.#ownedExpiry();
       if (!this.#connection.isTransaction) this.#leaseConfirmedUntil = expiresAt;
-      if (!heartbeat && expiresAt > Date.now()) return;
+      if (check !== "heartbeat" && expiresAt > Date.now()) {
+        if (check === "reader") this.#verifyFile();
+        return;
+      }
       renewed = this.#extendOwnedLease();
     } catch (error) {
       if (error instanceof DatabaseLeaseUnavailable) throw error;
@@ -590,88 +597,14 @@ function assertPragmaNumber(connection: DatabaseSync, name: string, expected: nu
   }
 }
 
-function databaseTimeMilliseconds(connection: DatabaseSync): number {
-  const row = connection
-    .prepare("SELECT CAST(unixepoch('subsec') * 1000 AS INTEGER) AS now_ms")
-    .get() as { now_ms: bigint | number };
-  const value = Number(row.now_ms);
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new Error("database clock is outside the safe integer range");
-  }
-  return value;
-}
-
-function ensureLeaseTable(connection: DatabaseSync): void {
-  connection.exec(`
-    CREATE TABLE IF NOT EXISTS app_lease (
-      lease_key INTEGER PRIMARY KEY CHECK (lease_key = 1),
-      owner_token TEXT NOT NULL,
-      owner_pid INTEGER NOT NULL,
-      owner_host TEXT NOT NULL,
-      acquired_at INTEGER NOT NULL,
-      expires_at INTEGER NOT NULL
-    ) STRICT;
-  `);
-}
-
-function acquireLease(connection: DatabaseSync, token: string): void {
-  connection.exec("BEGIN IMMEDIATE");
-  try {
-    const row = connection.prepare("SELECT owner_token, expires_at FROM app_lease WHERE lease_key = ?").get(LEASE_KEY) as
-      | LeaseRow
-      | undefined;
-    const now = Date.now();
-    if (row && row.owner_token !== token && Number(row.expires_at) > now) {
-      throw new Error("another process already owns the database lease");
-    }
-    const values = [token, process.pid, process.platform, now, now + LEASE_TTL_MS, LEASE_KEY] as const;
-    if (row) {
-      connection
-        .prepare("UPDATE app_lease SET owner_token = ?, owner_pid = ?, owner_host = ?, acquired_at = ?, expires_at = ? WHERE lease_key = ?")
-        .run(...values);
-    } else {
-      connection
-        .prepare("INSERT INTO app_lease(lease_key, owner_token, owner_pid, owner_host, acquired_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)")
-        .run(LEASE_KEY, ...values.slice(0, 5));
-    }
-    connection.exec("COMMIT");
-  } catch (error) {
-    if (connection.isTransaction) connection.exec("ROLLBACK");
-    throw error;
-  }
-}
-
-function releaseLease(connection: DatabaseSync, token: string): void {
-  if (!connection.isOpen) return;
-  connection.exec("BEGIN IMMEDIATE");
-  try {
-    connection.prepare("DELETE FROM app_lease WHERE lease_key = ? AND owner_token = ?").run(LEASE_KEY, token);
-    connection.exec("COMMIT");
-  } catch (error) {
-    if (connection.isTransaction) connection.exec("ROLLBACK");
-    throw error;
-  }
-}
-
-function renewLease(connection: DatabaseSync, token: string): number {
-  const expiresAt = Date.now() + LEASE_TTL_MS;
-  const result = connection
-    .prepare("UPDATE app_lease SET expires_at = ? WHERE lease_key = ? AND owner_token = ?")
-    .run(expiresAt, LEASE_KEY, token);
-  if (Number(result.changes) !== 1) {
-    throw new LeaseOwnershipChanged("owner_changed");
-  }
-  return expiresAt;
-}
-
 interface ExpectedMigrationEntry {
   readonly version: number;
   readonly name: string;
   readonly checksum: string;
 }
 
-const BASELINE_V53_CHECKSUM = migrationChecksum(BASELINE_V53_MIGRATION);
-const BASELINE_V54_CHECKSUM = migrationChecksum(BASELINE_V54_MIGRATION);
+const BASELINES = [BASELINE_V53_MIGRATION, BASELINE_V54_MIGRATION, BASELINE_V55_MIGRATION];
+const BASELINE_CHECKSUMS = new Map(BASELINES.map((entry) => [entry.name, migrationChecksum(entry)]));
 const EXPECTED_CHAIN_BY_VERSION = new Map<number, ExpectedMigrationEntry>([
   ...LEGACY_MIGRATIONS_V1_TO_V52.map((entry) => [entry.version, entry] as const),
   ...UPGRADE_MIGRATIONS.map((migration) => [
@@ -680,47 +613,13 @@ const EXPECTED_CHAIN_BY_VERSION = new Map<number, ExpectedMigrationEntry>([
   ] as const),
 ]);
 
-function isBaselineV54PrefixRows(rows: readonly AppliedMigration[]): boolean {
-  if (
-    rows.length === 0 ||
-    rows[0]!.version !== BASELINE_V54_MIGRATION.version ||
-    rows[0]!.name !== BASELINE_V54_MIGRATION.name
-  ) {
-    return false;
-  }
-  for (let i = 1; i < rows.length; i += 1) {
-    const row = rows[i]!;
-    const expectedVersion = BASELINE_V54_MIGRATION.version + i;
-    const expected = EXPECTED_CHAIN_BY_VERSION.get(expectedVersion);
-    if (!expected || row.version !== expectedVersion || row.name !== expected.name) {
-      return false;
-    }
-  }
-  return true;
-}
-
-function isBaselineV53PrefixRows(rows: readonly AppliedMigration[]): boolean {
-  if (
-    rows.length === 0 ||
-    rows[0]!.version !== BASELINE_V53_MIGRATION.version ||
-    rows[0]!.name !== BASELINE_V53_MIGRATION.name
-  ) {
-    return false;
-  }
-  for (let i = 1; i < rows.length; i += 1) {
-    const row = rows[i]!;
-    const expectedVersion = BASELINE_V53_MIGRATION.version + i;
-    const expected = EXPECTED_CHAIN_BY_VERSION.get(expectedVersion);
-    if (!expected || row.version !== expectedVersion || row.name !== expected.name) {
-      return false;
-    }
-  }
-  return true;
+function expectedChecksum(row: AppliedMigration): string | undefined {
+  return BASELINE_CHECKSUMS.get(row.name) ?? EXPECTED_CHAIN_BY_VERSION.get(row.version)?.checksum;
 }
 
 function unsupportedLegacyUpgradeError(version: number): Error {
   return new Error(
-    `不支持从早期版本数据库 (v${version}) 直接升级，请先升级至 PerPay v1.1.0 后再升级当前版本。`,
+    `不支持从早期版本数据库 (v${version}) 直接升级，请先升级至 PerPay v1.2.0 后再升级当前版本。`,
   );
 }
 
@@ -730,186 +629,85 @@ async function migrate(
   existed: boolean,
   renewStartupLease: () => void,
 ): Promise<void> {
-  const hasTable = tableExists(connection, "schema_migrations");
-  const before = hasTable ? readAppliedMigrations(connection, false) : [];
-  if (existed && (!hasTable || before.length === 0)) {
+  const history = tableExists(connection, "schema_migrations")
+    ? readAppliedMigrations(connection)
+    : { rows: [], hasChecksum: false };
+  const fresh = history.rows.length === 0;
+  if (fresh && existed) {
     throw new Error("existing SQLite database has no migration metadata; refusing unverified migration");
   }
-  const newestKnown = DATABASE_COMPATIBILITY.maximum;
-  const newestAppliedBeforeMigration = Math.max(0, ...before.map((row) => row.version));
-  if (newestAppliedBeforeMigration > newestKnown) {
+  const newest = history.rows.reduce((max, row) => Math.max(max, row.version), 0);
+  if (newest > DATABASE_COMPATIBILITY.maximum) {
     throw new Error("database schema is newer than this application; refusing startup");
   }
-  validateAppliedMigrationNames(before);
-  if (
-    newestAppliedBeforeMigration > 0 &&
-    newestAppliedBeforeMigration < DATABASE_COMPATIBILITY.minimum
-  ) {
-    throw unsupportedLegacyUpgradeError(newestAppliedBeforeMigration);
-  }
+  validateAppliedMigrationNames(history.rows);
+  if (newest > 0 && newest < DATABASE_COMPATIBILITY.minimum) throw unsupportedLegacyUpgradeError(newest);
 
-  // Brand-new empty database: apply consolidated v54 baseline and later migrations in one transaction.
-  if (!existed && before.length === 0) {
-    connection.exec(`
-      CREATE TABLE IF NOT EXISTS schema_migrations (
-        version INTEGER PRIMARY KEY,
-        name TEXT NOT NULL UNIQUE,
-        checksum TEXT,
-        applied_at TEXT NOT NULL
-      ) STRICT;
-    `);
-    const insert = connection.prepare(
-      "INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
-    );
-    const pendingAfterBaseline = UPGRADE_MIGRATIONS.filter(
-      (migration) => migration.version > BASELINE_V54_MIGRATION.version,
-    );
-    const needsTableRebuild = pendingAfterBaseline.some(
-      (migration) => migration.version === 53 || migration.version === 55,
-    );
-    if (needsTableRebuild) {
-      connection.exec("PRAGMA foreign_keys = OFF;");
-      connection.exec("PRAGMA legacy_alter_table = ON;");
-    }
-    try {
-      connection.exec("BEGIN IMMEDIATE");
-      try {
-        try {
-          connection.exec(BASELINE_V54_MIGRATION.sql);
-          insert.run(BASELINE_V54_MIGRATION.version, BASELINE_V54_MIGRATION.name, BASELINE_V54_CHECKSUM);
-          for (const migration of pendingAfterBaseline) {
-            connection.exec(migration.sql);
-            insert.run(migration.version, migration.name, migrationChecksum(migration));
-          }
-        } catch (error) {
-          throw new Error(
-            `database migration ${BASELINE_V54_MIGRATION.version} (${BASELINE_V54_MIGRATION.name}) failed`,
-            { cause: error },
-          );
-        }
-        if (needsTableRebuild) {
-          const fkViolations = connection.prepare("PRAGMA foreign_key_check").all();
-          if (fkViolations.length > 0) {
-            throw new Error(`database migration foreign key check failed (${fkViolations.length} violation(s))`);
-          }
-        }
-        renewStartupLease();
-        connection.exec("COMMIT");
-      } catch (error) {
-        if (connection.isTransaction) connection.exec("ROLLBACK");
-        throw error;
-      }
-    } finally {
-      if (needsTableRebuild) {
-        connection.exec("PRAGMA legacy_alter_table = OFF;");
-        connection.exec("PRAGMA foreign_keys = ON;");
-        assertPragmaNumber(connection, "foreign_keys", 1);
-      }
-    }
-    return;
-  }
-
-  const columns = connection.prepare("PRAGMA table_info(schema_migrations)").all() as Array<{ name: string }>;
-  const hasChecksum = columns.some((column) => column.name === "checksum");
-  const rows = readAppliedMigrations(connection, hasChecksum);
-  validateAppliedMigrationNames(rows);
-  if (isBaselineV54PrefixRows(rows)) {
-    const row = rows[0]!;
-    if (row.checksum && row.checksum !== BASELINE_V54_CHECKSUM) {
-      throw new Error(`migration checksum mismatch for ${row.version} (${row.name})`);
-    }
-    if (!row.checksum && hasChecksum) {
-      connection.prepare("UPDATE schema_migrations SET checksum = ? WHERE version = ?").run(
-        BASELINE_V54_CHECKSUM,
-        row.version,
-      );
-    }
-  }
-
-  for (const row of rows) {
-    const expected =
-      row.version === BASELINE_V53_MIGRATION.version && row.name === BASELINE_V53_MIGRATION.name
-        ? { version: BASELINE_V53_MIGRATION.version, name: BASELINE_V53_MIGRATION.name, checksum: BASELINE_V53_CHECKSUM }
-        : row.version === BASELINE_V54_MIGRATION.version && row.name === BASELINE_V54_MIGRATION.name
-          ? { version: BASELINE_V54_MIGRATION.version, name: BASELINE_V54_MIGRATION.name, checksum: BASELINE_V54_CHECKSUM }
-          : EXPECTED_CHAIN_BY_VERSION.get(row.version);
+  const missing: Array<{ version: number; checksum: string }> = [];
+  for (const row of history.rows) {
+    const expected = expectedChecksum(row);
     if (!expected) throw new Error(`database contains unknown migration ${row.version} ${row.name}`);
-    if (row.checksum && row.checksum !== expected.checksum) {
+    if (!row.checksum) missing.push({ version: row.version, checksum: expected });
+    else if (row.checksum !== expected) {
       throw new Error(`migration checksum mismatch for ${row.version} (${row.name})`);
     }
   }
-  const newestApplied = Math.max(0, ...rows.map((row) => row.version));
-  const pendingMigrations = UPGRADE_MIGRATIONS.filter((migration) => migration.version > newestApplied);
-  if (existed && pendingMigrations.length > 0) {
-    await createPreMigrationBackup(
-      connection,
-      databasePath,
-      newestApplied,
-      newestKnown,
-    );
+  const pending = fresh
+    ? [BASELINE_V55_MIGRATION, ...UPGRADE_MIGRATIONS.filter(step => step.version > BASELINE_V55_MIGRATION.version)]
+    : UPGRADE_MIGRATIONS.filter(step => step.version > newest);
+  if (!pending.length && !missing.length) return;
+  if (existed && pending.length) {
+    await createPreMigrationBackup(connection, databasePath, newest, DATABASE_COMPATIBILITY.maximum);
   }
-  if (!hasChecksum) connection.exec("ALTER TABLE schema_migrations ADD COLUMN checksum TEXT");
-  for (const row of rows) {
-    if (!row.checksum) {
-      const expected =
-        row.version === BASELINE_V53_MIGRATION.version && row.name === BASELINE_V53_MIGRATION.name
-          ? { checksum: BASELINE_V53_CHECKSUM }
-          : row.version === BASELINE_V54_MIGRATION.version && row.name === BASELINE_V54_MIGRATION.name
-            ? { checksum: BASELINE_V54_CHECKSUM }
-            : EXPECTED_CHAIN_BY_VERSION.get(row.version)!;
-      connection.prepare("UPDATE schema_migrations SET checksum = ? WHERE version = ?").run(
-        expected.checksum,
-        row.version,
-      );
-    }
-  }
-  if (pendingMigrations.length > 0) {
-    const insert = connection.prepare(
-      "INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
-    );
-    // Table rebuilds in v53 and v55 drop parent tables referenced by foreign keys and
-    // triggers; follow SQLite's documented rebuild pattern (foreign_keys = OFF and
-    // legacy_alter_table = ON outside txn + PRAGMA foreign_key_check before COMMIT).
-    const needsTableRebuild = pendingMigrations.some(
-      (migration) => migration.version === 53 || migration.version === 55,
-    );
-    if (needsTableRebuild) {
-      connection.exec("PRAGMA foreign_keys = OFF;");
-      connection.exec("PRAGMA legacy_alter_table = ON;");
-    }
-    try {
-      // Commit all pending migrations atomically in a single transaction so a mid-upgrade
-      // failure in a later version never leaves an earlier migration committed on disk.
-      connection.exec("BEGIN IMMEDIATE");
-      try {
-        for (const migration of pendingMigrations) {
-          try {
-            connection.exec(migration.sql);
-            insert.run(migration.version, migration.name, migrationChecksum(migration));
-          } catch (error) {
-            throw new Error(`database migration ${migration.version} (${migration.name}) failed`, { cause: error });
-          }
-        }
-        if (needsTableRebuild) {
-          const fkViolations = connection.prepare("PRAGMA foreign_key_check").all();
-          if (fkViolations.length > 0) {
-            throw new Error(`database migration foreign key check failed (${fkViolations.length} violation(s))`);
-          }
-        }
-        // A long migration batch owns SQLite's write lock, so renew in that same
-        // transaction immediately before publishing the migrated schema.
-        renewStartupLease();
-        connection.exec("COMMIT");
-      } catch (error) {
-        if (connection.isTransaction) connection.exec("ROLLBACK");
-        throw error;
+
+  // Only the incremental v55 step rebuilds parent tables. Metadata repairs,
+  // all schema changes and the lease renewal must commit together.
+  const rebuild = !fresh && pending.some(step => step.version === 55);
+  if (rebuild) connection.exec("PRAGMA foreign_keys = OFF;");
+  try {
+    immediateTransaction(connection, () => {
+      if (fresh) {
+        connection.exec(`
+          CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE,
+            checksum TEXT,
+            applied_at TEXT NOT NULL
+          ) STRICT;
+        `);
+      } else if (!history.hasChecksum) {
+        connection.exec("ALTER TABLE schema_migrations ADD COLUMN checksum TEXT");
       }
-    } finally {
-      if (needsTableRebuild) {
-        connection.exec("PRAGMA legacy_alter_table = OFF;");
-        connection.exec("PRAGMA foreign_keys = ON;");
-        assertPragmaNumber(connection, "foreign_keys", 1);
+      if (missing.length) {
+        const update = connection.prepare("UPDATE schema_migrations SET checksum = ? WHERE version = ?");
+        for (const row of missing) {
+          assertChangedOnce(update.run(row.checksum, row.version).changes, "migration checksum");
+        }
       }
+      for (const step of pending) {
+        try {
+          const insert = connection.prepare(
+            "INSERT INTO schema_migrations(version, name, checksum, applied_at) VALUES (?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))",
+          );
+          connection.exec(step.sql);
+          const checksum = BASELINE_CHECKSUMS.get(step.name) ?? migrationChecksum(step);
+          assertChangedOnce(insert.run(step.version, step.name, checksum).changes, "migration record");
+        } catch (error) {
+          throw new Error(`database migration ${step.version} (${step.name}) failed`, { cause: error });
+        }
+      }
+      if (rebuild) {
+        const violations = connection.prepare("PRAGMA foreign_key_check").all();
+        if (violations.length) {
+          throw new Error(`database migration foreign key check failed (${violations.length} violation(s))`);
+        }
+      }
+      renewStartupLease();
+    });
+  } finally {
+    if (rebuild) {
+      connection.exec("PRAGMA foreign_keys = ON;");
+      assertPragmaNumber(connection, "foreign_keys", 1);
     }
   }
 }
@@ -963,32 +761,28 @@ function assertNoUnpublishedRestoreEvidence(directory: string, databaseName: str
   }
 }
 
-function tableExists(connection: DatabaseSync, tableName: string): boolean {
-  const row = connection.prepare("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?").get(tableName) as { present: number } | undefined;
-  return row !== undefined && Number(row.present) === 1;
-}
-
-function readAppliedMigrations(connection: DatabaseSync, includeChecksum: boolean): AppliedMigration[] {
-  const sql = includeChecksum
+function readAppliedMigrations(connection: DatabaseSync) {
+  const hasChecksum = connection.prepare("PRAGMA table_info(schema_migrations)").all()
+    .some(column => column.name === "checksum");
+  const sql = hasChecksum
     ? "SELECT version, name, checksum FROM schema_migrations ORDER BY version"
     : "SELECT version, name FROM schema_migrations ORDER BY version";
-  const rows = connection.prepare(sql).all() as Array<{ version: bigint; name: string; checksum?: string | null }>;
-  return rows.map((row) => ({
+  const records = connection.prepare(sql).all() as Array<{ version: bigint; name: string; checksum?: string | null }>;
+  const rows: AppliedMigration[] = records.map(row => ({
     version: Number(row.version),
     name: row.name,
-    checksum: includeChecksum ? row.checksum ?? null : null,
+    checksum: row.checksum ?? null,
   }));
+  return { rows, hasChecksum };
 }
 
 function validateAppliedMigrationNames(rows: readonly AppliedMigration[]): void {
-  if (rows.length === 0 || isBaselineV54PrefixRows(rows) || isBaselineV53PrefixRows(rows)) return;
-  const versions = new Set<number>();
-  const names = new Set<string>();
+  const first = rows[0];
+  const baseline = BASELINES.find((item) => item.version === first?.version && item.name === first.name);
   for (const [index, row] of rows.entries()) {
-    if (!Number.isSafeInteger(row.version) || row.version < 1 || versions.has(row.version) || names.has(row.name)) throw new Error("invalid schema migration metadata");
-    if (row.version !== index + 1) throw new Error("schema migrations must form a contiguous prefix");
-    versions.add(row.version); names.add(row.name);
-    const expected = EXPECTED_CHAIN_BY_VERSION.get(row.version);
+    if (!Number.isSafeInteger(row.version) || row.version < 1) throw new Error("invalid schema migration metadata");
+    if (row.version !== (baseline?.version ?? 1) + index) throw new Error("schema migrations must form a contiguous prefix");
+    const expected = index === 0 && baseline ? baseline : EXPECTED_CHAIN_BY_VERSION.get(row.version);
     if (!expected || expected.name !== row.name) throw new Error(`database contains unknown or renamed migration ${row.version} ${row.name}`);
   }
 }
@@ -996,8 +790,16 @@ function validateAppliedMigrationNames(rows: readonly AppliedMigration[]): void 
 function recordApplicationVersion(connection: DatabaseSync): void {
   const applied = connection.prepare("SELECT max(version) AS version FROM schema_migrations").get() as { version: bigint | null };
   const schemaVersion = Number(applied.version ?? 0n);
-  if (schemaVersion < DATABASE_COMPATIBILITY.minimum || schemaVersion > DATABASE_COMPATIBILITY.maximum) throw new Error(`database schema ${schemaVersion} is outside application ${APP_VERSION} compatibility ${DATABASE_COMPATIBILITY.minimum}-${DATABASE_COMPATIBILITY.maximum}`);
-  connection.prepare("INSERT INTO system_metadata(key, value, updated_at) VALUES ('last_started_version', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at").run(APP_VERSION);
+  if (schemaVersion < DATABASE_COMPATIBILITY.minimum || schemaVersion > DATABASE_COMPATIBILITY.maximum) {
+    throw new Error(`database schema ${schemaVersion} is outside application ${APP_VERSION} compatibility ` +
+      `${DATABASE_COMPATIBILITY.minimum}-${DATABASE_COMPATIBILITY.maximum}`);
+  }
+  const result = connection.prepare(`
+    INSERT INTO system_metadata(key, value, updated_at)
+    VALUES ('last_started_version', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+  `).run(APP_VERSION);
+  assertChangedOnce(result.changes, "startup version");
 }
 
 /** Seed current defaults without changing immutable migration SQL or saved settings. */
@@ -1006,8 +808,7 @@ function initializeFreshRuntimeConfiguration(connection: DatabaseSync): void {
   // retryable if initialization was interrupted after schema creation.
   if (connection.prepare("SELECT 1 FROM system_metadata WHERE key = 'last_started_version'").get()) return;
 
-  connection.exec("BEGIN IMMEDIATE");
-  try {
+  immediateTransaction(connection, () => {
     const untouched = connection.prepare(
       `SELECT 1 FROM runtime_configuration
         WHERE singleton_key = 1 AND revision = 0 AND payment_revision = 0
@@ -1023,7 +824,7 @@ function initializeFreshRuntimeConfiguration(connection: DatabaseSync): void {
       // Bootstrap is not a user edit: keep revision zero. Drop and restore only
       // this guard in the same transaction, before the instance starts serving.
       connection.exec("DROP TRIGGER runtime_configuration_revision_guard");
-      connection.prepare(
+      const result = connection.prepare(
         `UPDATE runtime_configuration
             SET provider_scan_interval_milliseconds = ?,
                 provider_active_scan_interval_milliseconds = ?,
@@ -1036,61 +837,46 @@ function initializeFreshRuntimeConfiguration(connection: DatabaseSync): void {
         PROVIDER_TIMING_DEFAULTS.activeScanIntervalSeconds * 1_000,
         PROVIDER_TIMING_DEFAULTS.maximumSuccessAgeSeconds * 1_000,
       );
+      assertChangedOnce(result.changes, "initial provider timings");
       connection.exec(guard.sql);
     }
-    connection.exec("COMMIT");
-  } catch (error) {
-    if (connection.isTransaction) connection.exec("ROLLBACK");
-    throw error;
-  }
+  });
 }
 
-function initializeRuntimeSecrets(connection: DatabaseSync): void {
-  if (!tableExists(connection, "checkout_token_keys")) return;
-  let keys = readCheckoutTokenKeys(connection);
-  if (keys.length > 0) {
-    assertCheckoutTokenKeySet(keys);
-    assertCheckoutTokenKeysMatchSessions(connection, keys);
-    return;
-  }
+function initializeCheckoutKey(connection: DatabaseSync): void {
+  if (connection.prepare("SELECT 1 FROM checkout_token_keys LIMIT 1").get()) return;
+  immediateTransaction(connection, () => {
+    const used = connection.prepare(`
+      SELECT 1 WHERE EXISTS (SELECT 1 FROM payment_orders) OR EXISTS (SELECT 1 FROM checkout_sessions)
+    `).get();
+    if (used) throw new Error("checkout token key is missing from a database that already contains orders");
 
-  if (!tableExists(connection, "payment_orders") || !tableExists(connection, "checkout_sessions")) {
-    return;
-  }
-  const state = connection
-    .prepare(
-      `SELECT
-         EXISTS(SELECT 1 FROM payment_orders) AS has_orders,
-         EXISTS(SELECT 1 FROM checkout_sessions) AS has_checkouts`,
-    )
-    .get() as { has_orders: bigint | number; has_checkouts: bigint | number };
-  if (Number(state.has_orders) !== 0 || Number(state.has_checkouts) !== 0) {
-    throw new Error("checkout token key is missing from a database that already contains orders");
-  }
-
-  connection.exec("BEGIN IMMEDIATE");
-  try {
     const result = connection.prepare(
       `INSERT INTO checkout_token_keys(key_version, key_material, activated_at, retired_at)
        VALUES (1, ?, CAST(unixepoch('subsec') * 1000 AS INTEGER), NULL)`,
     ).run(randomBytes(32));
-    if (Number(result.changes) !== 1) {
-      throw new Error("checkout token key was not initialized");
-    }
-    connection.exec("COMMIT");
-  } catch (error) {
-    if (connection.isTransaction) connection.exec("ROLLBACK");
-    throw error;
-  }
-  keys = readCheckoutTokenKeys(connection);
-  assertCheckoutTokenKeySet(keys);
-  assertCheckoutTokenKeysMatchSessions(connection, keys);
+    if (Number(result.changes) !== 1) throw new Error("checkout token key was not initialized");
+  });
 }
 
 export function inspectDatabaseIntegrity(
   connection: DatabaseSync,
   options: { readonly allowRecoverableAdminAccess?: boolean | undefined } = {},
 ): DatabaseIntegrity {
+  return inspectIntegrity(connection, "report", options.allowRecoverableAdminAccess);
+}
+
+type IntegrityMode = "startup" | "report";
+
+function inspectIntegrity(
+  connection: DatabaseSync,
+  mode: IntegrityMode,
+  allowRecoverableAdminAccess?: boolean,
+): DatabaseIntegrity {
+  // Startup has already verified the current schema. Report checkout key
+  // failures directly before aggregating other findings, as operators need
+  // to distinguish lost keys from damaged sessions.
+  if (mode === "startup") assertCheckoutTokens(connection);
   let stage: IntegrityStage = "quick_check";
   let quickCheck = "not_checked";
   let foreignKeyViolations = -1;
@@ -1105,16 +891,12 @@ export function inspectDatabaseIntegrity(
     stage = "access_settings";
     if (tableExists(connection, "schema_migrations") &&
         connection.prepare("SELECT 1 FROM schema_migrations WHERE version >= 32 LIMIT 1").get()) {
-      if (options.allowRecoverableAdminAccess) {
-        readRecoverableAdminAccess(connection);
-      } else {
-        readAdminAccess(connection);
-      }
+      inspectAdminAccess(connection, allowRecoverableAdminAccess);
     }
     stage = "domain";
     const domainCount = countDomainViolations(connection);
     stage = "cryptographic";
-    domainViolations = domainCount + countCryptographicDomainViolations(connection);
+    domainViolations = domainCount + countCryptographicDomainViolations(connection, mode);
     stage = "schema";
     const schema = validateSchema(connection, { propagateExecutionErrors: true }) ? "ok" : "invalid";
     return {
@@ -1145,7 +927,10 @@ export function assertDatabaseIntegrity(
   failurePrefix: string,
   options: { readonly allowRecoverableAdminAccess?: boolean | undefined } = {},
 ): void {
-  const integrity = inspectDatabaseIntegrity(connection, options);
+  assertIntegrityResult(inspectDatabaseIntegrity(connection, options), failurePrefix);
+}
+
+function assertIntegrityResult(integrity: DatabaseIntegrity, failurePrefix: string): void {
   if (integrity.failure) {
     const recoveryHint =
       integrity.failure.stage === "access_settings"
@@ -1206,57 +991,47 @@ function countRuntimeSettingsDomainViolations(connection: DatabaseSync): number 
 
 function countIdentityDomainViolations(connection: DatabaseSync): number {
   if (!tableExists(connection, "api_client_keys")) return 0;
+  // The first known version need not be one. A gap shifts every
+  // following position, while activation overlap applies only to adjacent versions.
   return readViolationCount(
     connection,
-    `SELECT COUNT(*) AS violations
-       FROM (
-         SELECT config.key_version
-           FROM api_client_config AS config
-           LEFT JOIN api_client_keys AS active
-             ON active.client_id = config.client_id
-            AND active.key_version = config.key_version
-            AND active.secret_fingerprint = config.secret_fingerprint
-            AND active.retired_at IS NULL
-          WHERE active.key_version IS NULL
-            AND NOT (
-              config.key_version IS NULL AND config.secret_fingerprint IS NULL
-              AND config.enabled = 0
-              AND NOT EXISTS (SELECT 1 FROM api_client_keys WHERE client_id = config.client_id)
-            )
-
-         UNION ALL
-
-         SELECT key_version
-           FROM (
-             SELECT key_version,
-                    MIN(key_version) OVER (PARTITION BY client_id) +
-                      ROW_NUMBER() OVER (PARTITION BY client_id ORDER BY key_version) - 1
-                      AS expected_version
-               FROM api_client_keys
+    `WITH versions AS (
+       SELECT key_version,
+              MIN(key_version) OVER history + ROW_NUMBER() OVER history - 1 AS expected_version
+         FROM api_client_keys
+       WINDOW history AS (PARTITION BY client_id ORDER BY key_version ROWS UNBOUNDED PRECEDING)
+     )
+     SELECT
+       (SELECT COUNT(*)
+          FROM api_client_config AS config
+         WHERE NOT EXISTS (
+           SELECT 1 FROM api_client_keys AS active
+            WHERE active.client_id = config.client_id
+              AND active.key_version = config.key_version
+              AND active.secret_fingerprint = config.secret_fingerprint
+              AND active.retired_at IS NULL
+         )
+           AND NOT (
+             config.key_version IS NULL AND config.secret_fingerprint IS NULL
+             AND config.enabled = 0
+             AND NOT EXISTS (SELECT 1 FROM api_client_keys WHERE client_id = config.client_id)
            )
-          WHERE key_version != expected_version
-
-         UNION ALL
-
-         SELECT active.key_version
-           FROM api_client_keys AS active
-          WHERE active.retired_at IS NULL
-            AND active.key_version != (
-              SELECT MAX(latest.key_version)
-                FROM api_client_keys AS latest
-               WHERE latest.client_id = active.client_id
-            )
-
-         UNION ALL
-
-         SELECT current.key_version
-           FROM api_client_keys AS current
-           JOIN api_client_keys AS next
-             ON next.client_id = current.client_id
-            AND next.key_version = current.key_version + 1
-          WHERE current.retired_at IS NULL
-             OR current.retired_at > next.activated_at
-       )`,
+       ) +
+       (SELECT COUNT(*) FROM versions WHERE key_version != expected_version) +
+       (SELECT COUNT(*)
+          FROM api_client_keys AS active
+         WHERE active.retired_at IS NULL AND EXISTS (
+           SELECT 1 FROM api_client_keys AS newer
+            WHERE newer.client_id = active.client_id AND newer.key_version > active.key_version
+         )
+       ) +
+       (SELECT COUNT(*)
+          FROM api_client_keys AS current
+          JOIN api_client_keys AS next
+            ON next.client_id = current.client_id
+           AND next.key_version = current.key_version + 1
+         WHERE current.retired_at IS NULL OR current.retired_at > next.activated_at
+       ) AS violations`,
     "API client key",
   );
 }
@@ -1278,128 +1053,122 @@ function countOrderDomainViolations(connection: DatabaseSync): number {
   const legacyProfilePredicate = `WHERE NOT EXISTS (SELECT 1 FROM collection_profile_provider_accounts AS link
          JOIN alipay_account_generations AS generation USING(provider_account_key)
          WHERE link.profile_id = profile.profile_id AND generation.account_id = profile.alipay_account_id)`;
-  const row = connection
-    .prepare(
-      `SELECT COUNT(*) AS violations
-         FROM (
-           SELECT orders.order_id AS subject
-             FROM payment_orders AS orders
-             LEFT JOIN checkout_sessions AS checkout ON checkout.order_id = orders.order_id
-             LEFT JOIN amount_slots AS slot ON slot.order_id = orders.order_id
-            WHERE checkout.order_id IS NULL
-               OR slot.order_id IS NULL
-               OR slot.collection_profile_id != orders.collection_profile_id
-               OR slot.payable_amount_cents != orders.payable_amount_cents
-               OR slot.occupied_from != orders.eligible_from
-               OR (
-                 orders.checkout_status = 'OPEN' AND
-                 (slot.released_at IS NOT NULL OR slot.release_reason IS NOT NULL)
-               )
-               OR (
-                 orders.checkout_status IN ('CLOSED', 'EXPIRED') AND
-                 (
-                   slot.released_at IS NOT orders.closed_at OR
-                   slot.release_reason != orders.checkout_status
-                 )
-               )
-
-           UNION ALL
-
-           SELECT orders.order_id AS subject
-             FROM payment_orders AS orders
-             LEFT JOIN order_events AS event ON event.order_id = orders.order_id
-            GROUP BY orders.order_id, orders.version
-           HAVING COUNT(event.event_id) != orders.version
-               OR MIN(event.sequence) != 1
-               OR MAX(event.sequence) != orders.version
-
-           UNION ALL
-
-           SELECT ordered.slot_id AS subject
-             FROM (
-               SELECT
-                 slot_id,
-                 generation,
-                 occupied_from,
-                 ROW_NUMBER() OVER (
-                   PARTITION BY alipay_account_id, payable_amount_cents ORDER BY generation
-                 ) AS position,
-                 LAG(generation) OVER (
-                   PARTITION BY alipay_account_id, payable_amount_cents ORDER BY generation
-                 ) AS previous_generation,
-                 LAG(released_at) OVER (
-                   PARTITION BY alipay_account_id, payable_amount_cents ORDER BY generation
-                 ) AS previous_released_at
-               FROM amount_slots
-             ) AS ordered
-            WHERE
-              (ordered.position = 1 AND ${legacyArchived ? "ordered.generation < 1" : "ordered.generation != 1"}) OR
-              (
-                ordered.position > 1 AND
-                (
-                  ordered.generation != ordered.previous_generation + 1 OR
-                  ordered.previous_released_at IS NULL OR
-                  ordered.previous_released_at > ordered.occupied_from
-                )
-              )
-
-           UNION ALL
-
-           SELECT 'active_profile' AS subject
-            WHERE EXISTS (SELECT 1 FROM collection_profiles AS profile ${legacyProfilePredicate})
-              AND NOT EXISTS (SELECT 1 FROM active_collection_profile WHERE singleton_key = 1)
-
-           UNION ALL
-
-           SELECT 'activation_head' AS subject
-             FROM active_collection_profile AS active
-            WHERE NOT EXISTS (
-              SELECT 1
-                FROM collection_profile_activations AS activation
-               WHERE activation.sequence = (
-                 SELECT MAX(sequence) FROM collection_profile_activations
-               )
-                 AND activation.profile_id = active.profile_id
-                 AND activation.activated_at = active.activated_at
-            )
-
-           UNION ALL
-
-           SELECT 'checkout_token_key' AS subject
-            WHERE (SELECT COUNT(*) FROM checkout_token_keys WHERE retired_at IS NULL) != 1
-
-           UNION ALL
-
-           SELECT 'order_clock' AS subject
-            WHERE (SELECT COUNT(*) FROM order_clock WHERE singleton_key = 1) != 1
-         )`,
+  return readViolationCount(connection, `
+    WITH ordered_slots AS (
+      SELECT generation, occupied_from,
+             ROW_NUMBER() OVER history AS position,
+             LAG(generation) OVER history AS previous_generation,
+             LAG(released_at) OVER history AS previous_release
+        FROM amount_slots
+      WINDOW history AS (PARTITION BY alipay_account_id, payable_amount_cents ORDER BY generation)
     )
-    .get() as { violations: bigint | number };
-  const violations = Number(row.violations);
-  if (!Number.isSafeInteger(violations) || violations < 0) {
-    throw new Error("domain integrity violation count is invalid");
-  }
-  return violations;
+    SELECT
+      (SELECT COUNT(*)
+         FROM payment_orders AS orders
+         LEFT JOIN checkout_sessions AS checkout ON checkout.order_id = orders.order_id
+         LEFT JOIN amount_slots AS slot ON slot.order_id = orders.order_id
+        WHERE checkout.order_id IS NULL
+           OR slot.order_id IS NULL
+           OR slot.collection_profile_id != orders.collection_profile_id
+           OR slot.payable_amount_cents != orders.payable_amount_cents
+           OR slot.occupied_from != orders.eligible_from
+           OR (orders.checkout_status = 'OPEN' AND
+               (slot.released_at IS NOT NULL OR slot.release_reason IS NOT NULL))
+           OR (orders.checkout_status IN ('CLOSED', 'EXPIRED') AND
+               (slot.released_at IS NOT orders.closed_at OR slot.release_reason != orders.checkout_status))
+      ) +
+      (SELECT COUNT(*)
+         FROM payment_orders AS orders
+        WHERE (orders.version, 1, orders.version) != (
+          SELECT COUNT(event_id), MIN(sequence), MAX(sequence)
+            FROM order_events
+           WHERE order_id = orders.order_id
+        )
+      ) +
+      (SELECT COUNT(*) FROM ordered_slots
+        WHERE (position = 1 AND ${legacyArchived ? "generation < 1" : "generation != 1"})
+           OR (position > 1 AND (
+             generation != previous_generation + 1 OR
+             previous_release IS NULL OR previous_release > occupied_from
+           ))
+      ) +
+      (EXISTS (SELECT 1 FROM collection_profiles AS profile ${legacyProfilePredicate})
+       AND NOT EXISTS (SELECT 1 FROM active_collection_profile WHERE singleton_key = 1)) +
+      (SELECT COUNT(*)
+         FROM active_collection_profile AS active
+        WHERE NOT EXISTS (
+          SELECT 1 FROM collection_profile_activations AS activation
+           WHERE activation.sequence = (SELECT MAX(sequence) FROM collection_profile_activations)
+             AND activation.profile_id = active.profile_id
+             AND activation.activated_at = active.activated_at
+        )
+      ) +
+      ((SELECT COUNT(*) FROM checkout_token_keys WHERE retired_at IS NULL) != 1) +
+      ((SELECT COUNT(*) FROM order_clock WHERE singleton_key = 1) != 1)
+      AS violations
+  `);
 }
 
+// Resolve both directions of the relationship. Every rejected observation
+// needs a matching conflict, and each conflict must have authentic evidence.
+// json_each counts duplicate keys that parsing the object in JS would hide.
+//
+// Restrict the window to affected requests. Take the immediately preceding
+// observation even if the request alternates between two pages repeatedly.
+const PAGE_VARIANTS = `variants AS MATERIALIZED (
+  SELECT conflict.conflict_id, conflict.raw_page_id, conflict.provider_account_key,
+         page.ingest_run_id, page.request_fingerprint,
+         prior.raw_page_id AS existing_raw_page_id,
+         json_extract(conflict.details_json, '$.ingest_segment_id') AS ingest_segment_id,
+         json_extract(conflict.details_json, '$.previous_observation_sequence') AS previous_sequence
+    FROM ledger_conflicts AS conflict
+    JOIN provider_raw_pages AS page ON page.raw_page_id = conflict.raw_page_id
+     AND page.provider_account_key = conflict.provider_account_key
+     AND page.response_fingerprint = conflict.incoming_semantic_fingerprint
+    JOIN provider_raw_pages AS prior
+      ON prior.raw_page_id = json_extract(conflict.details_json, '$.existing_raw_page_id')
+     AND prior.provider_account_key = page.provider_account_key
+     AND prior.request_fingerprint = page.request_fingerprint
+     AND prior.response_fingerprint = conflict.existing_semantic_fingerprint
+   WHERE conflict.conflict_type = 'RAW_PAGE_VARIANT'
+     AND json_type(conflict.details_json, '$.request_fingerprint') = 'text'
+     AND json_extract(conflict.details_json, '$.request_fingerprint') = page.request_fingerprint
+     AND json_type(conflict.details_json, '$.ingest_segment_id') = 'text'
+     AND json_type(conflict.details_json, '$.existing_raw_page_id') = 'text'
+     AND json_type(conflict.details_json, '$.incoming_raw_page_id') = 'text'
+     AND json_extract(conflict.details_json, '$.incoming_raw_page_id') = page.raw_page_id
+     AND (SELECT COUNT(*) FROM json_each(conflict.details_json)) =
+         CASE WHEN json_type(conflict.details_json, '$.previous_observation_sequence') IS NULL THEN 4
+              WHEN json_type(conflict.details_json, '$.previous_observation_sequence') = 'integer' THEN 5 END
+), history AS MATERIALIZED (
+  SELECT observation.observation_sequence, observation.ingest_segment_id,
+         observation.ingest_run_id, observation.raw_page_id,
+         observation.disposition, observation.transition_enforced,
+         LAG(observation.observation_sequence) OVER request AS previous_sequence,
+         LAG(page.raw_page_id) OVER request AS previous_page_id
+    FROM ingest_run_page_observations AS observation
+    JOIN provider_raw_pages AS page ON page.raw_page_id = observation.raw_page_id
+   WHERE (page.provider_account_key, page.request_fingerprint) IN (
+           SELECT provider_account_key, request_fingerprint FROM variants
+         )
+  WINDOW request AS (
+    PARTITION BY page.provider_account_key, page.request_fingerprint
+    ORDER BY observation.observation_sequence
+  )
+)`;
+
 function countLedgerDomainViolations(connection: DatabaseSync): number {
-  if (
-    !tableExists(connection, "ingest_runs") ||
-    !tableExists(connection, "ingest_segments") ||
-    !tableExists(connection, "ingest_run_page_observations") ||
-    !tableExists(connection, "provider_raw_pages") ||
-    !tableExists(connection, "provider_raw_events") ||
-    !tableExists(connection, "ledger_entries") ||
-    !tableExists(connection, "ledger_conflicts") ||
-    !tableExists(connection, "ingest_errors") ||
-    !tableExists(connection, "ledger_cursors")
-  ) {
-    return 0;
-  }
-  const row = connection.prepare(
-    `SELECT COUNT(*) AS violations
-       FROM (
-         SELECT page.raw_page_id AS subject
+  if (!hasTables(connection, [
+    "ingest_runs", "ingest_segments", "ingest_run_page_observations",
+    "provider_raw_pages", "provider_raw_events", "ledger_entries", "ledger_conflicts",
+    "ingest_errors", "ledger_cursors",
+  ])) return 0;
+  // A single run can break several invariants. Count progress, pending work
+  // and cursor errors independently, even if a damaged cursor has duplicates.
+  return readViolationCount(
+    connection,
+    `WITH ${PAGE_VARIANTS}, invalid_rows AS (
+         SELECT 1
            FROM provider_raw_pages AS page
            LEFT JOIN ingest_runs AS run ON run.ingest_run_id = page.ingest_run_id
           WHERE run.ingest_run_id IS NULL
@@ -1418,7 +1187,7 @@ function countLedgerDomainViolations(connection: DatabaseSync): number {
 
          UNION ALL
 
-         SELECT observation.ingest_segment_id || ':' || observation.raw_page_id AS subject
+         SELECT 1
            FROM ingest_run_page_observations AS observation
             LEFT JOIN ingest_runs AS run ON run.ingest_run_id = observation.ingest_run_id
             LEFT JOIN ingest_segments AS segment
@@ -1442,48 +1211,14 @@ function countLedgerDomainViolations(connection: DatabaseSync): number {
               OR (observation.disposition = 'REJECTED_VARIANT' AND (
                     NOT EXISTS (
                       SELECT 1
-                        FROM ledger_conflicts AS variant_conflict
-                        JOIN provider_raw_pages AS previous_page
-                          ON previous_page.raw_page_id =
-                             json_extract(
-                               variant_conflict.details_json,
-                               '$.existing_raw_page_id'
-                             )
-                        JOIN ingest_run_page_observations AS previous_observation
-                          ON previous_observation.raw_page_id = previous_page.raw_page_id
-                         AND previous_observation.observation_sequence =
-                             json_extract(
-                               variant_conflict.details_json,
-                               '$.previous_observation_sequence'
-                             )
-                       WHERE variant_conflict.provider_account_key = run.provider_account_key
-                         AND variant_conflict.raw_page_id = page.raw_page_id
-                         AND variant_conflict.conflict_type = 'RAW_PAGE_VARIANT'
-                         AND variant_conflict.incoming_semantic_fingerprint = page.response_fingerprint
-                         AND variant_conflict.existing_semantic_fingerprint =
-                             previous_page.response_fingerprint
-                         AND previous_page.provider_account_key = page.provider_account_key
-                         AND previous_page.request_fingerprint = page.request_fingerprint
-                         AND previous_observation.observation_sequence = (
-                           SELECT MAX(earlier_observation.observation_sequence)
-                             FROM ingest_run_page_observations AS earlier_observation
-                             JOIN provider_raw_pages AS earlier_page
-                               ON earlier_page.raw_page_id = earlier_observation.raw_page_id
-                            WHERE earlier_page.provider_account_key = page.provider_account_key
-                              AND earlier_page.request_fingerprint = page.request_fingerprint
-                              AND earlier_observation.observation_sequence <
-                                  observation.observation_sequence
-                         )
-                         AND (SELECT COUNT(*)
-                                FROM json_each(variant_conflict.details_json)) = 5
-                         AND json_type(variant_conflict.details_json, '$.request_fingerprint') = 'text'
-                         AND json_extract(variant_conflict.details_json, '$.request_fingerprint') = page.request_fingerprint
-                         AND json_type(variant_conflict.details_json, '$.ingest_segment_id') = 'text'
-                         AND json_extract(variant_conflict.details_json, '$.ingest_segment_id') = segment.ingest_segment_id
-                         AND json_type(variant_conflict.details_json, '$.previous_observation_sequence') = 'integer'
-                         AND json_type(variant_conflict.details_json, '$.existing_raw_page_id') = 'text'
-                         AND json_type(variant_conflict.details_json, '$.incoming_raw_page_id') = 'text'
-                         AND json_extract(variant_conflict.details_json, '$.incoming_raw_page_id') = page.raw_page_id
+                        FROM history AS current
+                        JOIN variants AS variant
+                          ON variant.raw_page_id = current.raw_page_id
+                         AND variant.ingest_segment_id = current.ingest_segment_id
+                         AND variant.previous_sequence = current.previous_sequence
+                         AND variant.existing_raw_page_id = current.previous_page_id
+                       WHERE current.observation_sequence = observation.observation_sequence
+                         AND variant.provider_account_key = run.provider_account_key
                     ) OR
                     NOT EXISTS (
                       SELECT 1
@@ -1512,7 +1247,7 @@ function countLedgerDomainViolations(connection: DatabaseSync): number {
 
          UNION ALL
 
-         SELECT 'ingest_page_observation_sequence' AS subject
+         SELECT 1
           WHERE EXISTS (
                   SELECT 1 FROM ingest_run_page_observations
                    WHERE observation_sequence < 1
@@ -1522,7 +1257,7 @@ function countLedgerDomainViolations(connection: DatabaseSync): number {
 
          UNION ALL
 
-         SELECT 'ingest_page_observation_transition:' || ordered.observation_sequence AS subject
+         SELECT 1
            FROM (
              SELECT observation.observation_sequence,
                     observation.disposition,
@@ -1537,11 +1272,9 @@ function countLedgerDomainViolations(connection: DatabaseSync): number {
            ) AS ordered
           WHERE ordered.transition_enforced NOT IN (0, 1)
              OR (ordered.transition_enforced = 0 AND ordered.disposition != 'PROCESSED')
-             OR (ordered.transition_enforced = 0 AND EXISTS (
-                   SELECT 1
-                     FROM ingest_run_page_observations AS earlier
-                    WHERE earlier.transition_enforced = 1
-                      AND earlier.observation_sequence < ordered.observation_sequence
+             OR (ordered.transition_enforced = 0 AND ordered.observation_sequence > (
+                   SELECT MIN(observation_sequence) FROM ingest_run_page_observations
+                    WHERE transition_enforced = 1
                 ))
              OR (ordered.transition_enforced = 1 AND (
                    (ordered.previous_response_fingerprint IS NULL AND
@@ -1554,23 +1287,16 @@ function countLedgerDomainViolations(connection: DatabaseSync): number {
 
          UNION ALL
 
-         SELECT 'ingest_page_observation_attempt:' || grouped.ingest_segment_id || ':' || grouped.raw_page_id
-           FROM (
-             SELECT ingest_segment_id, raw_page_id,
-                    COUNT(*) AS attempt_count,
-                    MIN(observation_attempt) AS minimum_attempt,
-                    MAX(observation_attempt) AS maximum_attempt,
-                    COUNT(DISTINCT observation_attempt) AS distinct_attempts
-               FROM ingest_run_page_observations
-              GROUP BY ingest_segment_id, raw_page_id
-           ) AS grouped
-          WHERE grouped.minimum_attempt != 1 OR
-                grouped.maximum_attempt != grouped.attempt_count OR
-                grouped.distinct_attempts != grouped.attempt_count
+         SELECT 1
+           FROM ingest_run_page_observations
+          GROUP BY ingest_segment_id, raw_page_id
+         HAVING MIN(observation_attempt) != 1
+             OR MAX(observation_attempt) != COUNT(*)
+             OR COUNT(DISTINCT observation_attempt) != COUNT(*)
 
          UNION ALL
 
-         SELECT segment.ingest_segment_id AS subject
+         SELECT 1
            FROM ingest_segments AS segment
            LEFT JOIN ingest_runs AS run ON run.ingest_run_id = segment.ingest_run_id
            LEFT JOIN ingest_segments AS parent
@@ -1609,20 +1335,13 @@ function countLedgerDomainViolations(connection: DatabaseSync): number {
                    )
                  ))
              OR (segment.state = 'SPLIT' AND (
-                   (SELECT COUNT(*) FROM ingest_segments AS child
-                     WHERE child.parent_segment_id = segment.ingest_segment_id) != 2 OR
-                   NOT EXISTS (
-                     SELECT 1 FROM ingest_segments AS left_child
-                      WHERE left_child.parent_segment_id = segment.ingest_segment_id
-                        AND left_child.window_start = segment.window_start
-                        AND left_child.window_end = segment.split_at
-                   ) OR
-                   NOT EXISTS (
-                     SELECT 1 FROM ingest_segments AS right_child
-                      WHERE right_child.parent_segment_id = segment.ingest_segment_id
-                        AND right_child.window_start = segment.split_at
-                        AND right_child.window_end = segment.window_end
-                   )
+                   SELECT COUNT(*) != 2
+                       OR COUNT(*) FILTER (WHERE child.window_start = segment.window_start
+                                            AND child.window_end = segment.split_at) = 0
+                       OR COUNT(*) FILTER (WHERE child.window_start = segment.split_at
+                                            AND child.window_end = segment.window_end) = 0
+                     FROM ingest_segments AS child
+                    WHERE child.parent_segment_id = segment.ingest_segment_id
                 ))
              OR (segment.state = 'PENDING' AND run.status = 'RUNNING' AND EXISTS (
                    SELECT 1
@@ -1633,7 +1352,7 @@ function countLedgerDomainViolations(connection: DatabaseSync): number {
 
          UNION ALL
 
-         SELECT raw.raw_event_id AS subject
+         SELECT 1
            FROM provider_raw_events AS raw
            LEFT JOIN provider_raw_pages AS page ON page.raw_page_id = raw.raw_page_id
           WHERE page.raw_page_id IS NULL
@@ -1648,7 +1367,7 @@ function countLedgerDomainViolations(connection: DatabaseSync): number {
 
          UNION ALL
 
-         SELECT entry.ledger_entry_id AS subject
+         SELECT 1
            FROM ledger_entries AS entry
            LEFT JOIN provider_raw_events AS raw ON raw.raw_event_id = entry.raw_event_id
           WHERE raw.raw_event_id IS NULL
@@ -1657,7 +1376,7 @@ function countLedgerDomainViolations(connection: DatabaseSync): number {
 
          UNION ALL
 
-         SELECT conflict.conflict_id AS subject
+         SELECT 1
            FROM ledger_conflicts AS conflict
            LEFT JOIN provider_raw_pages AS page ON page.raw_page_id = conflict.raw_page_id
            LEFT JOIN provider_raw_events AS raw ON raw.raw_event_id = conflict.raw_event_id
@@ -1680,7 +1399,7 @@ function countLedgerDomainViolations(connection: DatabaseSync): number {
 
          UNION ALL
 
-         SELECT error.ingest_error_id AS subject
+         SELECT 1
            FROM ingest_errors AS error
            LEFT JOIN ingest_runs AS run ON run.ingest_run_id = error.ingest_run_id
           WHERE run.ingest_run_id IS NULL
@@ -1688,105 +1407,15 @@ function countLedgerDomainViolations(connection: DatabaseSync): number {
 
          UNION ALL
 
-         SELECT run.ingest_run_id AS subject
-           FROM ingest_runs AS run
-            LEFT JOIN ledger_cursors AS cursor
-              ON cursor.provider_account_key = run.provider_account_key
-             AND cursor.scan_lane = CASE run.scan_kind
-                   WHEN 'NORMAL' THEN 'NORMAL' ELSE 'COMPENSATION' END
-          WHERE run.status = 'RUNNING'
-            AND (
-              cursor.provider_account_key IS NULL OR
-              cursor.window_start != run.window_start OR
-              cursor.window_end != run.window_end OR
-              cursor.page_size != run.page_size OR
-              cursor.complete != 0 OR
-              cursor.next_page_no != 1 OR
-              NOT EXISTS (
-                SELECT 1 FROM ingest_segments AS pending
-                 WHERE pending.ingest_run_id = run.ingest_run_id
-                   AND pending.state = 'PENDING'
-              )
-            )
+         SELECT 1
+           FROM ledger_cursors
+          WHERE scan_kind NOT IN ('NORMAL', 'COMPENSATION_10M', 'COMPENSATION_1H', 'COMPENSATION_1D')
+             OR scan_lane NOT IN ('NORMAL', 'COMPENSATION')
+             OR (scan_lane = 'NORMAL') != (scan_kind = 'NORMAL')
 
          UNION ALL
 
-         SELECT run.ingest_run_id AS subject
-           FROM ingest_runs AS run
-          WHERE run.status = 'COMPLETED'
-            AND EXISTS (
-              SELECT 1 FROM ingest_segments AS pending
-               WHERE pending.ingest_run_id = run.ingest_run_id
-                 AND pending.state = 'PENDING'
-            )
-
-         UNION ALL
-
-         SELECT run.ingest_run_id AS subject
-           FROM ingest_runs AS run
-           LEFT JOIN (
-             SELECT
-                observation.ingest_run_id,
-                COUNT(*) AS page_count,
-                COALESCE(SUM((
-                  SELECT COUNT(*)
-                    FROM provider_raw_events AS raw
-                   WHERE raw.raw_page_id = observation.raw_page_id
-                     AND observation.observation_kind = 'ACCEPTED_LEAF'
-                )), 0) AS detail_count
-               FROM ingest_run_page_observations AS observation
-              WHERE observation.disposition = 'PROCESSED'
-              GROUP BY observation.ingest_run_id
-           ) AS progress ON progress.ingest_run_id = run.ingest_run_id
-          WHERE run.pages_received != COALESCE(progress.page_count, 0)
-             OR run.details_received != COALESCE(progress.detail_count, 0)
-
-         UNION ALL
-
-         SELECT 'ingest_run_scan_kind:' || run.ingest_run_id AS subject
-           FROM ingest_runs AS run
-          WHERE run.scan_kind NOT IN ('NORMAL', 'COMPENSATION_10M', 'COMPENSATION_1H', 'COMPENSATION_1D')
-
-         UNION ALL
-
-         SELECT 'ledger_cursor_scan_kind:' || cursor.provider_account_key AS subject
-           FROM ledger_cursors AS cursor
-          WHERE cursor.scan_kind NOT IN ('NORMAL', 'COMPENSATION_10M', 'COMPENSATION_1H', 'COMPENSATION_1D') OR
-                cursor.scan_lane NOT IN ('NORMAL', 'COMPENSATION') OR
-                (cursor.scan_lane = 'NORMAL') != (cursor.scan_kind = 'NORMAL')
-
-         UNION ALL
-
-         SELECT 'running_scan_kind_mismatch:' || run.ingest_run_id AS subject
-           FROM ingest_runs AS run
-           JOIN ledger_cursors AS cursor
-             ON cursor.provider_account_key = run.provider_account_key
-            AND cursor.scan_lane = CASE run.scan_kind
-                  WHEN 'NORMAL' THEN 'NORMAL' ELSE 'COMPENSATION' END
-          WHERE run.status = 'RUNNING' AND cursor.scan_kind != run.scan_kind
-
-         UNION ALL
-
-         SELECT 'ledger_compensation_state_orphan:' || state.provider_account_key AS subject
-           FROM ledger_compensation_state AS state
-          WHERE NOT EXISTS (
-            SELECT 1 FROM provider_account_bindings AS binding
-             WHERE binding.provider_account_key = state.provider_account_key
-          )
-
-         UNION ALL
-
-         SELECT 'ledger_compensation_state_invalid:' || state.provider_account_key AS subject
-           FROM ledger_compensation_state AS state
-          WHERE state.next_10m_at < 0 OR state.next_1h_at < 0 OR
-                state.next_1d_at < 0 OR state.updated_at < 0 OR
-                state.next_10m_at - state.updated_at > 60000 OR
-                state.next_1h_at - state.updated_at > 3600000 OR
-                state.next_1d_at - state.updated_at > 86400000
-
-         UNION ALL
-
-         SELECT 'ledger_ingest_schedule_state_invalid:' || state.provider_account_key AS subject
+         SELECT 1
            FROM ledger_ingest_schedule_state AS state
           WHERE state.consecutive_failures < 1 OR
                 state.cooldown_until < state.updated_at OR
@@ -1794,13 +1423,64 @@ function countLedgerDomainViolations(connection: DatabaseSync): number {
                 state.retryable NOT IN (0, 1) OR
                 length(state.last_error_code) NOT BETWEEN 1 AND 128 OR
                 instr(state.last_error_code, char(0)) != 0
-       )`,
-  ).get() as { violations: bigint | number };
-  const violations = Number(row.violations);
-  if (!Number.isSafeInteger(violations) || violations < 0) {
-    throw new Error("ledger domain integrity violation count is invalid");
-  }
-  return violations;
+       )
+       SELECT (SELECT COUNT(*) FROM invalid_rows) + (
+         SELECT COUNT(*) FILTER (
+                  WHERE (run.pages_received, run.details_received) != (
+                    SELECT COUNT(*), COALESCE(SUM((
+                      SELECT COUNT(*) FROM provider_raw_events AS raw
+                       WHERE raw.raw_page_id = observation.raw_page_id
+                    )) FILTER (WHERE observation.observation_kind = 'ACCEPTED_LEAF'), 0)
+                      FROM ingest_run_page_observations AS observation
+                     WHERE observation.ingest_run_id = run.ingest_run_id
+                       AND observation.disposition = 'PROCESSED'
+                  )
+                ) +
+                COUNT(*) FILTER (
+                  WHERE run.scan_kind NOT IN ('NORMAL', 'COMPENSATION_10M', 'COMPENSATION_1H', 'COMPENSATION_1D')
+                ) +
+                COUNT(*) FILTER (
+                  WHERE run.status = 'COMPLETED' AND EXISTS (
+                    SELECT 1 FROM ingest_segments AS pending
+                     WHERE pending.ingest_run_id = run.ingest_run_id AND pending.state = 'PENDING'
+                  )
+                )
+           FROM ingest_runs AS run
+       ) + (
+         SELECT COUNT(*) FILTER (WHERE cursor.scan_kind != run.scan_kind) +
+                COUNT(*) FILTER (
+                  WHERE cursor.provider_account_key IS NULL
+                     OR cursor.window_start != run.window_start
+                     OR cursor.window_end != run.window_end
+                     OR cursor.page_size != run.page_size
+                     OR cursor.complete != 0
+                     OR cursor.next_page_no != 1
+                     OR NOT EXISTS (
+                       SELECT 1 FROM ingest_segments AS pending
+                        WHERE pending.ingest_run_id = run.ingest_run_id AND pending.state = 'PENDING'
+                     )
+                )
+           FROM ingest_runs AS run
+           LEFT JOIN ledger_cursors AS cursor
+             ON cursor.provider_account_key = run.provider_account_key
+            AND cursor.scan_lane = CASE run.scan_kind WHEN 'NORMAL' THEN 'NORMAL' ELSE 'COMPENSATION' END
+          WHERE run.status = 'RUNNING'
+       ) + (
+         SELECT COUNT(*) FILTER (WHERE NOT EXISTS (
+                  SELECT 1 FROM provider_account_bindings AS binding
+                   WHERE binding.provider_account_key = state.provider_account_key
+                )) +
+                COUNT(*) FILTER (
+                  WHERE state.next_10m_at < 0 OR state.next_1h_at < 0 OR
+                        state.next_1d_at < 0 OR state.updated_at < 0 OR
+                        state.next_10m_at - state.updated_at > 60000 OR
+                        state.next_1h_at - state.updated_at > 3600000 OR
+                        state.next_1d_at - state.updated_at > 86400000
+                )
+           FROM ledger_compensation_state AS state
+       ) AS violations`,
+    "ledger",
+  );
 }
 
 function reconfirmedOrderResolutionSql(exception: "exception", operation: "resolution"): string {
@@ -1818,7 +1498,7 @@ function reconfirmedOrderResolutionSql(exception: "exception", operation: "resol
 }
 
 function countReconciliationDomainViolations(connection: DatabaseSync): number {
-  const requiredTables = [
+  if (!hasTables(connection, [
     "financial_operations",
     "match_candidates",
     "payment_matches",
@@ -1827,8 +1507,7 @@ function countReconciliationDomainViolations(connection: DatabaseSync): number {
     "refund_records",
     "financial_exceptions",
     "outbox_events",
-  ] as const;
-  if (requiredTables.some((table) => !tableExists(connection, table))) return 0;
+  ])) return 0;
 
   const candidateViolations = readViolationCount(
     connection,
@@ -1939,7 +1618,8 @@ function countReconciliationDomainViolations(connection: DatabaseSync): number {
                orders.payment_status = 'CONFIRMED' AND EXISTS (
                  SELECT 1 FROM payment_matches AS replacement
                    JOIN financial_operations AS operation ON operation.financial_operation_id = replacement.created_by_operation_id
-                  WHERE replacement.order_id = payment_match.order_id AND replacement.status = 'SETTLED'
+                  WHERE replacement.order_id = payment_match.order_id
+                    AND replacement.match_role = 'PRIMARY_SETTLEMENT' AND replacement.status = 'SETTLED'
                     AND operation.operation_type = 'MANUAL_SETTLEMENT' AND operation.reason IS NOT NULL
                     AND operation.created_at >= resolution.created_at
                )
@@ -1951,227 +1631,142 @@ function countReconciliationDomainViolations(connection: DatabaseSync): number {
 
   const paymentMatchEventViolations = readViolationCount(
     connection,
-    `SELECT COUNT(*) AS violations
-       FROM (
-         SELECT match_event.event_sequence AS subject
-           FROM payment_match_events AS match_event
-           LEFT JOIN payment_matches AS payment_match
-             ON payment_match.payment_match_id = match_event.payment_match_id
-          WHERE payment_match.payment_match_id IS NULL
-             OR match_event.status NOT IN ('SETTLED', 'REVERSED')
-             OR (match_event.status = payment_match.status AND
-                 match_event.occurred_at != payment_match.updated_at)
-             OR (match_event.status = 'SETTLED' AND
-                 match_event.occurred_at != payment_match.created_at)
-             OR (match_event.status = 'REVERSED' AND payment_match.status != 'REVERSED')
-
-         UNION ALL
-
-         SELECT payment_match.payment_match_id AS subject
-           FROM payment_matches AS payment_match
-          WHERE (SELECT COUNT(*) FROM payment_match_events AS match_event
-                  WHERE match_event.payment_match_id = payment_match.payment_match_id) !=
-                CASE WHEN payment_match.status = 'SETTLED' THEN 1 ELSE 2 END
-
-         UNION ALL
-
-         SELECT 'payment_match_event_sequence' AS subject
-          WHERE (SELECT COUNT(*) FROM payment_match_events) ${hasLegacyHistoryArchiveFlag(connection) ? ">" : "!="}
-                (SELECT COALESCE(MAX(event_sequence), 0) FROM payment_match_events)
-       )`,
+    `SELECT
+       (SELECT COUNT(*)
+          FROM payment_match_events AS event
+          LEFT JOIN payment_matches AS payment_match
+            ON payment_match.payment_match_id = event.payment_match_id
+         WHERE payment_match.payment_match_id IS NULL
+            OR event.status NOT IN ('SETTLED', 'REVERSED')
+            OR (event.status = payment_match.status AND event.occurred_at != payment_match.updated_at)
+            OR (event.status = 'SETTLED' AND event.occurred_at != payment_match.created_at)
+            OR (event.status = 'REVERSED' AND payment_match.status != 'REVERSED')
+       ) +
+       (SELECT COUNT(*)
+          FROM payment_matches AS payment_match
+         WHERE (SELECT COUNT(*) FROM payment_match_events AS event
+                 WHERE event.payment_match_id = payment_match.payment_match_id)
+               != CASE WHEN payment_match.status = 'SETTLED' THEN 1 ELSE 2 END
+       ) +
+       ((SELECT COUNT(*) FROM payment_match_events) ${hasLegacyHistoryArchiveFlag(connection) ? ">" : "!="}
+        (SELECT COALESCE(MAX(event_sequence), 0) FROM payment_match_events))
+       AS violations`,
     "payment match event",
   );
 
+  // CROSS JOIN keeps prior slots ahead of the indexed ledger lookup in SQLite.
+  // Bound the search with observed precision, then check each exact half-open interval.
+  // Several conflicting slots still count as one violation per automatic settlement.
   const automaticOverlapViolations = readViolationCount(
     connection,
-    `SELECT COUNT(*) AS violations
-       FROM payment_matches AS current_match
-       JOIN ledger_entries AS entry
-         ON entry.ledger_entry_id = current_match.ledger_entry_id
-       JOIN payment_match_events AS current_event
+    `WITH inferred_bounds AS (
+       SELECT entry.direction, MAX(entry.occurred_at_precision_ms) AS max_ms
+         FROM payment_matches AS inferred
+         JOIN ledger_entries AS entry USING (ledger_entry_id)
+        WHERE inferred.evidence_type = 'AMOUNT_INFERRED'
+        GROUP BY entry.direction
+     ), prior_settlements AS (
+       SELECT prior_match.payment_match_id, prior_event.event_sequence, owner.provider_account_key,
+              slot.payable_amount_cents, orders.currency,
+              MAX(orders.eligible_from, slot.occupied_from) AS window_start,
+              MIN(orders.expires_at, COALESCE(slot.released_at, orders.expires_at)) AS window_end
+         FROM payment_match_events AS prior_event
+         JOIN payment_matches AS prior_match USING (payment_match_id)
+         JOIN payment_orders AS orders USING (order_id)
+         JOIN amount_slots AS slot USING (order_id, collection_profile_id, payable_amount_cents)
+         JOIN collection_profile_provider_accounts AS owner ON owner.profile_id = slot.collection_profile_id
+        WHERE prior_event.status = 'SETTLED' AND orders.payment_status IN ('CONFIRMED', 'DISPUTED')
+     )
+     SELECT COUNT(DISTINCT current_event.event_sequence) AS violations
+       FROM inferred_bounds
+       CROSS JOIN prior_settlements AS prior
+       CROSS JOIN ledger_entries AS entry
+         ON entry.provider_account_key = prior.provider_account_key
+        AND entry.direction = inferred_bounds.direction
+        AND entry.amount_cents = prior.payable_amount_cents
+        AND entry.currency = prior.currency
+        AND entry.occurred_at >= prior.window_start - inferred_bounds.max_ms
+        AND entry.occurred_at < prior.window_end
+        AND entry.occurred_at + entry.occurred_at_precision_ms > prior.window_start
+       CROSS JOIN payment_matches AS current_match USING (ledger_entry_id)
+       CROSS JOIN payment_match_events AS current_event
          ON current_event.payment_match_id = current_match.payment_match_id
+      WHERE prior.window_start < prior.window_end
+        AND current_match.evidence_type = 'AMOUNT_INFERRED'
         AND current_event.status = 'SETTLED'
-      WHERE current_match.evidence_type = 'AMOUNT_INFERRED'
-        AND EXISTS (
-          SELECT 1
-            FROM amount_slots AS prior_slot
-            JOIN payment_orders AS prior_orders
-              ON prior_orders.order_id = prior_slot.order_id
-             AND prior_orders.collection_profile_id = prior_slot.collection_profile_id
-             AND prior_orders.payable_amount_cents = prior_slot.payable_amount_cents
-            JOIN payment_matches AS prior_match
-              ON prior_match.order_id = prior_orders.order_id
-            JOIN payment_match_events AS prior_event
-              ON prior_event.payment_match_id = prior_match.payment_match_id
-             AND prior_event.status = 'SETTLED'
-           WHERE prior_match.payment_match_id != current_match.payment_match_id
-             AND prior_event.event_sequence < current_event.event_sequence
-             AND prior_slot.collection_profile_id IN (
-               SELECT profile_id
-                 FROM collection_profile_provider_accounts
-                WHERE provider_account_key = entry.provider_account_key
-             )
-             AND prior_slot.payable_amount_cents = entry.amount_cents
-             AND prior_orders.currency = entry.currency
-             AND prior_orders.eligible_from < prior_orders.expires_at
-             AND prior_slot.occupied_from < prior_orders.expires_at
-             AND (
-               prior_slot.released_at IS NULL OR
-               (prior_orders.eligible_from < prior_slot.released_at AND prior_slot.occupied_from < prior_slot.released_at)
-             )
-             AND entry.occurred_at + entry.occurred_at_precision_ms > prior_orders.eligible_from
-             AND entry.occurred_at + entry.occurred_at_precision_ms > prior_slot.occupied_from
-             AND entry.occurred_at < prior_orders.expires_at
-             AND (prior_slot.released_at IS NULL OR entry.occurred_at < prior_slot.released_at)
-             AND prior_orders.payment_status IN ('CONFIRMED', 'DISPUTED')
-        )`,
+        AND prior.payment_match_id != current_match.payment_match_id
+        AND prior.event_sequence < current_event.event_sequence`,
     "automatic settlement historical overlap",
   );
 
-  const effectiveStateViolations = readViolationCount(
+  const entryStateViolations = readViolationCount(
     connection,
     `SELECT COUNT(*) AS violations
-       FROM (
-         SELECT entry.ledger_entry_id AS subject
-           FROM ledger_entries AS entry
-          WHERE (
-                  entry.state = 'ALLOCATED' AND
-                  (
-                    (SELECT COUNT(*) FROM payment_matches AS active
-                      WHERE active.ledger_entry_id = entry.ledger_entry_id
-                        AND active.status = 'SETTLED') +
-                    (SELECT COUNT(*) FROM refund_records AS refund
-                      WHERE refund.ledger_entry_id = entry.ledger_entry_id)
-                  ) != 1
-                )
-             OR (
-                  entry.state IN ('UNALLOCATED', 'CONFLICT', 'ISOLATED', 'IGNORED') AND
-                  EXISTS (SELECT 1 FROM payment_matches AS active
-                           WHERE active.ledger_entry_id = entry.ledger_entry_id
-                             AND active.status = 'SETTLED')
-                )
-             OR (
-                  entry.state = 'CANDIDATE' AND
-                  NOT EXISTS (SELECT 1 FROM payment_matches AS active
-                               WHERE active.ledger_entry_id = entry.ledger_entry_id
-                                 AND active.status = 'SETTLED') AND
-                  (SELECT COUNT(*) FROM match_candidates AS possible
-                    WHERE possible.ledger_entry_id = entry.ledger_entry_id
-                      AND possible.status = 'ELIGIBLE') < 2
-                )
-
-         UNION ALL
-
-         SELECT orders.order_id AS subject
-           FROM payment_orders AS orders
-          WHERE (
-                  orders.payment_status = 'CONFIRMED' AND
-                  (SELECT COUNT(*) FROM payment_matches AS active
-                    WHERE active.order_id = orders.order_id
-                      AND active.status = 'SETTLED') != 1
-                )
-             OR (
-                  orders.payment_status IN ('UNPAID', 'DISPUTED') AND
-                  EXISTS (SELECT 1 FROM payment_matches AS active
-                           WHERE active.order_id = orders.order_id
-                             AND active.status = 'SETTLED')
-                )
-       )`,
+       FROM ledger_entries AS entry
+      WHERE CASE
+        WHEN entry.state = 'ALLOCATED' THEN
+          (SELECT COUNT(*) FROM payment_matches AS active
+            WHERE active.ledger_entry_id = entry.ledger_entry_id AND active.status = 'SETTLED') +
+          (SELECT COUNT(*) FROM refund_records AS refund
+            WHERE refund.ledger_entry_id = entry.ledger_entry_id) != 1
+        WHEN entry.state = 'CANDIDATE' THEN
+          NOT EXISTS (SELECT 1 FROM payment_matches AS active
+                       WHERE active.ledger_entry_id = entry.ledger_entry_id AND active.status = 'SETTLED')
+          AND (SELECT COUNT(*) FROM match_candidates AS possible
+                WHERE possible.ledger_entry_id = entry.ledger_entry_id AND possible.status = 'ELIGIBLE') < 2
+        WHEN entry.state IN ('UNALLOCATED', 'CONFLICT', 'ISOLATED', 'IGNORED') THEN
+          entry.ledger_entry_id IN (SELECT ledger_entry_id FROM payment_matches WHERE status = 'SETTLED')
+      END`,
     "reconciliation effective state",
   );
 
   const accountingViolations = readViolationCount(
     connection,
-    `SELECT COUNT(*) AS violations
+    `WITH account_rules(kind, direction, debit, credit) AS (
+       VALUES ('SETTLEMENT', 'CREDIT', 'PROVIDER_CASH', 'ORDER_SETTLEMENT'),
+              ('REVERSAL',   'CREDIT', 'ORDER_SETTLEMENT', 'PROVIDER_CASH'),
+              ('REFUND',     'DEBIT',  'REFUND_CLEARING', 'PROVIDER_CASH')
+     )
+     SELECT COUNT(*) AS violations
        FROM (
-         SELECT ledger_transaction.ledger_transaction_id AS subject
-            FROM ledger_transactions AS ledger_transaction
-            LEFT JOIN financial_operations AS operation
-              ON operation.financial_operation_id = ledger_transaction.financial_operation_id
-            LEFT JOIN ledger_entries AS entry
-              ON entry.ledger_entry_id = ledger_transaction.ledger_entry_id
-          WHERE ledger_transaction.status != 'POSTED'
+         SELECT txn.ledger_transaction_id AS subject
+           FROM ledger_transactions AS txn
+           LEFT JOIN financial_operations AS operation USING (financial_operation_id)
+           LEFT JOIN ledger_entries AS entry ON entry.ledger_entry_id = txn.ledger_entry_id
+           LEFT JOIN account_rules AS rule ON rule.kind = txn.transaction_type
+          WHERE txn.status != 'POSTED'
              OR operation.financial_operation_id IS NULL
-             OR operation.order_id IS NOT ledger_transaction.order_id
-             OR operation.ledger_entry_id IS NOT ledger_transaction.ledger_entry_id
-             OR (ledger_transaction.transaction_type = 'SETTLEMENT' AND operation.operation_type NOT IN ('AUTO_SETTLEMENT', 'MANUAL_SETTLEMENT'))
-             OR (ledger_transaction.transaction_type = 'REVERSAL' AND operation.operation_type != 'REVERSE_SETTLEMENT')
-             OR (ledger_transaction.transaction_type = 'REFUND' AND operation.operation_type != 'RECORD_REFUND')
-             OR (SELECT COUNT(*) FROM ledger_postings AS posting
-                  WHERE posting.ledger_transaction_id = ledger_transaction.ledger_transaction_id) < 2
-             OR COALESCE((SELECT SUM(posting.amount_cents) FROM ledger_postings AS posting
-                           WHERE posting.ledger_transaction_id = ledger_transaction.ledger_transaction_id
-                             AND posting.side = 'DEBIT'), 0)
-                 != COALESCE((SELECT SUM(posting.amount_cents) FROM ledger_postings AS posting
-                               WHERE posting.ledger_transaction_id = ledger_transaction.ledger_transaction_id
-                                 AND posting.side = 'CREDIT'), 0)
+             OR operation.order_id IS NOT txn.order_id
+             OR operation.ledger_entry_id IS NOT txn.ledger_entry_id
+             OR (txn.transaction_type = 'SETTLEMENT' AND operation.operation_type NOT IN ('AUTO_SETTLEMENT', 'MANUAL_SETTLEMENT'))
+             OR (txn.transaction_type = 'REVERSAL' AND operation.operation_type != 'REVERSE_SETTLEMENT')
+             OR (txn.transaction_type = 'REFUND' AND operation.operation_type != 'RECORD_REFUND')
+             OR (rule.kind IS NOT NULL AND (entry.ledger_entry_id IS NULL OR entry.direction != rule.direction))
              OR (
-                  ledger_transaction.transaction_type IN ('SETTLEMENT', 'REVERSAL', 'REFUND') AND
-                  (
-                    entry.ledger_entry_id IS NULL OR
-                    (SELECT COUNT(*) FROM ledger_postings AS posting
-                      WHERE posting.ledger_transaction_id = ledger_transaction.ledger_transaction_id) != 2 OR
-                    (
-                      ledger_transaction.transaction_type = 'SETTLEMENT' AND
-                      (
-                        entry.direction != 'CREDIT' OR
-                        (SELECT COUNT(*) FROM ledger_postings AS posting
-                          WHERE posting.ledger_transaction_id = ledger_transaction.ledger_transaction_id
-                            AND posting.account_code = 'PROVIDER_CASH'
-                            AND posting.side = 'DEBIT'
-                            AND posting.amount_cents = entry.amount_cents) != 1 OR
-                        (SELECT COUNT(*) FROM ledger_postings AS posting
-                          WHERE posting.ledger_transaction_id = ledger_transaction.ledger_transaction_id
-                            AND posting.account_code = 'ORDER_SETTLEMENT'
-                            AND posting.side = 'CREDIT'
-                            AND posting.amount_cents = entry.amount_cents) != 1
-                      )
-                    ) OR
-                    (
-                      ledger_transaction.transaction_type = 'REVERSAL' AND
-                      (
-                        entry.direction != 'CREDIT' OR
-                        (SELECT COUNT(*) FROM ledger_postings AS posting
-                          WHERE posting.ledger_transaction_id = ledger_transaction.ledger_transaction_id
-                            AND posting.account_code = 'ORDER_SETTLEMENT'
-                            AND posting.side = 'DEBIT'
-                            AND posting.amount_cents = entry.amount_cents) != 1 OR
-                        (SELECT COUNT(*) FROM ledger_postings AS posting
-                          WHERE posting.ledger_transaction_id = ledger_transaction.ledger_transaction_id
-                            AND posting.account_code = 'PROVIDER_CASH'
-                            AND posting.side = 'CREDIT'
-                            AND posting.amount_cents = entry.amount_cents) != 1
-                      )
-                    ) OR
-                    (
-                      ledger_transaction.transaction_type = 'REFUND' AND
-                      (
-                        entry.direction != 'DEBIT' OR
-                        (SELECT COUNT(*) FROM ledger_postings AS posting
-                          WHERE posting.ledger_transaction_id = ledger_transaction.ledger_transaction_id
-                            AND posting.account_code = 'REFUND_CLEARING'
-                            AND posting.side = 'DEBIT'
-                            AND posting.amount_cents = entry.amount_cents) != 1 OR
-                        (SELECT COUNT(*) FROM ledger_postings AS posting
-                          WHERE posting.ledger_transaction_id = ledger_transaction.ledger_transaction_id
-                            AND posting.account_code = 'PROVIDER_CASH'
-                            AND posting.side = 'CREDIT'
-                            AND posting.amount_cents = entry.amount_cents) != 1
-                      )
-                    )
-                  )
-                )
+               SELECT COUNT(*) < 2
+                   OR COALESCE(SUM(amount_cents) FILTER (WHERE side = 'DEBIT'), 0) !=
+                      COALESCE(SUM(amount_cents) FILTER (WHERE side = 'CREDIT'), 0)
+                   OR (rule.kind IS NOT NULL AND (
+                     COUNT(*) != 2 OR
+                     COUNT(*) FILTER (WHERE side = 'DEBIT' AND account_code = rule.debit
+                                        AND amount_cents = entry.amount_cents) != 1 OR
+                     COUNT(*) FILTER (WHERE side = 'CREDIT' AND account_code = rule.credit
+                                        AND amount_cents = entry.amount_cents) != 1
+                   ))
+                 FROM ledger_postings
+                WHERE ledger_transaction_id = txn.ledger_transaction_id
+             )
 
          UNION ALL
 
          SELECT posting.posting_id AS subject
            FROM ledger_postings AS posting
-           LEFT JOIN ledger_transactions AS ledger_transaction
-             ON ledger_transaction.ledger_transaction_id = posting.ledger_transaction_id
-          WHERE ledger_transaction.ledger_transaction_id IS NULL
-             OR posting.currency != ledger_transaction.currency
-             OR posting.order_id IS NOT ledger_transaction.order_id
-             OR posting.ledger_entry_id IS NOT ledger_transaction.ledger_entry_id
+           LEFT JOIN ledger_transactions AS txn
+             ON txn.ledger_transaction_id = posting.ledger_transaction_id
+          WHERE txn.ledger_transaction_id IS NULL
+             OR posting.currency != txn.currency
+             OR posting.order_id IS NOT txn.order_id
+             OR posting.ledger_entry_id IS NOT txn.ledger_entry_id
        )`,
     "financial ledger",
   );
@@ -2180,41 +1775,24 @@ function countReconciliationDomainViolations(connection: DatabaseSync): number {
     connection,
     `SELECT COUNT(*) AS violations
        FROM financial_operations AS operation
-      WHERE (operation.operation_type = 'AUTO_SETTLEMENT' AND (
-               (SELECT COUNT(*) FROM match_candidates AS candidate
-                 WHERE candidate.decided_by_operation_id = operation.financial_operation_id
-                   AND candidate.status = 'SELECTED') != 1 OR
-               (SELECT COUNT(*) FROM payment_matches AS payment_match
-                 WHERE payment_match.created_by_operation_id = operation.financial_operation_id) != 1 OR
-               (SELECT COUNT(*) FROM ledger_transactions AS ledger_transaction
-                 WHERE ledger_transaction.financial_operation_id = operation.financial_operation_id) != 1 OR
-               (SELECT COUNT(*) FROM outbox_events AS outbox
-                 WHERE outbox.financial_operation_id = operation.financial_operation_id) != 1
-             ))
-         OR (operation.operation_type = 'SUPERSEDE_CANDIDATE' AND
-               (SELECT COUNT(*) FROM match_candidates AS candidate
-                 WHERE candidate.decided_by_operation_id = operation.financial_operation_id) != 1)
-         OR (operation.operation_type = 'MANUAL_SETTLEMENT' AND (
-               (SELECT COUNT(*) FROM payment_matches AS payment_match
-                 WHERE payment_match.created_by_operation_id = operation.financial_operation_id) != 1 OR
-               (SELECT COUNT(*) FROM ledger_transactions AS ledger_transaction
-                 WHERE ledger_transaction.financial_operation_id = operation.financial_operation_id) != 1 OR
-               (SELECT COUNT(*) FROM outbox_events AS outbox
-                 WHERE outbox.financial_operation_id = operation.financial_operation_id) != 1
-             ))
-         OR (operation.operation_type = 'REVERSE_SETTLEMENT' AND (
-               (SELECT COUNT(*) FROM payment_matches AS payment_match
-                 WHERE payment_match.resolved_by_operation_id = operation.financial_operation_id) != 1 OR
-               (SELECT COUNT(*) FROM ledger_transactions AS ledger_transaction
-                 WHERE ledger_transaction.financial_operation_id = operation.financial_operation_id) != 1 OR
-               (SELECT COUNT(*) FROM outbox_events AS outbox
-                 WHERE outbox.financial_operation_id = operation.financial_operation_id) != 1
-             ))
-         OR (operation.operation_type = 'RECORD_REFUND' AND (
+      WHERE (operation_type = 'AUTO_SETTLEMENT' AND
+               (SELECT COUNT(*) FROM match_candidates
+                 WHERE decided_by_operation_id = operation.financial_operation_id AND status = 'SELECTED') != 1)
+         OR (operation_type = 'SUPERSEDE_CANDIDATE' AND
+               (SELECT COUNT(*) FROM match_candidates
+                 WHERE decided_by_operation_id = operation.financial_operation_id) != 1)
+         OR (operation_type IN ('AUTO_SETTLEMENT', 'MANUAL_SETTLEMENT') AND
+               (SELECT COUNT(*) FROM payment_matches
+                 WHERE created_by_operation_id = operation.financial_operation_id) != 1)
+         OR (operation_type = 'REVERSE_SETTLEMENT' AND
+               (SELECT COUNT(*) FROM payment_matches
+                 WHERE resolved_by_operation_id = operation.financial_operation_id) != 1)
+         OR (operation_type = 'RECORD_REFUND' AND
                (SELECT COUNT(*) FROM refund_records AS refund
-                 WHERE refund.financial_operation_id = operation.financial_operation_id) != 1 OR
-               (SELECT COUNT(*) FROM ledger_transactions AS ledger_transaction
-                 WHERE ledger_transaction.financial_operation_id = operation.financial_operation_id) != 1 OR
+                 WHERE refund.financial_operation_id = operation.financial_operation_id) != 1)
+         OR (operation_type IN ('AUTO_SETTLEMENT', 'MANUAL_SETTLEMENT', 'REVERSE_SETTLEMENT', 'RECORD_REFUND') AND (
+               (SELECT COUNT(*) FROM ledger_transactions AS txn
+                 WHERE txn.financial_operation_id = operation.financial_operation_id) != 1 OR
                (SELECT COUNT(*) FROM outbox_events AS outbox
                  WHERE outbox.financial_operation_id = operation.financial_operation_id) != 1
              ))`,
@@ -2223,72 +1801,53 @@ function countReconciliationDomainViolations(connection: DatabaseSync): number {
 
   const orderEventOperationViolations = readViolationCount(
     connection,
-    `SELECT COUNT(*) AS violations
+    `WITH operations AS (
+       SELECT financial_operation_id, order_id, created_at,
+              CASE operation_type
+                WHEN 'AUTO_SETTLEMENT' THEN 'PAYMENT_CONFIRMED'
+                WHEN 'MANUAL_SETTLEMENT' THEN 'PAYMENT_CONFIRMED'
+                WHEN 'REVERSE_SETTLEMENT' THEN 'PAYMENT_DISPUTED'
+                WHEN 'RECORD_REFUND' THEN 'REFUND_UPDATED'
+              END AS expected_event
+         FROM financial_operations
+     )
+     SELECT COUNT(*) AS violations
        FROM (
          SELECT event.event_id AS subject
            FROM order_events AS event
-           LEFT JOIN financial_operations AS operation
-             ON operation.financial_operation_id =
-                json_extract(event.details_json, '$.financial_operation_id')
-          WHERE event.event_type IN (
-                  'PAYMENT_CONFIRMED', 'PAYMENT_DISPUTED', 'REFUND_UPDATED'
-                )
+           LEFT JOIN operations AS operation
+             ON operation.financial_operation_id = json_extract(event.details_json, '$.financial_operation_id')
+          WHERE event.event_type IN ('PAYMENT_CONFIRMED', 'PAYMENT_DISPUTED', 'REFUND_UPDATED')
             AND (
               json_type(event.details_json, '$.financial_operation_id') IS NOT 'text' OR
-              operation.financial_operation_id IS NULL OR
+              operation.expected_event IS NOT event.event_type OR
               operation.order_id IS NOT event.order_id OR
               operation.created_at != event.occurred_at OR
-              NOT (
-                (event.event_type = 'PAYMENT_CONFIRMED' AND
-                 operation.operation_type IN ('AUTO_SETTLEMENT', 'MANUAL_SETTLEMENT')) OR
-                (event.event_type = 'PAYMENT_DISPUTED' AND
-                 operation.operation_type = 'REVERSE_SETTLEMENT') OR
-                (event.event_type = 'REFUND_UPDATED' AND
-                 operation.operation_type = 'RECORD_REFUND')
-              ) OR
-              (
-                event.event_type IN ('PAYMENT_CONFIRMED', 'PAYMENT_DISPUTED', 'REFUND_UPDATED') AND
-                (SELECT COUNT(*)
-                   FROM outbox_events AS outbox
-                  WHERE outbox.financial_operation_id = operation.financial_operation_id
-                    AND outbox.aggregate_type = 'PAYMENT_ORDER'
-                    AND outbox.aggregate_id = event.order_id
-                    AND outbox.aggregate_version = event.sequence
-                    AND outbox.event_type = event.event_type
-                    AND outbox.created_at = event.occurred_at) != 1
-              )
+              (SELECT COUNT(*) FROM outbox_events AS outbox
+                WHERE outbox.financial_operation_id = operation.financial_operation_id
+                  AND outbox.aggregate_type = 'PAYMENT_ORDER'
+                  AND outbox.aggregate_id = event.order_id
+                  AND outbox.aggregate_version = event.sequence
+                  AND outbox.event_type = event.event_type
+                  AND outbox.created_at = event.occurred_at) != 1
             )
 
          UNION ALL
 
          SELECT operation.financial_operation_id AS subject
-           FROM financial_operations AS operation
-          WHERE operation.operation_type IN (
-                  'AUTO_SETTLEMENT',
-                  'MANUAL_SETTLEMENT', 'REVERSE_SETTLEMENT', 'RECORD_REFUND'
-                )
-            AND (
-              operation.order_id IS NULL OR
-              (SELECT COUNT(*)
-                 FROM order_events AS event
-                WHERE json_type(event.details_json, '$.financial_operation_id') = 'text'
-                  AND json_extract(event.details_json, '$.financial_operation_id') =
-                      operation.financial_operation_id
-                  AND event.order_id = operation.order_id
-                  AND event.occurred_at = operation.created_at
-                  AND (
-                    (event.event_type = 'PAYMENT_CONFIRMED' AND
-                     operation.operation_type IN ('AUTO_SETTLEMENT', 'MANUAL_SETTLEMENT')) OR
-                    (event.event_type = 'PAYMENT_DISPUTED' AND
-                     operation.operation_type = 'REVERSE_SETTLEMENT') OR
-                    (event.event_type = 'REFUND_UPDATED' AND
-                     operation.operation_type = 'RECORD_REFUND')
-                  )) != 1
-            )
+           FROM operations AS operation
+          WHERE operation.expected_event IS NOT NULL
+            AND (SELECT COUNT(*) FROM order_events AS event
+                  WHERE event.order_id = operation.order_id
+                    AND event.occurred_at = operation.created_at
+                    AND event.event_type = operation.expected_event
+                    AND json_type(event.details_json, '$.financial_operation_id') = 'text'
+                    AND json_extract(event.details_json, '$.financial_operation_id') = operation.financial_operation_id) != 1
        )`,
     "order event financial operation",
   );
 
+  const hasNativeFeed = tableExists(connection, "native_event_log");
   const exceptionAndOutboxViolations = readViolationCount(
     connection,
     `SELECT COUNT(*) AS violations
@@ -2347,9 +1906,13 @@ function countReconciliationDomainViolations(connection: DatabaseSync): number {
            FROM outbox_events AS outbox
            LEFT JOIN payment_orders AS orders
              ON orders.order_id = outbox.aggregate_id
+           ${hasNativeFeed ? "LEFT JOIN native_event_log AS feed ON feed.event_id = outbox.outbox_event_id" : ""}
            LEFT JOIN financial_operations AS operation
              ON operation.financial_operation_id = outbox.financial_operation_id
           WHERE orders.order_id IS NULL
+             ${hasNativeFeed ? `OR (feed.event_id IS NOT NULL) !=
+                  (orders.order_origin = 'NATIVE' AND outbox.event_type IN ('PAYMENT_CONFIRMED', 'PAYMENT_DISPUTED'))
+             OR feed.order_id != orders.order_id OR feed.client_id != orders.api_client_id` : ""}
              OR operation.financial_operation_id IS NULL
              OR operation.order_id != outbox.aggregate_id
              OR json_extract(outbox.payload_json, '$.event_id') != outbox.outbox_event_id
@@ -2390,45 +1953,48 @@ function countReconciliationDomainViolations(connection: DatabaseSync): number {
     "refund record",
   );
 
-  const refundAggregateViolations = readViolationCount(
+  // Aggregate refunds before joining orders. The two checks can fail independently.
+  // FILTER keeps the match lookup on order_id before SQLite has collected statistics.
+  const orderStateViolations = readViolationCount(
     connection,
-    `SELECT COUNT(*) AS violations
+    `WITH refunds AS (
+       SELECT order_id, SUM(amount_cents) AS amount
+         FROM refund_records
+        WHERE order_id IN (SELECT order_id FROM payment_orders)
+        GROUP BY order_id
+     )
+     SELECT COUNT(*) FILTER (
+              WHERE orders.payment_status IN ('CONFIRMED', 'UNPAID', 'DISPUTED')
+                AND (SELECT COUNT(*) FILTER (WHERE active.status = 'SETTLED')
+                       FROM payment_matches AS active
+                      WHERE active.order_id = orders.order_id) != (orders.payment_status = 'CONFIRMED')
+            ) +
+            COUNT(*) FILTER (
+              WHERE (refunded = 0 AND refund_status != 'NONE')
+                 OR (refunded > 0 AND refunded < received_amount_cents AND refund_status != 'PARTIAL')
+                 OR (refunded = received_amount_cents AND refund_status != 'FULL')
+                 OR refunded > received_amount_cents
+            ) AS violations
        FROM (
-         SELECT orders.order_id
-           FROM payment_orders AS orders
-           LEFT JOIN refund_records AS refund
-             ON refund.order_id = orders.order_id
-          GROUP BY orders.order_id, orders.received_amount_cents, orders.refund_status
-         HAVING
-           (COALESCE(SUM(refund.amount_cents), 0) = 0 AND orders.refund_status != 'NONE') OR
-           (
-             COALESCE(SUM(refund.amount_cents), 0) > 0 AND
-             COALESCE(SUM(refund.amount_cents), 0) < orders.received_amount_cents AND
-             orders.refund_status != 'PARTIAL'
-           ) OR
-           (
-             COALESCE(SUM(refund.amount_cents), 0) = orders.received_amount_cents AND
-             orders.refund_status != 'FULL'
-           ) OR
-           COALESCE(SUM(refund.amount_cents), 0) > orders.received_amount_cents
-       )`,
+         SELECT order_id, payment_status, received_amount_cents, refund_status, COALESCE(refunds.amount, 0) AS refunded
+           FROM payment_orders LEFT JOIN refunds USING (order_id)
+       ) AS orders`,
     "refund aggregate",
   );
 
   return candidateViolations + matchViolations + paymentMatchEventViolations +
-    automaticOverlapViolations + effectiveStateViolations +
+    automaticOverlapViolations + entryStateViolations +
     accountingViolations + operationViolations + orderEventOperationViolations +
-    exceptionAndOutboxViolations + refundViolations + refundAggregateViolations;
+    exceptionAndOutboxViolations + refundViolations + orderStateViolations;
 }
 
 function countWebhookDomainViolations(connection: DatabaseSync): number {
-  const requiredTables = [
+  if (!hasTables(connection, [
     "webhook_targets",
     "webhook_signing_keys",
     "webhook_deliveries",
     "webhook_attempts",
-  ] as const;
-  if (requiredTables.some((table) => !tableExists(connection, table))) return 0;
+  ])) return 0;
 
   const targetViolations = readViolationCount(
     connection,
@@ -2486,44 +2052,26 @@ function countWebhookDomainViolations(connection: DatabaseSync): number {
            SELECT COUNT(*) FROM webhook_attempts AS attempt
             WHERE attempt.delivery_id = delivery.delivery_id
          )
+         OR (delivery.status = 'PENDING' AND delivery.attempt_count != 0)
          OR (
-           delivery.status = 'PENDING' AND delivery.attempt_count != 0
-         )
-         OR (
-           delivery.status = 'LEASED' AND NOT EXISTS (
+           delivery.status IN ('LEASED', 'RETRY_WAIT', 'ACKNOWLEDGED', 'DEAD_LETTER')
+           AND NOT EXISTS (
              SELECT 1 FROM webhook_attempts AS attempt
               WHERE attempt.delivery_id = delivery.delivery_id
                 AND attempt.attempt_number = delivery.attempt_count
-                AND attempt.lease_token = delivery.lease_token
-                AND attempt.outcome = 'STARTED'
-           )
-         )
-         OR (
-           delivery.status = 'RETRY_WAIT' AND NOT EXISTS (
-             SELECT 1 FROM webhook_attempts AS attempt
-              WHERE attempt.delivery_id = delivery.delivery_id
-                AND attempt.attempt_number = delivery.attempt_count
-                AND attempt.outcome IN ('RETRYABLE_FAILURE', 'OUTCOME_UNKNOWN')
-           )
-         )
-         OR (
-           delivery.status = 'ACKNOWLEDGED' AND NOT EXISTS (
-             SELECT 1 FROM webhook_attempts AS attempt
-              WHERE attempt.delivery_id = delivery.delivery_id
-                AND attempt.attempt_number = delivery.attempt_count
-                AND attempt.outcome = 'ACKNOWLEDGED'
-           )
-         )
-         OR (
-           delivery.status = 'DEAD_LETTER' AND NOT EXISTS (
-             SELECT 1 FROM webhook_attempts AS attempt
-              WHERE attempt.delivery_id = delivery.delivery_id
-                AND attempt.attempt_number = delivery.attempt_count
-                AND attempt.outcome IN ('RETRYABLE_FAILURE', 'PERMANENT_FAILURE', 'OUTCOME_UNKNOWN')
+                AND CASE delivery.status
+                  WHEN 'LEASED' THEN attempt.lease_token = delivery.lease_token
+                                     AND attempt.outcome = 'STARTED'
+                  WHEN 'RETRY_WAIT' THEN attempt.outcome IN ('RETRYABLE_FAILURE', 'OUTCOME_UNKNOWN')
+                  WHEN 'ACKNOWLEDGED' THEN attempt.outcome = 'ACKNOWLEDGED'
+                  WHEN 'DEAD_LETTER' THEN
+                    attempt.outcome IN ('RETRYABLE_FAILURE', 'PERMANENT_FAILURE', 'OUTCOME_UNKNOWN')
+                END
            )
          )`,
     "webhook delivery",
   );
+  const nativeV2 = tableExists(connection, "native_event_log");
   const attemptViolations = readViolationCount(
     connection,
     `SELECT COUNT(*) AS violations
@@ -2540,7 +2088,16 @@ function countWebhookDomainViolations(connection: DatabaseSync): number {
          OR (attempt.protocol = 'native' AND signing_key.key_version IS NULL)
          OR (attempt.protocol != 'native' AND epay_key.credential_id IS NULL)
          OR outbox.outbox_event_id IS NULL
-         OR attempt.request_body_fingerprint != CASE WHEN attempt.protocol = 'native' THEN outbox.payload_fingerprint ELSE '${EMPTY_WEBHOOK_BODY_FINGERPRINT}' END
+         OR (${nativeV2 ? "attempt.native_version IS NULL AND" : ""}
+           attempt.request_body_fingerprint != CASE WHEN attempt.protocol = 'native' THEN outbox.payload_fingerprint ELSE '${EMPTY_WEBHOOK_BODY_FINGERPRINT}' END)
+         ${nativeV2 ? `OR (attempt.native_version = 2 AND attempt.protocol != 'native')
+         OR (attempt.previous_key_id IS NOT NULL AND (
+           attempt.native_version IS NOT 2 OR NOT EXISTS (
+             SELECT 1 FROM webhook_signing_keys AS previous
+             WHERE previous.key_id = attempt.previous_key_id AND previous.client_id = signing_key.client_id
+               AND previous.site_key_version + 1 = signing_key.site_key_version AND previous.retired_at IS NOT NULL
+           )
+         ))` : ""}
          OR attempt.attempt_number > delivery.attempt_count
          OR (
            attempt.outcome = 'STARTED' AND (
@@ -2554,84 +2111,45 @@ function countWebhookDomainViolations(connection: DatabaseSync): number {
   return targetViolations + targetCommitmentViolations + deliveryViolations + attemptViolations;
 }
 
-function readViolationCount(connection: DatabaseSync, sql: string, label: string): number {
+function readViolationCount(connection: DatabaseSync, sql: string, label?: string): number {
   const row = connection.prepare(sql).get() as { violations: bigint | number };
   const violations = Number(row.violations);
   if (!Number.isSafeInteger(violations) || violations < 0) {
-    throw new Error(`${label} domain integrity violation count is invalid`);
+    throw new Error(`${label ? label + " " : ""}domain integrity violation count is invalid`);
   }
   return violations;
 }
 
-function validateSchema(connection: DatabaseSync, options: { propagateExecutionErrors?: boolean } = {}): boolean {
-  if (!tableExists(connection, "schema_migrations") || !tableExists(connection, "system_metadata") || !tableExists(connection, "app_lease")) return false;
+function validateSchema(
+  connection: DatabaseSync,
+  options: { propagateExecutionErrors?: boolean; catalog?: { stamp: string } } = {},
+): boolean {
+  if (!hasTables(connection, ["schema_migrations", "system_metadata", "app_lease"])) return false;
   try {
-    const migrationColumns = connection.prepare("PRAGMA table_info(schema_migrations)").all() as Array<{ name: string }>;
-    const hasChecksum = migrationColumns.some((column) => column.name === "checksum");
-    const applied = readAppliedMigrations(connection, hasChecksum);
-    if (isBaselineV54PrefixRows(applied)) {
-      for (const row of applied) {
-        const expectedChecksum =
-          row.version === BASELINE_V54_MIGRATION.version && row.name === BASELINE_V54_MIGRATION.name
-            ? BASELINE_V54_CHECKSUM
-            : EXPECTED_CHAIN_BY_VERSION.get(row.version)?.checksum;
-        if (!expectedChecksum || (row.checksum !== null && row.checksum !== expectedChecksum)) {
-          return false;
-        }
-      }
-      const newest = applied.at(-1)!.version;
-      const actualCatalog = migrationSchemaCatalog(connection);
-      if (newest === 54) return actualCatalog === expectedBaselineV54Catalog();
-      if (newest === 55) return actualCatalog === expectedUpgradedCatalog(55);
-      if (newest === 56) return actualCatalog === expectedUpgradedCatalog(56);
-      return false;
-    }
-    if (isBaselineV53PrefixRows(applied)) {
-      for (const row of applied) {
-        const expectedChecksum =
-          row.version === BASELINE_V53_MIGRATION.version && row.name === BASELINE_V53_MIGRATION.name
-            ? BASELINE_V53_CHECKSUM
-            : EXPECTED_CHAIN_BY_VERSION.get(row.version)?.checksum;
-        if (!expectedChecksum || (row.checksum !== null && row.checksum !== expectedChecksum)) {
-          return false;
-        }
-      }
-      const newest = applied.at(-1)!.version;
-      const actualCatalog = migrationSchemaCatalog(connection);
-      if (newest === 53) return actualCatalog === expectedBaselineV53Catalog();
-      if (newest === 54) return actualCatalog === expectedBaselineV54Catalog();
-      if (newest === 55) return actualCatalog === expectedUpgradedCatalog(55);
-      if (newest === 56) return actualCatalog === expectedUpgradedCatalog(56);
-      return false;
-    }
-    if (
-      applied.length < DATABASE_COMPATIBILITY.minimum ||
-      applied.length > DATABASE_COMPATIBILITY.maximum
-    ) {
-      return false;
-    }
+    const { rows: applied } = readAppliedMigrations(connection);
     validateAppliedMigrationNames(applied);
+    const version = applied.at(-1)?.version;
+    if (version === undefined || version < DATABASE_COMPATIBILITY.minimum || version > DATABASE_COMPATIBILITY.maximum) {
+      return false;
+    }
     for (const row of applied) {
-      const expected = EXPECTED_CHAIN_BY_VERSION.get(row.version);
-      if (!expected || (row.checksum !== null && row.checksum !== expected.checksum)) return false;
+      if (row.checksum !== null && row.checksum !== expectedChecksum(row)) return false;
     }
-    const actualCatalog = migrationSchemaCatalog(connection);
-    if (applied.length === DATABASE_COMPATIBILITY.maximum) {
-      return actualCatalog === expectedUpgradedCatalog(DATABASE_COMPATIBILITY.maximum);
+    // Reuse only the expensive comparison of sqlite_schema on this connection.
+    // Local DDL changes schema_version. Commits by other writers change data_version.
+    // Never retain uncommitted DDL: rollback can reuse its schema version.
+    const catalog = connection.isTransaction ? undefined : options.catalog;
+    let stamp = "";
+    if (catalog) {
+      const schema = connection.prepare("PRAGMA main.schema_version").get()?.schema_version;
+      const data = connection.prepare("PRAGMA main.data_version").get()?.data_version;
+      if (schema != null && data != null) stamp = `${version}/${schema}/${data}`;
+      if (stamp && stamp === catalog.stamp) return true;
+      catalog.stamp = "";
     }
-    if (applied.length === 55) {
-      return actualCatalog === expectedUpgradedCatalog(55);
-    }
-    if (applied.length === 54) {
-      return actualCatalog === expectedBaselineV54Catalog();
-    }
-    if (applied.length === 53) {
-      return actualCatalog === expectedBaselineV53Catalog();
-    }
-    const actualHash = createHash("sha256").update(actualCatalog, "utf8").digest("hex");
-    if (applied.length === 51) return actualHash === V51_SCHEMA_CATALOG_SHA256;
-    if (applied.length === 52) return actualHash === V52_SCHEMA_CATALOG_SHA256;
-    return false;
+    const matches = migrationSchemaCatalog(connection) === expectedCatalog(version);
+    if (matches && catalog) catalog.stamp = stamp;
+    return matches;
   } catch (error) {
     if (options.propagateExecutionErrors && error instanceof Error && "code" in error && error.code === "ERR_SQLITE_ERROR") throw error;
     return false;
@@ -2645,12 +2163,13 @@ interface SchemaCatalogRow {
   readonly sql: string;
 }
 
-let cachedBaselineV53Catalog: string | undefined;
-let cachedBaselineV54Catalog: string | undefined;
-const cachedUpgradedCatalogs = new Map<number, string>();
+const schemaCatalogs = new Map<number, string>();
 
-function expectedBaselineV53Catalog(): string {
-  if (cachedBaselineV53Catalog !== undefined) return cachedBaselineV53Catalog;
+function expectedCatalog(version: number): string {
+  const cached = schemaCatalogs.get(version);
+  if (cached) return cached;
+  const baseline = [...BASELINES].reverse().find((entry) => entry.version <= version);
+  if (!baseline) throw new Error(`missing schema baseline v${version}`);
   const expected = new DatabaseSync(":memory:", {
     enableForeignKeyConstraints: true,
     readBigInts: true,
@@ -2658,53 +2177,16 @@ function expectedBaselineV53Catalog(): string {
   });
   try {
     ensureLeaseTable(expected);
-    expected.exec(BASELINE_V53_MIGRATION.sql);
-    cachedBaselineV53Catalog = migrationSchemaCatalog(expected);
-    return cachedBaselineV53Catalog;
-  } finally {
-    expected.close();
-  }
-}
-
-function expectedBaselineV54Catalog(): string {
-  if (cachedBaselineV54Catalog !== undefined) return cachedBaselineV54Catalog;
-  const expected = new DatabaseSync(":memory:", {
-    enableForeignKeyConstraints: true,
-    readBigInts: true,
-    defensive: true,
-  });
-  try {
-    ensureLeaseTable(expected);
-    expected.exec(BASELINE_V54_MIGRATION.sql);
-    cachedBaselineV54Catalog = migrationSchemaCatalog(expected);
-    return cachedBaselineV54Catalog;
-  } finally {
-    expected.close();
-  }
-}
-
-function expectedUpgradedCatalog(maxVersion: number): string {
-  const cached = cachedUpgradedCatalogs.get(maxVersion);
-  if (cached !== undefined) return cached;
-  const expected = new DatabaseSync(":memory:", {
-    enableForeignKeyConstraints: true,
-    readBigInts: true,
-    defensive: true,
-  });
-  try {
-    ensureLeaseTable(expected);
-    expected.exec(BASELINE_V54_MIGRATION.sql);
     expected.exec("PRAGMA foreign_keys = OFF;");
-    expected.exec("PRAGMA legacy_alter_table = ON;");
-    for (const migration of UPGRADE_MIGRATIONS.filter(
-      (item) => item.version > BASELINE_V54_MIGRATION.version && item.version <= maxVersion,
-    )) {
-      expected.exec(migration.sql);
+    expected.exec(baseline.sql);
+    if (version > baseline.version) {
+      for (const migration of UPGRADE_MIGRATIONS) {
+        if (migration.version > baseline.version && migration.version <= version) expected.exec(migration.sql);
+      }
     }
-    expected.exec("PRAGMA legacy_alter_table = OFF;");
     expected.exec("PRAGMA foreign_keys = ON;");
     const catalog = migrationSchemaCatalog(expected);
-    cachedUpgradedCatalogs.set(maxVersion, catalog);
+    schemaCatalogs.set(version, catalog);
     return catalog;
   } finally {
     expected.close();
@@ -2725,548 +2207,292 @@ function migrationSchemaCatalog(connection: DatabaseSync): string {
   return JSON.stringify(rows);
 }
 
-function countCryptographicDomainViolations(connection: DatabaseSync): number {
+// Stream fixed projections without allocating a named object per row.
+function inspectionRows<Row extends unknown[]>(connection: DatabaseSync, sql: string): Iterable<Row> {
+  const query = connection.prepare(sql);
+  query.setReturnArrays(true);
+  return query.iterate() as unknown as Iterable<Row>;
+}
+
+function countCryptographicDomainViolations(connection: DatabaseSync, mode: IntegrityMode): number {
   return inspectAuditContexts(connection) +
-    countOrderCryptographicDomainViolations(connection) +
+    countOrderCryptographicDomainViolations(connection, mode) +
     countLedgerCryptographicDomainViolations(connection) +
     countReconciliationCryptographicDomainViolations(connection) +
     countWebhookCryptographicDomainViolations(connection);
 }
 
-function countOrderCryptographicDomainViolations(connection: DatabaseSync): number {
-  if (
-    !tableExists(connection, "collection_profiles") ||
-    !tableExists(connection, "checkout_sessions") ||
-    !tableExists(connection, "checkout_token_keys")
-  ) {
-    return 0;
-  }
+function inspectionValue<T extends string | null, Result>(compute: (value: T) => Result) {
+  const values = new Map<T, Result>();
+  return (value: T) => {
+    const hit = values.get(value);
+    if (hit !== undefined) return hit;
+    const expected = compute(value);
+    if (values.size < 64 && (value === null || value.length <= 2048)) values.set(value, expected);
+    return expected;
+  };
+}
+
+function countOrderCryptographicDomainViolations(connection: DatabaseSync, mode: IntegrityMode): number {
+  if (!hasTables(connection, ["collection_profiles", "checkout_sessions", "checkout_token_keys"])) return 0;
 
   let violations = 0;
-  for (const row of connection
-    .prepare(
-      "SELECT product_name, note, note_fingerprint, note_fingerprint_version, return_url, return_url_fingerprint, return_url_fingerprint_version FROM payment_orders",
-    )
-    .iterate() as Iterable<{
-      product_name: string | null;
-      note: string | null;
-      note_fingerprint: string | null;
-      note_fingerprint_version: bigint | number | null;
-      return_url: string | null;
-      return_url_fingerprint: string | null;
-      return_url_fingerprint_version: bigint | number | null;
-    }>) {
+  // The same note, merchant URL and event details recur across orders. Keep
+  // computed values local to this inspection. Always check the stored value.
+  const noteFingerprint = inspectionValue(fingerprintOrderNote);
+  const urlFingerprint = inspectionValue(fingerprintOrderReturnUrl);
+  const eventFingerprint = inspectionValue(orderEventDetailsFingerprint);
+  type Text = string | null;
+  type Version = number | bigint | null;
+  const orders = inspectionRows<[Text, Text, Text, Version, Text, Text, Version]>(connection, `
+    SELECT product_name, note, note_fingerprint, note_fingerprint_version,
+           return_url, return_url_fingerprint, return_url_fingerprint_version
+      FROM payment_orders`);
+  for (const [name, note, noteHash, noteVersion, url, urlHash, urlVersion] of orders) {
     if (
-      row.product_name === null ||
-      row.product_name.trim() === "" ||
-      Array.from(row.product_name).length > MAX_ORDER_PRODUCT_NAME_CHARACTERS ||
-      Buffer.byteLength(row.product_name, "utf8") > MAX_ORDER_PRODUCT_NAME_BYTES ||
-      (row.note !== null && row.note !== row.note.trim()) ||
-      row.note_fingerprint === null ||
-      Number(row.note_fingerprint_version) !== 1 ||
-      row.note_fingerprint !== fingerprintOrderNote(row.note) ||
-      row.return_url_fingerprint === null ||
-      Number(row.return_url_fingerprint_version) !== 1 ||
-      row.return_url_fingerprint !== fingerprintOrderReturnUrl(row.return_url) ||
-      (row.return_url !== null && (
-        row.return_url !== row.return_url.trim() ||
-        row.return_url.length === 0 ||
-        Buffer.byteLength(row.return_url, "utf8") > MAX_RETURN_URL_BYTES ||
-        /\p{Cc}/u.test(row.return_url)
+      name === null || name.trim() === "" ||
+      !withinCodePointLimit(name, MAX_ORDER_PRODUCT_NAME_CHARACTERS) ||
+      Buffer.byteLength(name, "utf8") > MAX_ORDER_PRODUCT_NAME_BYTES ||
+      (note !== null && note !== note.trim()) ||
+      noteHash === null || Number(noteVersion) !== 1 || noteHash !== noteFingerprint(note) ||
+      urlHash === null || Number(urlVersion) !== 1 || urlHash !== urlFingerprint(url) ||
+      (url !== null && (
+        url !== url.trim() || url.length === 0 ||
+        Buffer.byteLength(url, "utf8") > MAX_RETURN_URL_BYTES ||
+        /\p{Cc}/u.test(url)
       ))
     ) {
-      violations += 1;
-    }
-  }
-  for (const row of connection
-    .prepare(
-      `SELECT profile.code_payload, profile.payload_fingerprint,
-              profile.profile_fingerprint,
-              COALESCE(link.provider_account_key, profile.provider_account_key)
-                AS provider_account_key
-         FROM collection_profiles AS profile
-         LEFT JOIN collection_profile_provider_accounts AS link
-           ON link.profile_id = profile.profile_id`,
-    )
-    .iterate() as Iterable<{
-      code_payload: string;
-      payload_fingerprint: string;
-      profile_fingerprint: string;
-      provider_account_key: string;
-    }>) {
-    const expected = fingerprintCollectionCodeProfile(
-      row.code_payload,
-      row.provider_account_key,
-    );
-    if (
-      row.payload_fingerprint !== expected.payloadFingerprint ||
-      row.profile_fingerprint !== expected.profileFingerprint
-    ) {
-      violations += 1;
+      violations++;
     }
   }
 
-  for (const row of connection
-    .prepare("SELECT details_json, details_fingerprint FROM order_events")
-    .iterate() as Iterable<{ details_json: string; details_fingerprint: string | null }>) {
-    if (
-      row.details_fingerprint === null ||
-      row.details_fingerprint !== orderEventDetailsFingerprint(row.details_json)
-    ) {
-      violations += 1;
-    }
+  const profiles = inspectionRows<[string, string, string, string]>(connection, `
+    SELECT profile.code_payload, profile.payload_fingerprint, profile.profile_fingerprint,
+           COALESCE(link.provider_account_key, profile.provider_account_key)
+      FROM collection_profiles AS profile
+      LEFT JOIN collection_profile_provider_accounts AS link ON link.profile_id = profile.profile_id`);
+  for (const [code, payloadHash, profileHash, provider] of profiles) {
+    const expected = fingerprintCollectionCodeProfile(code, provider);
+    if (payloadHash !== expected.payloadFingerprint || profileHash !== expected.profileFingerprint) violations++;
   }
 
-  try {
-    const keys = readCheckoutTokenKeys(connection);
-    assertCheckoutTokenKeySet(keys);
-    assertCheckoutTokenKeysMatchSessions(connection, keys);
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ERR_SQLITE_ERROR") throw error;
-    violations += 1;
+  const events = inspectionRows<[string, Text]>(connection, "SELECT details_json, details_fingerprint FROM order_events");
+  for (const [details, hash] of events) {
+    if (hash === null || hash !== eventFingerprint(details)) violations++;
+  }
+
+  if (mode !== "startup") {
+    try {
+      assertCheckoutTokens(connection);
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ERR_SQLITE_ERROR") throw error;
+      violations++;
+    }
+  }
+  return violations;
+}
+
+function countPageVariantViolations(connection: DatabaseSync): number {
+  let violations = 0;
+  // Keep all conflicts on the left. A missing page, segment, or observation
+  // must produce a finding even if no evidence can be reconstructed.
+  const variants = connection.prepare(`
+    WITH ${PAGE_VARIANTS}
+    SELECT conflict.conflict_fingerprint, conflict.existing_semantic_fingerprint,
+           conflict.incoming_semantic_fingerprint, variant.request_fingerprint,
+           variant.ingest_segment_id, variant.existing_raw_page_id, variant.raw_page_id,
+           variant.previous_sequence, current.observation_sequence,
+           current.previous_page_id, current.transition_enforced, current.disposition,
+           current.ingest_run_id AS observation_run_id,
+           variant.ingest_run_id AS page_run_id, segment.ingest_run_id AS segment_run_id
+      FROM ledger_conflicts AS conflict
+      LEFT JOIN variants AS variant ON variant.conflict_id = conflict.conflict_id
+      LEFT JOIN ingest_segments AS segment ON segment.ingest_segment_id = variant.ingest_segment_id
+      LEFT JOIN history AS current
+        ON current.raw_page_id = variant.raw_page_id
+       AND current.ingest_segment_id = segment.ingest_segment_id
+       AND (variant.previous_sequence IS NULL OR (
+             current.disposition = 'REJECTED_VARIANT' AND
+             current.previous_sequence = variant.previous_sequence
+           ))
+     WHERE conflict.conflict_type = 'RAW_PAGE_VARIANT'`);
+  for (const row of variants.iterate() as Iterable<{
+    conflict_fingerprint: string;
+    existing_semantic_fingerprint: string | null;
+    incoming_semantic_fingerprint: string | null;
+    request_fingerprint: string | null;
+    ingest_segment_id: string | null;
+    existing_raw_page_id: string | null;
+    raw_page_id: string | null;
+    previous_sequence: bigint | number | null;
+    observation_sequence: bigint | number | null;
+    previous_page_id: string | null;
+    transition_enforced: bigint | number | null;
+    disposition: string | null;
+    observation_run_id: string | null;
+    page_run_id: string | null;
+    segment_run_id: string | null;
+  }>) {
+    const previous = row.existing_semantic_fingerprint;
+    const incoming = row.incoming_semantic_fingerprint;
+    if (
+      row.raw_page_id === null || row.request_fingerprint === null || row.ingest_segment_id === null ||
+      row.existing_raw_page_id === null || row.existing_raw_page_id === row.raw_page_id ||
+      previous === null || incoming === null || previous === incoming ||
+      row.observation_sequence === null || row.observation_run_id !== row.segment_run_id
+    ) {
+      violations++;
+      continue;
+    }
+    if (row.previous_sequence === null) {
+      // Legacy four-field evidence predates enforced observation transitions.
+      if (row.segment_run_id !== row.page_run_id || row.disposition !== "PROCESSED" ||
+          Number(row.transition_enforced) !== 0 ||
+          conflictFingerprint(["RAW_PAGE_VARIANT", row.request_fingerprint, previous, incoming]) !== row.conflict_fingerprint) {
+        violations++;
+      }
+      continue;
+    }
+    const previousObservationSequence = Number(row.previous_sequence);
+    const sequence = Number(row.observation_sequence);
+    if (
+      !Number.isSafeInteger(previousObservationSequence) || previousObservationSequence < 1 ||
+      !Number.isSafeInteger(sequence) || sequence <= previousObservationSequence ||
+      row.previous_page_id !== row.existing_raw_page_id || Number(row.transition_enforced) !== 1 ||
+      pageVariantConflictFingerprint({
+        requestFingerprint: row.request_fingerprint,
+        ingestSegmentId: row.ingest_segment_id,
+        previousObservationSequence,
+        existingRawPageId: row.existing_raw_page_id,
+        existingResponseFingerprint: previous,
+        incomingRawPageId: row.raw_page_id,
+        incomingResponseFingerprint: incoming,
+      }) !== row.conflict_fingerprint
+    ) violations++;
+  }
+  return violations;
+}
+
+function countEventConflictViolations(connection: DatabaseSync): number {
+  type Text = string | null;
+  const events = inspectionRows<[
+    LedgerConflictType, Text, Text, Text, Text, Text, string, Text, number | bigint | null, Text, unknown, Text, unknown,
+  ]>(connection, `
+    SELECT conflict.conflict_type, conflict.raw_page_id, conflict.raw_event_id,
+           conflict.external_event_id, conflict.existing_semantic_fingerprint,
+           conflict.incoming_semantic_fingerprint, conflict.conflict_fingerprint,
+           raw.payload_fingerprint, raw.ordinal,
+           json_type(conflict.details_json, '$.existing_occurred_at_precision_milliseconds'),
+           json_extract(conflict.details_json, '$.existing_occurred_at_precision_milliseconds'),
+           json_type(conflict.details_json, '$.incoming_occurred_at_precision_milliseconds'),
+           json_extract(conflict.details_json, '$.incoming_occurred_at_precision_milliseconds')
+      FROM ledger_conflicts AS conflict
+      LEFT JOIN provider_raw_events AS raw ON raw.raw_event_id = conflict.raw_event_id
+     WHERE conflict.conflict_type != 'RAW_PAGE_VARIANT'`);
+  let violations = 0;
+  for (const [
+    type, pageId, eventId, externalId, previous, incoming, fingerprint, payload, index,
+    existingType, oldPrecision, incomingType, newPrecision,
+  ] of events) {
+    if (type !== "DUPLICATE_EXTERNAL_ID") {
+      const ordinal = Number(index);
+      if (pageId === null || eventId === null || payload === null ||
+          !Number.isSafeInteger(ordinal) || ordinal < 0 ||
+          conflictFingerprint([type, payload, pageId, ordinal]) !== fingerprint) {
+        violations++;
+      }
+      continue;
+    }
+    if (externalId === null || previous === null || incoming === null) {
+      violations++;
+      continue;
+    }
+    const parts: (string | number)[] = [type, externalId, previous, incoming];
+    if (existingType !== null || incomingType !== null) {
+      const existingPrecision = Number(oldPrecision);
+      const incomingPrecision = Number(newPrecision);
+      if (existingType !== "integer" || incomingType !== "integer" ||
+          !isTimestampPrecision(existingPrecision) || !isTimestampPrecision(incomingPrecision)) {
+        violations++;
+        continue;
+      }
+      parts.push(existingPrecision, incomingPrecision);
+    }
+    if (conflictFingerprint(parts) !== fingerprint) violations++;
   }
   return violations;
 }
 
 function countLedgerCryptographicDomainViolations(connection: DatabaseSync): number {
+  type Integer = number | bigint;
   let violations = 0;
   if (tableExists(connection, "provider_account_bindings")) {
-    for (const row of connection
-      .prepare(
-        `SELECT provider_account_key, provider_kind, provider_endpoint,
-                external_account_id, identity_fingerprint_version,
-                identity_fingerprint
-           FROM provider_account_bindings`,
-      )
-      .iterate() as Iterable<{
-        provider_account_key: string;
-        provider_kind: "alipay";
-        provider_endpoint: string;
-        external_account_id: string;
-        identity_fingerprint_version: bigint | number;
-        identity_fingerprint: string;
-      }>) {
+    const bindings = inspectionRows<[string, "alipay", string, string, Integer, string]>(connection, `
+      SELECT provider_account_key, provider_kind, provider_endpoint, external_account_id,
+             identity_fingerprint_version, identity_fingerprint
+        FROM provider_account_bindings`);
+    for (const [providerAccountKey, providerKind, endpoint, externalAccountId, version, fingerprint] of bindings) {
       try {
-        const expected = normalizeProviderIdentity({
-          providerAccountKey: row.provider_account_key,
-          providerKind: row.provider_kind,
-          endpoint: row.provider_endpoint,
-          externalAccountId: row.external_account_id,
-        });
-        if (
-          Number(row.identity_fingerprint_version) !== expected.identityFingerprintVersion ||
-          row.identity_fingerprint !== expected.identityFingerprint
-        ) {
-          violations += 1;
+        const expected = normalizeProviderIdentity({ providerAccountKey, providerKind, endpoint, externalAccountId });
+        if (Number(version) !== expected.identityFingerprintVersion || fingerprint !== expected.identityFingerprint) {
+          violations++;
         }
       } catch {
-        violations += 1;
+        violations++;
       }
     }
   }
-  if (
-    !tableExists(connection, "provider_raw_pages") ||
-    !tableExists(connection, "provider_raw_events") ||
-    !tableExists(connection, "ledger_entries") ||
-    !tableExists(connection, "ledger_conflicts") ||
-    !tableExists(connection, "ingest_errors")
-  ) {
-    return violations;
-  }
-  for (const row of connection
-    .prepare(
-      `SELECT provider_account_key, window_start, window_end, page_no, page_size,
-              request_fingerprint
-         FROM provider_raw_pages`,
-    )
-    .iterate() as Iterable<{
-      provider_account_key: string;
-      window_start: string;
-      window_end: string;
-      page_no: bigint | number;
-      page_size: bigint | number;
-      request_fingerprint: string;
-    }>) {
-    const pageNo = Number(row.page_no);
-    const pageSize = Number(row.page_size);
+  if (!hasTables(connection, [
+    "provider_raw_pages", "provider_raw_events", "ledger_entries", "ledger_conflicts", "ingest_errors",
+  ])) return violations;
+  const pages = inspectionRows<[string, string, string, Integer, Integer, string]>(connection, `
+    SELECT provider_account_key, window_start, window_end, page_no, page_size, request_fingerprint
+      FROM provider_raw_pages`);
+  for (const [account, start, end, page, size, fingerprint] of pages) {
+    const pageNo = Number(page);
+    const pageSize = Number(size);
     if (!Number.isSafeInteger(pageNo) || pageNo < 1 ||
-        !Number.isSafeInteger(pageSize) || pageSize < 1) {
-      violations += 1;
-    } else if (requestFingerprint(
-      row.provider_account_key,
-      row.window_start,
-      row.window_end,
-      pageNo,
-      pageSize,
-    ) !== row.request_fingerprint) {
-      violations += 1;
+        !Number.isSafeInteger(pageSize) || pageSize < 1 ||
+        requestFingerprint(account, start, end, pageNo, pageSize) !== fingerprint) {
+      violations++;
     }
   }
-  for (const row of connection
-    .prepare(
-      `SELECT conflict.conflict_type, conflict.provider_account_key,
-              conflict.raw_page_id, conflict.raw_event_id,
-              conflict.external_event_id, conflict.existing_semantic_fingerprint,
-              conflict.incoming_semantic_fingerprint, conflict.conflict_fingerprint,
-              page.request_fingerprint AS incoming_request_fingerprint,
-              page.response_fingerprint AS incoming_response_fingerprint,
-              page.provider_account_key AS incoming_provider_account_key,
-              page.ingest_run_id AS incoming_ingest_run_id,
-              raw.payload_fingerprint, raw.ordinal,
-              (SELECT COUNT(*) FROM json_each(conflict.details_json)) AS details_count,
-              json_type(conflict.details_json, '$.request_fingerprint')
-                AS detail_request_fingerprint_type,
-              json_extract(conflict.details_json, '$.request_fingerprint')
-                AS detail_request_fingerprint,
-              json_type(conflict.details_json, '$.ingest_segment_id')
-                AS detail_ingest_segment_id_type,
-              json_extract(conflict.details_json, '$.ingest_segment_id')
-                AS detail_ingest_segment_id,
-              json_type(
-                conflict.details_json,
-                '$.previous_observation_sequence'
-              ) AS detail_previous_observation_sequence_type,
-              json_extract(
-                conflict.details_json,
-                '$.previous_observation_sequence'
-              ) AS detail_previous_observation_sequence,
-              json_type(conflict.details_json, '$.existing_raw_page_id')
-                AS detail_existing_raw_page_id_type,
-              json_extract(conflict.details_json, '$.existing_raw_page_id')
-                AS detail_existing_raw_page_id,
-              json_type(conflict.details_json, '$.incoming_raw_page_id')
-                AS detail_incoming_raw_page_id_type,
-              json_extract(conflict.details_json, '$.incoming_raw_page_id')
-                AS detail_incoming_raw_page_id,
-              json_type(
-                conflict.details_json,
-                '$.existing_occurred_at_precision_milliseconds'
-              ) AS detail_existing_precision_type,
-              json_extract(
-                conflict.details_json,
-                '$.existing_occurred_at_precision_milliseconds'
-              ) AS detail_existing_precision,
-              json_type(
-                conflict.details_json,
-                '$.incoming_occurred_at_precision_milliseconds'
-              ) AS detail_incoming_precision_type,
-              json_extract(
-                conflict.details_json,
-                '$.incoming_occurred_at_precision_milliseconds'
-              ) AS detail_incoming_precision,
-              detail_segment.ingest_run_id AS detail_segment_run_id,
-              existing_page.provider_account_key AS existing_provider_account_key,
-              existing_page.request_fingerprint AS existing_request_fingerprint,
-              existing_page.response_fingerprint AS existing_response_fingerprint,
-              previous_observation.raw_page_id AS previous_observation_raw_page_id,
-              incoming_observation.raw_page_id AS incoming_observation_raw_page_id,
-              incoming_observation.ingest_run_id AS incoming_observation_run_id,
-              incoming_observation.observation_sequence AS incoming_observation_sequence,
-              incoming_observation.disposition AS incoming_observation_disposition,
-              incoming_observation.transition_enforced AS incoming_transition_enforced,
-              (
-                SELECT MAX(earlier_observation.observation_sequence)
-                  FROM ingest_run_page_observations AS earlier_observation
-                  JOIN provider_raw_pages AS earlier_page
-                    ON earlier_page.raw_page_id = earlier_observation.raw_page_id
-                 WHERE earlier_page.provider_account_key = page.provider_account_key
-                   AND earlier_page.request_fingerprint = page.request_fingerprint
-                   AND earlier_observation.observation_sequence <
-                       incoming_observation.observation_sequence
-              ) AS expected_previous_observation_sequence
-         FROM ledger_conflicts AS conflict
-         LEFT JOIN provider_raw_pages AS page ON page.raw_page_id = conflict.raw_page_id
-         LEFT JOIN provider_raw_events AS raw ON raw.raw_event_id = conflict.raw_event_id
-         LEFT JOIN ingest_segments AS detail_segment
-           ON detail_segment.ingest_segment_id =
-              json_extract(conflict.details_json, '$.ingest_segment_id')
-         LEFT JOIN provider_raw_pages AS existing_page
-           ON existing_page.raw_page_id =
-              json_extract(conflict.details_json, '$.existing_raw_page_id')
-         LEFT JOIN ingest_run_page_observations AS incoming_observation
-            ON incoming_observation.raw_page_id = page.raw_page_id
-           AND incoming_observation.ingest_segment_id = detail_segment.ingest_segment_id
-           AND (
-             json_type(conflict.details_json, '$.previous_observation_sequence') IS NULL OR
-             (
-               incoming_observation.disposition = 'REJECTED_VARIANT' AND
-               (
-                 SELECT MAX(earlier_observation.observation_sequence)
-                   FROM ingest_run_page_observations AS earlier_observation
-                   JOIN provider_raw_pages AS earlier_page
-                     ON earlier_page.raw_page_id = earlier_observation.raw_page_id
-                  WHERE earlier_page.provider_account_key = page.provider_account_key
-                    AND earlier_page.request_fingerprint = page.request_fingerprint
-                    AND earlier_observation.observation_sequence <
-                        incoming_observation.observation_sequence
-               ) = json_extract(conflict.details_json, '$.previous_observation_sequence')
-             )
-           )
-         LEFT JOIN ingest_run_page_observations AS previous_observation
-           ON previous_observation.observation_sequence =
-              json_extract(conflict.details_json, '$.previous_observation_sequence')`,
-    )
-    .iterate() as Iterable<{
-      conflict_type:
-        | "RAW_PAGE_VARIANT"
-        | "DUPLICATE_EXTERNAL_ID"
-        | "MISSING_EXTERNAL_ID"
-        | "INVALID_AMOUNT"
-        | "INVALID_TIMESTAMP"
-        | "INVALID_DIRECTION"
-        | "INVALID_SHAPE";
-      provider_account_key: string;
-      raw_page_id: string | null;
-      raw_event_id: string | null;
-      external_event_id: string | null;
-      existing_semantic_fingerprint: string | null;
-      incoming_semantic_fingerprint: string | null;
-      conflict_fingerprint: string;
-      incoming_request_fingerprint: string | null;
-      incoming_response_fingerprint: string | null;
-      incoming_provider_account_key: string | null;
-      incoming_ingest_run_id: string | null;
-      payload_fingerprint: string | null;
-      ordinal: bigint | number | null;
-      details_count: bigint | number;
-      detail_request_fingerprint_type: string | null;
-      detail_request_fingerprint: string | null;
-      detail_ingest_segment_id_type: string | null;
-      detail_ingest_segment_id: string | null;
-      detail_previous_observation_sequence_type: string | null;
-      detail_previous_observation_sequence: bigint | number | null;
-      detail_existing_raw_page_id_type: string | null;
-      detail_existing_raw_page_id: string | null;
-      detail_incoming_raw_page_id_type: string | null;
-      detail_incoming_raw_page_id: string | null;
-      detail_existing_precision_type: string | null;
-      detail_existing_precision: bigint | number | null;
-      detail_incoming_precision_type: string | null;
-      detail_incoming_precision: bigint | number | null;
-      detail_segment_run_id: string | null;
-      existing_provider_account_key: string | null;
-      existing_request_fingerprint: string | null;
-      existing_response_fingerprint: string | null;
-      previous_observation_raw_page_id: string | null;
-      incoming_observation_raw_page_id: string | null;
-      incoming_observation_run_id: string | null;
-      incoming_observation_sequence: bigint | number | null;
-      incoming_observation_disposition: string | null;
-      incoming_transition_enforced: bigint | number | null;
-      expected_previous_observation_sequence: bigint | number | null;
-    }>) {
-      try {
-        let parts: readonly unknown[];
-        if (row.conflict_type === "RAW_PAGE_VARIANT") {
-          const detailsCount = Number(row.details_count);
-          if (
-            !Number.isSafeInteger(detailsCount) ||
-            row.raw_page_id === null ||
-            row.incoming_observation_raw_page_id === null ||
-            row.detail_request_fingerprint_type !== "text" ||
-            row.detail_ingest_segment_id_type !== "text" ||
-            row.detail_existing_raw_page_id_type !== "text" ||
-            row.detail_incoming_raw_page_id_type !== "text" ||
-            row.detail_request_fingerprint === null ||
-            row.detail_ingest_segment_id === null ||
-            row.detail_existing_raw_page_id === null ||
-            row.detail_incoming_raw_page_id === null ||
-            row.detail_existing_raw_page_id === row.detail_incoming_raw_page_id ||
-            row.detail_incoming_raw_page_id !== row.raw_page_id ||
-            row.incoming_request_fingerprint !== row.detail_request_fingerprint ||
-            row.existing_request_fingerprint !== row.detail_request_fingerprint ||
-            row.incoming_provider_account_key !== row.provider_account_key ||
-            row.existing_provider_account_key !== row.provider_account_key ||
-            row.existing_semantic_fingerprint === null ||
-            row.incoming_semantic_fingerprint === null ||
-            row.existing_response_fingerprint !== row.existing_semantic_fingerprint ||
-            row.incoming_response_fingerprint !== row.incoming_semantic_fingerprint ||
-            row.existing_semantic_fingerprint === row.incoming_semantic_fingerprint
-          ) {
-            throw new Error("raw page variant conflict evidence is incomplete");
-          }
-          if (row.detail_previous_observation_sequence_type === null) {
-            if (
-              detailsCount !== 4 ||
-              row.detail_segment_run_id !== row.incoming_ingest_run_id ||
-              row.incoming_observation_run_id !== row.detail_segment_run_id ||
-              row.incoming_observation_disposition !== "PROCESSED" ||
-              Number(row.incoming_transition_enforced) !== 0
-            ) {
-              throw new Error("legacy raw page variant evidence is invalid");
-            }
-            parts = [
-              row.conflict_type,
-              row.detail_request_fingerprint,
-              row.existing_semantic_fingerprint,
-              row.incoming_semantic_fingerprint,
-            ];
-          } else {
-            const previousObservationSequence = Number(
-              row.detail_previous_observation_sequence,
-            );
-            const incomingObservationSequence = Number(row.incoming_observation_sequence);
-            if (
-              detailsCount !== 5 ||
-              row.detail_previous_observation_sequence_type !== "integer" ||
-              !Number.isSafeInteger(previousObservationSequence) ||
-              previousObservationSequence < 1 ||
-              !Number.isSafeInteger(incomingObservationSequence) ||
-              incomingObservationSequence <= previousObservationSequence ||
-              Number(row.expected_previous_observation_sequence) !==
-                previousObservationSequence ||
-              row.incoming_observation_run_id !== row.detail_segment_run_id ||
-              row.previous_observation_raw_page_id !== row.detail_existing_raw_page_id ||
-              row.incoming_observation_disposition !== "REJECTED_VARIANT" ||
-              Number(row.incoming_transition_enforced) !== 1
-            ) {
-              throw new Error("raw page variant sequence evidence is invalid");
-            }
-            if (pageVariantConflictFingerprint({
-              requestFingerprint: row.detail_request_fingerprint,
-              ingestSegmentId: row.detail_ingest_segment_id,
-              previousObservationSequence,
-              existingRawPageId: row.detail_existing_raw_page_id,
-              existingResponseFingerprint: row.existing_semantic_fingerprint,
-              incomingRawPageId: row.detail_incoming_raw_page_id,
-              incomingResponseFingerprint: row.incoming_semantic_fingerprint,
-            }) !== row.conflict_fingerprint) {
-              violations += 1;
-            }
-            continue;
-          }
-        } else if (row.conflict_type === "DUPLICATE_EXTERNAL_ID") {
-          if (
-            row.external_event_id === null ||
-            row.existing_semantic_fingerprint === null ||
-            row.incoming_semantic_fingerprint === null
-          ) {
-            throw new Error("duplicate external ID conflict evidence is incomplete");
-          }
-          if (
-            row.detail_existing_precision_type === null &&
-            row.detail_incoming_precision_type === null
-          ) {
-            parts = [
-              row.conflict_type,
-              row.external_event_id,
-              row.existing_semantic_fingerprint,
-              row.incoming_semantic_fingerprint,
-            ];
-          } else {
-            const existingPrecision = Number(row.detail_existing_precision);
-            const incomingPrecision = Number(row.detail_incoming_precision);
-            if (
-              row.detail_existing_precision_type !== "integer" ||
-              row.detail_incoming_precision_type !== "integer" ||
-              ![1, 10, 100, 1_000].includes(existingPrecision) ||
-              ![1, 10, 100, 1_000].includes(incomingPrecision)
-            ) {
-              throw new Error("duplicate external ID precision evidence is invalid");
-            }
-            parts = [
-              row.conflict_type,
-              row.external_event_id,
-              row.existing_semantic_fingerprint,
-              row.incoming_semantic_fingerprint,
-              existingPrecision,
-              incomingPrecision,
-            ];
-          }
-        } else {
-          const ordinal = Number(row.ordinal);
-          if (
-            row.raw_page_id === null ||
-            row.raw_event_id === null ||
-            row.payload_fingerprint === null ||
-            !Number.isSafeInteger(ordinal) ||
-            ordinal < 0
-          ) {
-            throw new Error("normalization conflict evidence is incomplete");
-          }
-          parts = [
-            row.conflict_type,
-            row.payload_fingerprint,
-            row.raw_page_id,
-            ordinal,
-          ];
-        }
-        if (conflictFingerprint(parts) !== row.conflict_fingerprint) violations += 1;
-    } catch {
-      violations += 1;
-    }
-  }
-  for (const row of connection.prepare(
-    `SELECT operation.conflict_operation_id, operation.operation_key,
-            operation.conflict_id, operation.request_fingerprint,
-            operation.request_json, operation.action, operation.actor_type,
-            operation.actor_id, operation.reason, operation.created_at,
-            conflict.conflict_type, conflict.status,
-            conflict.resolution_json, conflict.resolution_operation_id,
-            conflict.resolution_fingerprint, conflict.resolved_at
-       FROM ledger_conflict_operations AS operation
-       LEFT JOIN ledger_conflicts AS conflict
-         ON conflict.conflict_id = operation.conflict_id`,
-  ).iterate() as Iterable<{
+  violations += countPageVariantViolations(connection) + countEventConflictViolations(connection);
+  const operations = connection.prepare(`
+    SELECT op.conflict_operation_id, op.operation_key, op.conflict_id AS conflictId,
+           op.action, op.actor_type AS actorType, op.actor_id AS actorId, op.reason,
+           op.request_fingerprint, op.request_json, op.created_at,
+           conflict.conflict_type, conflict.status, conflict.resolution_json,
+           conflict.resolution_operation_id, conflict.resolution_fingerprint, conflict.resolved_at
+      FROM ledger_conflict_operations AS op
+      LEFT JOIN ledger_conflicts AS conflict ON conflict.conflict_id = op.conflict_id`);
+  for (const row of operations.iterate() as Iterable<LedgerConflictOperationRequest & {
     conflict_operation_id: string;
     operation_key: string;
-    conflict_id: string;
     request_fingerprint: string;
     request_json: string;
-    action: "CONFIRM_VARIANT" | "KEEP_EXISTING" | "ACKNOWLEDGE_ISOLATED";
-    actor_type: "SYSTEM" | "ADMIN";
-    actor_id: string | null;
-    reason: string;
-    created_at: bigint | number;
-    conflict_type:
-      | "RAW_PAGE_VARIANT"
-      | "DUPLICATE_EXTERNAL_ID"
-      | "MISSING_EXTERNAL_ID"
-      | "INVALID_AMOUNT"
-      | "INVALID_TIMESTAMP"
-      | "INVALID_DIRECTION"
-      | "INVALID_SHAPE"
-      | null;
+    created_at: Integer;
+    conflict_type: LedgerConflictType | null;
     status: "OPEN" | "RESOLVED" | "IGNORED" | null;
     resolution_json: string | null;
     resolution_operation_id: string | null;
     resolution_fingerprint: string | null;
-    resolved_at: bigint | number | null;
+    resolved_at: Integer | null;
   }>) {
     try {
-      const request = ledgerConflictOperationRequest({
-        conflictId: row.conflict_id,
-        action: row.action,
-        actorType: row.actor_type,
-        actorId: row.actor_id,
-        reason: row.reason,
-      });
-      const requestJson = JSON.stringify(ledgerConflictOperationEvidence(request));
-      JSON.parse(row.request_json);
-      const fingerprint = ledgerConflictOperationFingerprint(request);
-      const operationKey = row.actor_type === "SYSTEM"
-        ? `system:confirm_variant:${row.conflict_id}`
-        : `admin:${row.conflict_operation_id}`;
-      const actionMatchesConflict =
-        (row.conflict_type === "RAW_PAGE_VARIANT" &&
-          row.action === "CONFIRM_VARIANT" && row.actor_type === "SYSTEM" &&
-          row.actor_id === null && row.status === "RESOLVED") ||
-        (row.conflict_type === "DUPLICATE_EXTERNAL_ID" &&
-          row.action === "KEEP_EXISTING" && row.actor_type === "ADMIN" &&
-          row.actor_id !== null && row.status === "RESOLVED") ||
-        (row.conflict_type !== null &&
-          row.conflict_type !== "RAW_PAGE_VARIANT" &&
-          row.conflict_type !== "DUPLICATE_EXTERNAL_ID" &&
-          row.action === "ACKNOWLEDGE_ISOLATED" && row.actor_type === "ADMIN" &&
-          row.actor_id !== null && row.status === "IGNORED");
+      const request = encodeEvidence(ledgerConflictOperationEvidence(row));
+      const automatic = row.conflict_type === "RAW_PAGE_VARIANT";
+      const action = automatic ? "CONFIRM_VARIANT"
+        : row.conflict_type === "DUPLICATE_EXTERNAL_ID" ? "KEEP_EXISTING" : "ACKNOWLEDGE_ISOLATED";
       if (
-        row.request_json !== requestJson ||
-        row.request_fingerprint !== fingerprint ||
-        row.operation_key !== operationKey ||
-        !actionMatchesConflict ||
-        row.resolution_json !== requestJson ||
+        row.conflict_type === null || row.action !== action ||
+        row.actorType !== (automatic ? "SYSTEM" : "ADMIN") || (row.actorId === null) !== automatic ||
+        row.status !== (action === "ACKNOWLEDGE_ISOLATED" ? "IGNORED" : "RESOLVED") ||
+        row.operation_key !== ledgerConflictOperationKey(row.conflict_operation_id, row) ||
+        row.request_json !== request.json || row.request_fingerprint !== request.fingerprint ||
+        row.resolution_json !== request.json ||
         row.resolution_operation_id !== row.conflict_operation_id ||
-        row.resolution_fingerprint !== fingerprint ||
+        row.resolution_fingerprint !== request.fingerprint ||
         row.resolved_at === null ||
         Number(row.resolved_at) !== Number(row.created_at)
       ) {
@@ -3298,42 +2524,35 @@ function countLedgerCryptographicDomainViolations(connection: DatabaseSync): num
      ))`,
     "ledger conflict terminal state",
   );
-  for (const row of connection
-    .prepare(
-      `SELECT entry.external_event_id, entry.semantic_fingerprint, entry.occurred_at,
-              entry.occurred_at_precision_ms, entry.amount_cents,
-              entry.direction, entry.currency, entry.alipay_order_no, entry.merchant_order_no,
-              entry.trans_memo, entry.other_account, raw.occurred_at_text
-         FROM ledger_entries AS entry
-         LEFT JOIN provider_raw_events AS raw ON raw.raw_event_id = entry.raw_event_id`,
-    )
-    .iterate() as Iterable<{
-      external_event_id: string;
-      semantic_fingerprint: string;
-      occurred_at: bigint | number;
-      occurred_at_precision_ms: bigint | number;
-      amount_cents: bigint | number;
-      direction: "CREDIT" | "DEBIT";
-      currency: "CNY";
-      alipay_order_no: string | null;
-      merchant_order_no: string | null;
-      trans_memo: string | null;
-      other_account: string | null;
-      occurred_at_text: string | null;
-    }>) {
-    const occurredAt = Number(row.occurred_at);
-    const occurredAtPrecisionMilliseconds = Number(row.occurred_at_precision_ms);
-    const amountCents = Number(row.amount_cents);
-    let rawOccurrence: ReturnType<typeof parseOccurredAtWithPrecision> | null = null;
+  type Text = string | null;
+  const occurrence = inspectionValue(parseOccurredAtWithPrecision);
+  const entries = inspectionRows<[
+    string, string, Integer, Integer, Integer, LedgerDirection, "CNY", Text, Text, Text, Text, Text,
+  ]>(connection, `
+    SELECT entry.external_event_id, entry.semantic_fingerprint, entry.occurred_at,
+           entry.occurred_at_precision_ms, entry.amount_cents,
+           entry.direction, entry.currency, entry.alipay_order_no, entry.merchant_order_no,
+           entry.trans_memo, entry.other_account, raw.occurred_at_text
+      FROM ledger_entries AS entry
+      LEFT JOIN provider_raw_events AS raw ON raw.raw_event_id = entry.raw_event_id`);
+  for (const [
+    externalEventId, fingerprint, time, precision, amount, direction, currency,
+    alipayOrderNo, merchantOrderNo, transMemo, otherAccount, timestamp,
+  ] of entries) {
+    const occurredAt = Number(time);
+    const occurredAtPrecisionMilliseconds = Number(precision);
+    const amountCents = Number(amount);
+    // A malformed source timestamp and invalid normalized facts count independently.
+    let rawOccurrence: ParsedOccurredAt | null = null;
     try {
-      rawOccurrence = parseOccurredAtWithPrecision(row.occurred_at_text);
+      rawOccurrence = occurrence(timestamp);
     } catch {
-      violations += 1;
+      violations++;
     }
     if (
       !Number.isSafeInteger(occurredAt) ||
       occurredAt < 0 ||
-      ![1, 10, 100, 1_000].includes(occurredAtPrecisionMilliseconds) ||
+      !isTimestampPrecision(occurredAtPrecisionMilliseconds) ||
       !Number.isSafeInteger(occurredAt + occurredAtPrecisionMilliseconds) ||
       !Number.isSafeInteger(amountCents) ||
       amountCents < 1
@@ -3349,293 +2568,152 @@ function countLedgerCryptographicDomainViolations(connection: DatabaseSync): num
       violations += 1;
     }
     const expected = semanticFingerprint({
-      externalEventId: row.external_event_id,
-      occurredAt,
-      occurredAtPrecisionMilliseconds: occurredAtPrecisionMilliseconds as 1 | 10 | 100 | 1_000,
-      amountCents,
-      direction: row.direction,
-      currency: row.currency,
-      alipayOrderNo: row.alipay_order_no,
-      merchantOrderNo: row.merchant_order_no,
-      transMemo: row.trans_memo,
-      otherAccount: row.other_account,
+      externalEventId, occurredAt, occurredAtPrecisionMilliseconds, amountCents, direction,
+      currency, alipayOrderNo, merchantOrderNo, transMemo, otherAccount,
     });
-    if (expected !== row.semantic_fingerprint) violations += 1;
+    if (expected !== fingerprint) violations++;
   }
   return violations;
 }
 
 function countReconciliationCryptographicDomainViolations(connection: DatabaseSync): number {
-  if (
-    !tableExists(connection, "financial_operations") ||
-    !tableExists(connection, "match_candidates") ||
-    !tableExists(connection, "financial_exceptions") ||
-    !tableExists(connection, "refund_records") ||
-    !tableExists(connection, "outbox_events")
-  ) {
-    return 0;
-  }
+  if (!hasTables(connection, [
+    "financial_operations", "match_candidates", "financial_exceptions", "refund_records",
+    "outbox_events",
+  ])) return 0;
 
   let violations = 0;
-  for (const row of connection
-    .prepare(
-      `SELECT candidate.candidate_id, candidate.ledger_entry_id,
-              candidate.order_id, candidate.slot_id, candidate.rule_version,
-              candidate.evidence_json, candidate.candidate_fingerprint,
-              entry.provider_account_key, entry.semantic_fingerprint,
-              entry.occurred_at, entry.occurred_at_precision_ms, entry.amount_cents,
-              orders.collection_profile_id,
-              slot.generation, slot.occupied_from, slot.released_at
-         FROM match_candidates AS candidate
-         LEFT JOIN ledger_entries AS entry
-           ON entry.ledger_entry_id = candidate.ledger_entry_id
-         LEFT JOIN payment_orders AS orders
-           ON orders.order_id = candidate.order_id
-         LEFT JOIN amount_slots AS slot ON slot.slot_id = candidate.slot_id`,
-    )
-    .iterate() as Iterable<{
-      candidate_id: string;
-      ledger_entry_id: string;
-      order_id: string;
-      slot_id: string;
-      rule_version: bigint | number;
-      evidence_json: string;
-      candidate_fingerprint: string;
-      provider_account_key: string | null;
-      semantic_fingerprint: string | null;
-      occurred_at: bigint | number | null;
-      occurred_at_precision_ms: bigint | number | null;
-      amount_cents: bigint | number | null;
-      collection_profile_id: string | null;
-      generation: bigint | number | null;
-      occupied_from: bigint | number | null;
-      released_at: bigint | number | null;
-    }>) {
+  const candidates = inspectionRows(connection, `
+    SELECT candidate.ledger_entry_id, candidate.order_id, candidate.slot_id, candidate.rule_version,
+           candidate.evidence_json, candidate.candidate_fingerprint,
+           entry.provider_account_key, entry.semantic_fingerprint,
+           entry.occurred_at, entry.occurred_at_precision_ms, entry.amount_cents,
+           orders.collection_profile_id, slot.generation, slot.occupied_from, slot.released_at
+      FROM match_candidates AS candidate
+      LEFT JOIN ledger_entries AS entry ON entry.ledger_entry_id = candidate.ledger_entry_id
+      LEFT JOIN payment_orders AS orders ON orders.order_id = candidate.order_id
+      LEFT JOIN amount_slots AS slot ON slot.slot_id = candidate.slot_id`);
+  for (const [
+    entryId, orderId, slotId, rule, json, fingerprint, account, semantic,
+    occurredAt, precisionMs, amount, profile, generation, occupiedFrom, releasedAt,
+  ] of candidates) {
     try {
-      const evidence = parseIntegrityJsonObject(row.evidence_json);
-      const evidenceReleasedAt = nullableIntegritySafeInteger(
-        evidence.slot_released_at,
-        "candidate evidence release time",
-      );
-      const currentReleasedAt = nullableIntegritySafeInteger(
-        row.released_at,
-        "candidate slot release time",
-      );
-      if (
-        (currentReleasedAt === null && evidenceReleasedAt !== null) ||
-        (currentReleasedAt !== null && evidenceReleasedAt !== null && evidenceReleasedAt !== currentReleasedAt)
-      ) {
-        throw new Error("candidate release snapshot is invalid");
+      const evidence = parseIntegrityJsonObject(json);
+      // A candidate may predate the release, but cannot name a different release.
+      const released = nullableIntegritySafeInteger(evidence.slot_released_at, "candidate evidence release time");
+      const current = nullableIntegritySafeInteger(releasedAt, "candidate slot release time");
+      const precision = integritySafeInteger(precisionMs, "candidate occurrence precision");
+      if ((released !== null && released !== current) || !isTimestampPrecision(precision)) {
+        violations++;
+        continue;
       }
-      const input = {
-        providerAccountKey: requireIntegrityString(row.provider_account_key, "candidate provider account"),
-        ledgerEntryId: row.ledger_entry_id,
-        ledgerSemanticFingerprint: requireIntegrityString(
-          row.semantic_fingerprint,
-          "candidate ledger fingerprint",
-        ),
-        occurredAt: integritySafeInteger(row.occurred_at, "candidate occurrence"),
-        occurredAtPrecisionMilliseconds: integrityTimestampPrecision(
-          row.occurred_at_precision_ms,
-          "candidate occurrence precision",
-        ),
-        amountCents: integritySafeInteger(row.amount_cents, "candidate amount"),
-        orderId: row.order_id,
-        collectionProfileId: requireIntegrityString(
-          row.collection_profile_id,
-          "candidate collection profile",
-        ),
-        slotId: row.slot_id,
-        slotGeneration: integritySafeInteger(row.generation, "candidate slot generation"),
-        slotOccupiedFrom: integritySafeInteger(row.occupied_from, "candidate slot occupation"),
-        slotReleasedAt: evidenceReleasedAt,
-      };
-      const expectedJson = JSON.stringify(candidateEvidence(input));
-      if (
-        Number(row.rule_version) !== RECONCILIATION_RULE_VERSION ||
-        row.evidence_json !== expectedJson ||
-        row.candidate_fingerprint !== candidateFingerprint(input)
-      ) {
-        violations += 1;
-      }
-    } catch {
-      violations += 1;
-    }
-  }
-
-  for (const row of connection
-    .prepare(
-      `SELECT details_json, details_fingerprint,
-              resolution_json, resolution_fingerprint
-         FROM financial_exceptions`,
-    )
-    .iterate() as Iterable<{
-      details_json: string;
-      details_fingerprint: string | null;
-      resolution_json: string | null;
-      resolution_fingerprint: string | null;
-    }>) {
-    if (
-      row.details_fingerprint === null ||
-      row.details_fingerprint !== financialExceptionDetailsFingerprint(row.details_json)
-    ) violations += 1;
-    if (
-      (row.resolution_json === null) !== (row.resolution_fingerprint === null) ||
-      (
-        row.resolution_json !== null &&
-        row.resolution_fingerprint !==
-          financialExceptionResolutionFingerprint(row.resolution_json)
-      )
-    ) violations += 1;
-  }
-
-  for (const row of connection
-    .prepare(
-      `SELECT payment_match.evidence_json, operation.financial_operation_id,
-              operation.actor_id, operation.reason
-         FROM payment_matches AS payment_match
-         LEFT JOIN financial_operations AS operation
-           ON operation.financial_operation_id = payment_match.created_by_operation_id
-        WHERE payment_match.evidence_type = 'MANUAL'`,
-    )
-    .iterate() as Iterable<{
-      evidence_json: string;
-      financial_operation_id: string | null;
-      actor_id: string | null;
-      reason: string | null;
-    }>) {
-    try {
-      const expected = JSON.stringify(manualSettlementEvidence({
-        financialOperationId: requireIntegrityString(
-          row.financial_operation_id,
-          "manual settlement operation",
-        ),
-        actorId: requireIntegrityString(row.actor_id, "manual settlement actor"),
-        reason: nullableIntegrityString(row.reason, "manual settlement reason"),
+      const expected = encodeEvidence(candidateEvidence({
+        providerAccountKey: requireIntegrityString(account),
+        ledgerEntryId: requireIntegrityString(entryId),
+        ledgerSemanticFingerprint: requireIntegrityString(semantic),
+        occurredAt: integritySafeInteger(occurredAt, "candidate occurrence"),
+        occurredAtPrecisionMilliseconds: precision,
+        amountCents: integritySafeInteger(amount, "candidate amount"),
+        orderId: requireIntegrityString(orderId),
+        collectionProfileId: requireIntegrityString(profile),
+        slotId: requireIntegrityString(slotId),
+        slotGeneration: integritySafeInteger(generation, "candidate slot generation"),
+        slotOccupiedFrom: integritySafeInteger(occupiedFrom, "candidate slot occupation"),
+        slotReleasedAt: released,
       }));
-      if (row.evidence_json !== expected) violations += 1;
-    } catch {
-      violations += 1;
-    }
-  }
-
-  for (const row of connection
-    .prepare(
-      `SELECT refund.evidence_json, operation.financial_operation_id,
-              operation.actor_id, operation.reason
-         FROM refund_records AS refund
-         LEFT JOIN financial_operations AS operation
-           ON operation.financial_operation_id = refund.financial_operation_id`,
-    )
-    .iterate() as Iterable<{
-      evidence_json: string;
-      financial_operation_id: string | null;
-      actor_id: string | null;
-      reason: string | null;
-    }>) {
-    try {
-      const expected = JSON.stringify(refundRecordEvidence({
-        financialOperationId: requireIntegrityString(row.financial_operation_id, "refund operation"),
-        actorId: requireIntegrityString(row.actor_id, "refund actor"),
-        reason: requireIntegrityString(row.reason, "refund reason"),
-      }));
-      if (row.evidence_json !== expected) violations += 1;
-    } catch {
-      violations += 1;
-    }
-  }
-
-  for (const row of connection
-    .prepare(
-      `SELECT financial_operation_id, request_fingerprint, request_json,
-              operation_type, actor_type, actor_id, order_id, ledger_entry_id,
-              reverses_operation_id, reason
-         FROM financial_operations`,
-    )
-    .iterate() as Iterable<{
-      financial_operation_id: string;
-      request_fingerprint: string;
-      request_json: string;
-      operation_type: FinancialOperationType;
-      actor_type: "SYSTEM" | "ADMIN";
-      actor_id: string | null;
-      order_id: string | null;
-      ledger_entry_id: string | null;
-      reverses_operation_id: string | null;
-      reason: string | null;
-    }>) {
-    try {
-      const evidence = parseIntegrityJsonObject(row.request_json);
-      const candidateId = nullableIntegrityString(evidence.candidate_id, "operation candidate ID");
-      const paymentMatchId = nullableIntegrityString(
-        evidence.payment_match_id,
-        "operation payment match ID",
-      );
-      const input: FinancialOperationFingerprintInput = {
-        operationType: row.operation_type,
-        actorType: row.actor_type,
-        actorId: row.actor_id,
-        orderId: row.order_id,
-        ledgerEntryId: row.ledger_entry_id,
-        candidateId,
-        paymentMatchId,
-        reversesOperationId: row.reverses_operation_id,
-        reason: row.reason,
-      };
-      if (
-        row.request_json !== JSON.stringify(financialOperationEvidence(input)) ||
-        row.request_fingerprint !== financialOperationFingerprint(input)
-      ) {
-        violations += 1;
+      if (Number(rule) !== RECONCILIATION_RULE_VERSION ||
+          json !== expected.json || fingerprint !== expected.fingerprint) {
+        violations++;
       }
     } catch {
-      violations += 1;
+      violations++;
     }
   }
 
-  for (const row of connection
-    .prepare(
-      `SELECT provider_account_key, exception_type, ledger_entry_id,
-              order_id, candidate_id, context_key, exception_fingerprint
-         FROM financial_exceptions`,
-    )
-    .iterate() as Iterable<{
-      provider_account_key: string;
-      exception_type: FinancialExceptionType;
-      ledger_entry_id: string | null;
-      order_id: string | null;
-      candidate_id: string | null;
-      context_key: string;
-      exception_fingerprint: string;
-    }>) {
-    if (row.exception_fingerprint !== financialExceptionFingerprint({
-      providerAccountKey: row.provider_account_key,
-      exceptionType: row.exception_type,
-      ledgerEntryId: row.ledger_entry_id,
-      orderId: row.order_id,
-      candidateId: row.candidate_id,
-      contextKey: row.context_key,
-    })) {
-      violations += 1;
+  type Text = string | null;
+  const exceptions = inspectionRows<[
+    string, FinancialExceptionType, Text, Text, Text, string, string, string, Text, Text, Text,
+  ]>(connection, `
+    SELECT provider_account_key, exception_type, ledger_entry_id, order_id, candidate_id,
+           context_key, exception_fingerprint, details_json, details_fingerprint,
+           resolution_json, resolution_fingerprint
+      FROM financial_exceptions`);
+  for (const [
+    providerAccountKey, exceptionType, ledgerEntryId, orderId, candidateId, contextKey,
+    fingerprint, details, detailsHash, resolution, resolutionHash,
+  ] of exceptions) {
+    if (detailsHash === null || detailsHash !== financialExceptionDetailsFingerprint(details)) violations++;
+    if (resolutionHash !== (resolution === null ? null : financialExceptionResolutionFingerprint(resolution))) violations++;
+    if (fingerprint !== financialExceptionFingerprint({
+      providerAccountKey, exceptionType, ledgerEntryId, orderId, candidateId, contextKey,
+    })) violations++;
+  }
+
+  const records = inspectionRows(connection, `
+    SELECT record.kind, record.evidence_json, operation.financial_operation_id,
+           operation.actor_id, operation.reason
+      FROM (
+        SELECT 'MANUAL' AS kind, evidence_json, created_by_operation_id AS operation_id
+          FROM payment_matches WHERE evidence_type = 'MANUAL'
+        UNION ALL
+        SELECT 'REFUND', evidence_json, financial_operation_id FROM refund_records
+      ) AS record
+      LEFT JOIN financial_operations AS operation ON operation.financial_operation_id = record.operation_id`);
+  for (const [kind, json, operationId, actorId, reason] of records) {
+    try {
+      const operation = {
+        financialOperationId: requireIntegrityString(operationId),
+        actorId: requireIntegrityString(actorId),
+      };
+      const expected = kind === "MANUAL"
+        ? manualSettlementEvidence({ ...operation, reason: nullableIntegrityString(reason) })
+        : refundRecordEvidence({ ...operation, reason: requireIntegrityString(reason) });
+      if (json !== JSON.stringify(expected)) violations++;
+    } catch {
+      violations++;
     }
   }
 
-  for (const row of connection
-    .prepare("SELECT payload_json, payload_fingerprint FROM outbox_events")
-    .iterate() as Iterable<{ payload_json: string; payload_fingerprint: string }>) {
-    if (row.payload_fingerprint !== outboxPayloadFingerprint(row.payload_json)) violations += 1;
+  const operations = inspectionRows<[
+    string, string, FinancialOperationType, "SYSTEM" | "ADMIN", Text, Text, Text, Text, Text,
+  ]>(connection, `
+    SELECT request_fingerprint, request_json, operation_type, actor_type, actor_id,
+           order_id, ledger_entry_id, reverses_operation_id, reason
+      FROM financial_operations`);
+  for (const [
+    fingerprint, json, operationType, actorType, actorId, orderId, ledgerEntryId, reversesOperationId, reason,
+  ] of operations) {
+    try {
+      const evidence = parseIntegrityJsonObject(json);
+      const expected = encodeEvidence(financialOperationEvidence({
+        operationType, actorType, actorId, orderId, ledgerEntryId, reversesOperationId, reason,
+        candidateId: nullableIntegrityString(evidence.candidate_id),
+        paymentMatchId: nullableIntegrityString(evidence.payment_match_id),
+      }));
+      if (json !== expected.json || fingerprint !== expected.fingerprint) violations++;
+    } catch {
+      violations++;
+    }
+  }
+
+  const events = inspectionRows<[string, string]>(connection, "SELECT payload_json, payload_fingerprint FROM outbox_events");
+  for (const [payload, fingerprint] of events) {
+    if (fingerprint !== outboxPayloadFingerprint(payload)) violations++;
   }
   return violations;
 }
 
 function countWebhookCryptographicDomainViolations(connection: DatabaseSync): number {
-  if (
-    !tableExists(connection, "webhook_targets") ||
-    !tableExists(connection, "webhook_deliveries")
-  ) {
-    return 0;
-  }
+  if (!hasTables(connection, ["webhook_targets", "webhook_deliveries"])) return 0;
   let violations = 0;
+  if (tableExists(connection, "native_event_log")) {
+    for (const event of postedWebhookEventsV2(connection)) {
+      if (event.financial_operation_id === null ||
+          webhookBodyFingerprint(Buffer.from(serializeWebhookBodyV2(event))) !== event.request_body_fingerprint) {
+        violations++;
+      }
+    }
+  }
   const attempts = connection.prepare(`SELECT attempt.request_url, attempt.request_fingerprint, attempt.epay_key_id,
     attempt.protocol, credential.purpose, credential.site_id, target.api_client_id, target.target_format
     FROM webhook_attempts AS attempt
@@ -3651,79 +2729,57 @@ function countWebhookCryptographicDomainViolations(connection: DatabaseSync): nu
         attempt.site_id !== attempt.api_client_id || attempt.target_format !== attempt.protocol.toUpperCase() ||
         attempt.purpose !== (attempt.protocol === "epay_v1" ? "v1_key" : "v2_platform")) violations += 1;
   }
-  for (const row of connection
-    .prepare(
-      `SELECT target_url, allowed_origin, target_format, url_fingerprint,
-              request_fingerprint, request_fingerprint_version
-         FROM webhook_targets`,
-    )
-    .iterate() as Iterable<{
-      target_url: string;
-      allowed_origin: string;
-      target_format: string;
-      url_fingerprint: string;
-      request_fingerprint: string;
-      request_fingerprint_version: bigint | number;
-    }>) {
+  // Read-only checks also run on v54 backups. The target commitment did not
+  // change with the wire format. Check each row against its own stored values.
+  type Format = PreparedWebhookTarget["format"] | "NATIVE_JSON_V1";
+  const targets = inspectionRows<[string, string, Format, string, string, number | bigint]>(connection, `
+    SELECT target_url, allowed_origin, target_format, url_fingerprint,
+           request_fingerprint, request_fingerprint_version
+      FROM webhook_targets`);
+  // Bound memory even for merchants that use a unique URL on every order.
+  const prepared = new Map<string, PreparedWebhookTarget>();
+  for (const [url, origin, storedFormat, urlHash, requestHash, version] of targets) {
+    const format = storedFormat === "NATIVE_JSON_V1" ? "NATIVE_JSON_V2" : storedFormat;
     try {
-      const expected = prepareWebhookTarget(row.target_url, row.allowed_origin, row.target_format as WebhookTargetFormat);
-      if (
-        row.target_format !== expected.format ||
-        row.url_fingerprint !== expected.urlFingerprint ||
-        row.request_fingerprint !== expected.requestFingerprint ||
-        Number(row.request_fingerprint_version) !== expected.requestFingerprintVersion
-      ) {
-        violations += 1;
+      let expected = prepared.get(url);
+      if (!expected || expected.allowedOrigin !== origin || expected.format !== format) {
+        expected = prepareWebhookTarget(url, origin, format);
+        if (prepared.size < 64 && !prepared.has(url)) prepared.set(url, expected);
+      }
+      if (format !== expected.format || urlHash !== expected.urlFingerprint ||
+          requestHash !== expected.requestFingerprint || Number(version) !== expected.requestFingerprintVersion) {
+        violations++;
       }
     } catch {
-      violations += 1;
+      violations++;
     }
   }
-  for (const row of connection
-    .prepare(
-      `SELECT outbox_event_id, target_id, generation, predecessor_delivery_id,
-              requested_by_type,
-              requested_by_actor_id, reason, request_fingerprint,
-              request_fingerprint_version
-         FROM webhook_deliveries`,
-    )
-    .iterate() as Iterable<{
-      outbox_event_id: string;
-      target_id: string;
-      generation: bigint | number;
-      predecessor_delivery_id: string | null;
-      requested_by_type: "SYSTEM" | "ADMIN";
-      requested_by_actor_id: string | null;
-      reason: string | null;
-      request_fingerprint: string;
-      request_fingerprint_version: bigint | number;
-    }>) {
-    const generation = Number(row.generation);
-    if (!Number.isSafeInteger(generation) || generation < 1) {
-      violations += 1;
-      continue;
-    }
-    const expected = webhookDeliveryRequestFingerprint({
-      eventId: row.outbox_event_id,
-      targetId: row.target_id,
-      generation,
-      predecessorDeliveryId: row.predecessor_delivery_id,
-      requestedByType: row.requested_by_type,
-      requestedByActorId: row.requested_by_actor_id,
-      reason: row.reason,
-    });
-    if (
-      row.request_fingerprint !== expected ||
-      Number(row.request_fingerprint_version) !== 1
-    ) {
-      violations += 1;
+
+  const deliveries = inspectionRows<[
+    string, string, bigint | number, string | null,
+    "SYSTEM" | "ADMIN", string | null, string | null, string, bigint | number,
+  ]>(connection, `
+    SELECT outbox_event_id, target_id, generation, predecessor_delivery_id,
+           requested_by_type, requested_by_actor_id, reason, request_fingerprint, request_fingerprint_version
+      FROM webhook_deliveries`);
+  for (const [
+    eventId, targetId, value, predecessorDeliveryId,
+    requestedByType, requestedByActorId, reason, hash, version,
+  ] of deliveries) {
+    const generation = Number(value);
+    if (!Number.isSafeInteger(generation) || generation < 1 ||
+        hash !== webhookDeliveryRequestFingerprint({
+          eventId, targetId, generation, predecessorDeliveryId, requestedByType, requestedByActorId, reason,
+        }) ||
+        Number(version) !== 1) {
+      violations++;
     }
   }
   return violations;
 }
 
-function parseIntegrityJsonObject(value: string): Readonly<Record<string, unknown>> {
-  const parsed: unknown = JSON.parse(value);
+function parseIntegrityJsonObject(value: unknown): Readonly<Record<string, unknown>> {
+  const parsed: unknown = JSON.parse(requireIntegrityString(value));
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("integrity evidence is not an object");
   }
@@ -3743,24 +2799,17 @@ function nullableIntegritySafeInteger(value: unknown, label: string): number | n
   return value === null ? null : integritySafeInteger(value, label);
 }
 
-function integrityTimestampPrecision(
-  value: unknown,
-  label: string,
-): 1 | 10 | 100 | 1_000 {
-  const precision = integritySafeInteger(value, label);
-  if (precision !== 1 && precision !== 10 && precision !== 100 && precision !== 1_000) {
-    throw new Error(`${label} is invalid`);
-  }
-  return precision;
+function isTimestampPrecision(value: number): value is 1 | 10 | 100 | 1_000 {
+  return value === 1 || value === 10 || value === 100 || value === 1_000;
 }
 
-function requireIntegrityString(value: unknown, label: string): string {
-  if (typeof value !== "string" || value.length === 0) throw new Error(`${label} is invalid`);
+function requireIntegrityString(value: unknown): string {
+  if (typeof value !== "string" || value.length === 0) throw new Error("invalid evidence string");
   return value;
 }
 
-function nullableIntegrityString(value: unknown, label: string): string | null {
-  return value === null ? null : requireIntegrityString(value, label);
+function nullableIntegrityString(value: unknown): string | null {
+  return value === null ? null : requireIntegrityString(value);
 }
 
 interface CheckoutTokenKeyRow {
@@ -3770,71 +2819,45 @@ interface CheckoutTokenKeyRow {
   readonly retired_at: bigint | number | null;
 }
 
-function readCheckoutTokenKeys(connection: DatabaseSync): CheckoutTokenKeyRow[] {
-  return connection.prepare(
+function assertCheckoutTokens(connection: DatabaseSync): void {
+  const keys = connection.prepare(
     `SELECT key_version, key_material, activated_at, retired_at
        FROM checkout_token_keys
       ORDER BY key_version`,
   ).all() as unknown as CheckoutTokenKeyRow[];
-}
 
-function assertCheckoutTokenKeySet(keys: readonly CheckoutTokenKeyRow[]): void {
-  let activeKeys = 0;
+  // Versions are contiguous from one. A missing retirement is valid only
+  // for the final key, and earlier lifetimes must not overlap.
+  let previousRetirement: number | null = 0;
   for (const [index, key] of keys.entries()) {
-    const version = Number(key.key_version);
-    const activatedAt = Number(key.activated_at);
-    const retiredAt = key.retired_at === null ? null : Number(key.retired_at);
+    const activated = Number(key.activated_at);
+    const retired = key.retired_at === null ? null : Number(key.retired_at);
     if (
-      version !== index + 1 ||
-      !(key.key_material instanceof Uint8Array) ||
-      key.key_material.byteLength !== 32 ||
-      !Number.isSafeInteger(activatedAt) ||
-      activatedAt < 0 ||
-      (retiredAt !== null &&
-        (!Number.isSafeInteger(retiredAt) || retiredAt < activatedAt))
+      Number(key.key_version) !== index + 1 ||
+      !(key.key_material instanceof Uint8Array) || key.key_material.byteLength !== 32 ||
+      !Number.isSafeInteger(activated) || previousRetirement === null || activated < previousRetirement ||
+      (retired !== null && (!Number.isSafeInteger(retired) || retired < activated))
     ) {
       throw new Error("checkout token key history is invalid");
     }
-    if (retiredAt === null) activeKeys += 1;
-    const previous = keys[index - 1];
-    if (previous !== undefined) {
-      const previousRetiredAt = previous.retired_at === null ? null : Number(previous.retired_at);
-      if (previousRetiredAt === null || previousRetiredAt > activatedAt) {
-        throw new Error("checkout token key history is invalid");
-      }
-    }
+    previousRetirement = retired;
   }
-  if (activeKeys !== 1 || keys.at(-1)?.retired_at !== null) {
-    throw new Error("checkout token key history has no unique active key");
-  }
-}
+  if (previousRetirement !== null) throw new Error("checkout token key history has no unique active key");
 
-function assertCheckoutTokenKeysMatchSessions(
-  connection: DatabaseSync,
-  keys: readonly CheckoutTokenKeyRow[],
-): void {
-  if (!tableExists(connection, "checkout_sessions")) return;
-  const keyByVersion = new Map(
-    keys.map((key) => [Number(key.key_version), key.key_material] as const),
+  const sessions = inspectionRows<[string, string, bigint | number]>(
+    connection, "SELECT checkout_id, token_digest, token_key_version FROM checkout_sessions",
   );
-  for (const row of connection
-    .prepare("SELECT checkout_id, token_digest, token_key_version FROM checkout_sessions")
-    .iterate() as Iterable<{
-      checkout_id: string;
-      token_digest: string;
-      token_key_version: bigint | number;
-    }>) {
-    let digest: string;
+  for (const [checkoutId, digest, version] of sessions) {
+    const key = keys[Number(version) - 1];
     try {
-      const key = keyByVersion.get(Number(row.token_key_version));
-      if (key === undefined) throw new Error("checkout token key version is missing");
-      digest = digestCheckoutToken(deriveCheckoutToken(key, row.checkout_id));
+      if (key && typeof checkoutId === "string" &&
+          digestCheckoutToken(deriveCheckoutToken(key.key_material, checkoutId)) === digest) {
+        continue;
+      }
     } catch {
-      throw new Error("checkout token key history does not match persisted checkout sessions");
+      // Invalid stored checkout IDs and mismatched digests have the same recovery path.
     }
-    if (digest !== row.token_digest) {
-      throw new Error("checkout token key history does not match persisted checkout sessions");
-    }
+    throw new Error("checkout token key history does not match persisted checkout sessions");
   }
 }
 

@@ -1,3 +1,4 @@
+import { encodeEvidence, sha256 } from "../infrastructure/evidence.ts";
 import { createHash } from "node:crypto";
 
 import { z } from "zod";
@@ -33,18 +34,12 @@ export const financialDecisionRequestSchema = z
   })
   .strict();
 
-export type FinancialDecisionRequest = z.infer<typeof financialDecisionRequestSchema>;
-
 export const linkedFinancialDecisionRequestSchema = financialDecisionRequestSchema
   .extend({
     order_id: financialOperationIdSchema,
     ledger_entry_id: financialOperationIdSchema,
   })
   .strict();
-
-export type LinkedFinancialDecisionRequest = z.infer<
-  typeof linkedFinancialDecisionRequestSchema
->;
 
 // Missing, null and blank manual notes are the same canonical absence. Nonempty
 // notes retain the existing length, control-character and trimming rules.
@@ -66,7 +61,8 @@ export const manualSettlementRequestSchema = linkedFinancialDecisionRequestSchem
 
 export type CandidateStatus = "ELIGIBLE" | "SELECTED" | "SUPERSEDED";
 
-export type PaymentMatchStatus = "SETTLED" | "REVERSED";
+export const PAYMENT_MATCH_STATUSES = Object.freeze(["SETTLED", "REVERSED"] as const);
+export type PaymentMatchStatus = (typeof PAYMENT_MATCH_STATUSES)[number];
 
 export type FinancialOperationType =
   | "AUTO_SETTLEMENT"
@@ -130,6 +126,8 @@ export interface FinancialOperation {
   readonly createdAt: number;
 }
 
+export const FINANCIAL_EXCEPTION_STATUSES = Object.freeze(["OPEN", "RESOLVED"] as const);
+
 export interface FinancialException {
   readonly exceptionId: string;
   readonly providerAccountKey: string;
@@ -140,7 +138,7 @@ export interface FinancialException {
   readonly contextKey: string;
   readonly details: Readonly<Record<string, unknown>>;
   readonly exceptionFingerprint: string;
-  readonly status: "OPEN" | "RESOLVED";
+  readonly status: (typeof FINANCIAL_EXCEPTION_STATUSES)[number];
   readonly resolutionOperationId: string | null;
   readonly resolution: Readonly<Record<string, unknown>> | null;
   readonly createdAt: number;
@@ -185,7 +183,7 @@ export function candidateEvidence(input: CandidateFingerprintInput): Readonly<Re
 }
 
 export function candidateFingerprint(input: CandidateFingerprintInput): string {
-  return sha256Json(candidateEvidence(input));
+  return encodeEvidence(candidateEvidence(input)).fingerprint;
 }
 
 export interface FinancialOperationFingerprintInput {
@@ -252,7 +250,7 @@ export function financialOperationEvidence(
 }
 
 export function financialOperationFingerprint(input: FinancialOperationFingerprintInput): string {
-  return sha256Json(financialOperationEvidence(input));
+  return encodeEvidence(financialOperationEvidence(input)).fingerprint;
 }
 
 export interface FinancialExceptionFingerprintInput {
@@ -265,7 +263,7 @@ export interface FinancialExceptionFingerprintInput {
 }
 
 export function financialExceptionFingerprint(input: FinancialExceptionFingerprintInput): string {
-  return sha256Json({
+  return encodeEvidence({
     schema: "perpay:financial-exception:v1",
     rule_version: RECONCILIATION_RULE_VERSION,
     provider_account_key: input.providerAccountKey,
@@ -274,7 +272,7 @@ export function financialExceptionFingerprint(input: FinancialExceptionFingerpri
     order_id: input.orderId,
     candidate_id: input.candidateId,
     context_key: input.contextKey,
-  });
+  }).fingerprint;
 }
 
 export function financialExceptionDetailsFingerprint(detailsJson: string): string {
@@ -286,11 +284,7 @@ export function financialExceptionResolutionFingerprint(resolutionJson: string):
 }
 
 export function outboxPayloadFingerprint(payloadJson: string): string {
-  return createHash("sha256").update(payloadJson, "utf8").digest("hex");
-}
-
-function sha256Json(value: Readonly<Record<string, unknown>>): string {
-  return createHash("sha256").update(JSON.stringify(value), "utf8").digest("hex");
+  return sha256(payloadJson);
 }
 
 function fingerprintFinancialExceptionJson(

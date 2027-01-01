@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -6,8 +10,10 @@ import {
   createdDatePreset,
   beijingDate,
 } from "../src/shared/created-dates.ts";
+import { renderOrderCsv } from "../src/http/order-csv.ts";
 import { csvCell, exportOrders } from "../src/http/order-export.ts";
 import type { AppDatabase } from "../src/database/database.ts";
+import { SearchBusyError, searchRows } from "../src/database/search.ts";
 import {
   withHttpFixture,
   login,
@@ -22,7 +28,13 @@ describe("creation dates and order CSV", () => {
       days: 2,
     });
     assert.equal(createdDateRange(), null);
+    assert.deepEqual(createdDateRange("1970-01-01", "1970-01-01"), {
+      start: -28_800_000, end: 57_600_000, days: 1,
+    });
+    assert.equal(createdDateRange("2000-02-28", "2000-03-01")?.days, 3);
     for (const [a, b] of [
+      ["1969-12-31", "1970-01-01"],
+      ["2100-02-29", "2100-03-01"],
       ["2025-02-29", "2025-03-01"],
       ["2026-04-31", "2026-05-01"],
       ["2026-01-02", "2026-01-01"],
@@ -207,6 +219,93 @@ describe("creation dates and order CSV", () => {
       );
     });
   });
+  it("distinguishes a site decrease from a difference in manual receipts and keeps unpaid differences blank", async () => {
+    await withHttpFixture(async f => {
+      const { sites, orders } = f.services;
+      const site = sites.get("default")!;
+      const configuration = structuredClone(site.configuration);
+      configuration.policy.orders = { ...configuration.policy.orders, amount_offset_mode: "DECREASE",
+        allow_zero_amount_offset: false, amount_offset_maximum_cents: 10 };
+      sites.update(site.clientId, { revision: site.revision, configuration }, { actorId: "admin" });
+      const order = f.createOrder("csv-manual", 8000);
+      assert.equal(order.payableAmountCents, 7999);
+      const entry = f.recordCredit("csv-actual", 7998, 1);
+      f.reconciliation.settleManually({ orderId: order.orderId, ledgerEntryId: entry.ledgerEntryId,
+        actorId: "admin", financialOperationId: randomUUID(), now: f.baseTime + 65_000 });
+      const testOrder = orders.create({ amount_cents: 300, merchant_order_no: "csv-test",
+        idempotency_key: "csv-test", product_name: "测试订单" }, undefined, "ADMIN_TEST").order;
+      const { cookie } = await login(f.app);
+      const detail = await f.app.request("/api/admin/v1/orders/" + testOrder.orderId, { headers: { cookie } });
+      assert.equal((await detail.json() as { data: { order_origin: string } }).data.order_origin, "ADMIN_TEST");
+      const date = beijingDate(f.baseTime);
+      const csv = await exportOrders(f.database, { created_from: date, created_to: beijingDate(f.baseTime + 65_000) }, f.baseTime + 70_000);
+      const lines = csv.split("\r\n");
+      assert.ok(lines[0]!.endsWith('"订单来源","调价金额（元）","实收差额（元）"'));
+      const paid = lines.find(line => line.includes(order.orderId))!;
+      assert.ok(paid.includes('"80.00","79.99","79.98"'));
+      assert.ok(paid.endsWith('"原生 API","-0.01","-0.01"'));
+      assert.ok(lines.find(line => line.includes(testOrder.orderId))!.endsWith('"后台测试","-0.01",""'));
+    });
+  });
+
+  it("bounds the export queue and frees its slots when requests are cancelled", async () => {
+    await withHttpFixture(async f => {
+      const date = beijingDate(f.baseTime);
+      const input = { created_from: date, created_to: date };
+      const controller = new AbortController();
+      const pending = Array.from({ length: 8 }, () =>
+        exportOrders(f.database, input, f.baseTime, controller.signal));
+      const overflow = exportOrders(f.database, input, f.baseTime);
+      controller.abort();
+      await Promise.all([
+        assert.rejects(overflow, SearchBusyError),
+        ...pending.map(task => assert.rejects(task, { name: "AbortError" })),
+      ]);
+      assert.match(await exportOrders(f.database, input, f.baseTime), /商户订单号/);
+    });
+  });
+
+  it("releases cancelled waiters before an active read completes and drains on shutdown", async () => {
+    await withHttpFixture(async f => {
+      const stop = f.database.retainReader();
+      const db = f.database.read(connection => connection);
+      const signal = new AbortController().signal;
+      const first = searchRows(db, "SELECT 1", [], signal);
+      const controller = new AbortController();
+      const waiting = Array.from({ length: 7 }, () =>
+        assert.rejects(searchRows(db, "SELECT 2", [], controller.signal), { name: "AbortError" }));
+      await assert.rejects(searchRows(db, "SELECT 3", [], signal), SearchBusyError);
+      controller.abort();
+      await Promise.all(waiting);
+      const last = searchRows(db, "SELECT 4 AS n", [], signal);
+      const closing = stop();
+      await assert.rejects(searchRows(db, "SELECT 5", [], signal), /closing/);
+      await first;
+      assert.deepEqual(await last, [{ n: 4n }]);
+      await closing;
+    });
+  });
+
+  it("isolates queued read connections and recovers after a failed statement", async () => {
+    await withHttpFixture(async f => {
+      const signal = new AbortController().signal;
+      const pending = f.database.read(db => {
+        const read = (sql: string) => searchRows(db, sql, [], signal);
+        const date = beijingDate(f.baseTime);
+        return [
+          read("PRAGMA cache_size"),
+          read("PRAGMA cache_size = 98765"),
+          read("PRAGMA cache_size"),
+          assert.rejects(read("SELECT * FROM missing_table"), /no such table/),
+          exportOrders(f.database, { created_from: date, created_to: date }, f.baseTime),
+        ] as const;
+      });
+      const [before, , after, , csv] = await Promise.all(pending);
+      assert.deepEqual(after, before);
+      assert.match(csv, /商户订单号/);
+    });
+  });
+
   it("rechecks the administrator after the request body finishes", async () => {
     await withHttpFixture(async (f) => {
       const auth = await login(f.app);
@@ -246,14 +345,30 @@ describe("creation dates and order CSV", () => {
       assert.equal((await response).status, 401);
     });
   });
-  it("quotes formulas/newlines, retains historical confirmation on disputes, distinguishes null/zero, and refuses over 10000", () => {
+  it("rejects unknown order labels instead of exporting them as amounts", () => {
+    const row = {
+      payment_status: "UNPAID", checkout_status: "OPEN", order_origin: "NATIVE",
+      requested_amount_cents: 500, payable_amount_cents: 500, received_amount_cents: null,
+      adjustment_cents: 0, difference_cents: null, created_at: 0, confirmed_at: null,
+    };
+    const options = { includeWebsite: false, includeAccount: false, limit: 1 };
+    assert.match(renderOrderCsv([row], options)!, /原生 API/u);
+    for (const key of ["payment_status", "checkout_status", "order_origin"]) {
+      for (const value of ["UNKNOWN", "constructor", null]) {
+        assert.throws(() => renderOrderCsv([{ ...row, [key]: value }], options), TypeError);
+      }
+    }
+  });
+
+  it("quotes formulas/newlines, retains historical confirmation on disputes, distinguishes null/zero, and refuses over 10000", async () => {
     for (const text of ["=1+1", " +1", "-1", "@SUM(A1)", "\t1", "\r1", "\n1"])
       assert.ok(csvCell(text).startsWith(String.fromCharCode(34, 39)));
     assert.equal(csvCell('two,"quoted"\nlines'), '"two,""quoted""\nlines"');
-    const db = new DatabaseSync(":memory:");
+    const path = join(tmpdir(), `perpay-csv-${randomUUID()}.sqlite`);
+    const db = new DatabaseSync(path);
     try {
       db.exec(
-        "CREATE TABLE payment_orders(api_client_id TEXT NOT NULL DEFAULT 'default', order_id TEXT PRIMARY KEY,merchant_order_no TEXT,product_name TEXT,requested_amount_cents INTEGER,payable_amount_cents INTEGER,received_amount_cents INTEGER,currency TEXT,payment_status TEXT,checkout_status TEXT,created_at INTEGER,expires_at INTEGER); CREATE TABLE order_events(order_id TEXT,event_type TEXT,occurred_at INTEGER)",
+        "CREATE TABLE payment_orders(api_client_id TEXT NOT NULL DEFAULT 'default', order_origin TEXT DEFAULT 'NATIVE', order_id TEXT PRIMARY KEY,merchant_order_no TEXT,product_name TEXT,requested_amount_cents INTEGER,payable_amount_cents INTEGER,received_amount_cents INTEGER,currency TEXT,payment_status TEXT,checkout_status TEXT,created_at INTEGER,expires_at INTEGER); CREATE TABLE order_events(order_id TEXT,event_type TEXT,occurred_at INTEGER)",
       );
       const day = Date.parse("2026-09-30T16:00:00Z");
       const insert = db.prepare(
@@ -288,7 +403,7 @@ describe("creation dates and order CSV", () => {
         read: <T>(operation: (connection: DatabaseSync) => T) => operation(db),
       } as AppDatabase;
       const input = { created_from: "2026-10-01", created_to: "2026-10-01" };
-      const csv = exportOrders(owner, input, day + 70000);
+      const csv = await exportOrders(owner, input, day + 70000);
       assert.ok(csv.includes("'="));
       assert.ok(csv.includes('"19.99","20.01",""'));
       assert.ok(csv.includes('"0.00","CNY","收款有争议","已过期"'));
@@ -314,12 +429,17 @@ describe("creation dates and order CSV", () => {
           day + 60000,
         );
       db.exec("COMMIT");
-      assert.throws(() => exportOrders(owner, input, day), /10,000/);
+      await assert.rejects(exportOrders(owner, input, day), /10,000/);
       assert.ok(
-        exportOrders(owner, { ...input, q: "商品" }, day).includes("商品"),
+        (await exportOrders(owner, { ...input, q: "商品" }, day)).includes("商品"),
       );
+      db.prepare("DELETE FROM payment_orders WHERE order_id = ?").run("10000");
+      const full = await exportOrders(owner, input, day);
+      assert.equal(full.split("\r\n").length, 10_002);
+      assert.ok(full.includes("2026-10-02 00:00:01"));
     } finally {
       db.close();
+      unlinkSync(path);
     }
   });
 });

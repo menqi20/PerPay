@@ -210,9 +210,9 @@ describe("database recovery boundaries", () => {
             restored,
             () => restoredSettings.instanceSnapshot(),
             undefined,
-            restoredSettings.siteStore()!,
+            restoredSettings.siteStore(),
             "default",
-            { accounts: () => restoredSettings.accountService()!.store().snapshots() },
+            { accounts: () => restoredSettings.accountService().store().snapshots() },
           );
           restoredOrders.initialize();
           const restoredOrder = restoredOrders.getByMerchantOrderNumber("recovery-1");
@@ -234,20 +234,20 @@ describe("database recovery boundaries", () => {
   it("replaces one stable pre-migration backup instead of accumulating on restart failure", async () => {
     await withDirectory("perpay-migration-retry-", async (directory) => {
       const databasePath = join(directory, "database.sqlite3");
-      createV1Database(databasePath, { schemaVersion: 51 }).owner.close();
-      const migration = UPGRADE_MIGRATIONS.find((item) => item.version === 53) as { sql: string };
+      createV1Database(databasePath, { schemaVersion: 54 }).owner.close();
+      const migration = UPGRADE_MIGRATIONS.find((item) => item.version === 55) as { sql: string };
       const originalSql = migration.sql;
       migration.sql = `${originalSql}\nTHIS IS NOT VALID SQL;`;
       try {
-        await assert.rejects(() => AppDatabase.open(databasePath), /database migration 53/);
-        await assert.rejects(() => AppDatabase.open(databasePath), /database migration 53/);
+        await assert.rejects(() => AppDatabase.open(databasePath), /database migration 55/);
+        await assert.rejects(() => AppDatabase.open(databasePath), /database migration 55/);
       } finally {
         migration.sql = originalSql;
       }
 
       assert.deepEqual(
         readdirSync(directory).filter((name) => name.includes("pre-migration")),
-        [`database.sqlite3.pre-migration-v51-to-v${DATABASE_COMPATIBILITY.maximum}.sqlite3`],
+        [`database.sqlite3.pre-migration-v54-to-v${DATABASE_COMPATIBILITY.maximum}.sqlite3`],
       );
     });
   });
@@ -256,7 +256,7 @@ describe("database recovery boundaries", () => {
     for (const failingDirectorySync of [1, 2]) {
       await withDirectory(`perpay-migration-fsync-${failingDirectorySync}-`, async (directory) => {
         const databasePath = join(directory, "database.sqlite3");
-        createV1Database(databasePath, { schemaVersion: 51 }).owner.close();
+        createV1Database(databasePath, { schemaVersion: 54 }).owner.close();
 
         const originalFsyncSync = fs.fsyncSync;
         let directorySyncs = 0;
@@ -288,7 +288,7 @@ describe("database recovery boundaries", () => {
             Number((unchanged.prepare(
               "SELECT MAX(version) AS version FROM schema_migrations",
             ).get() as { version: bigint }).version),
-            51,
+            54,
           );
           assert.equal(
             Number((unchanged.prepare(
@@ -305,7 +305,7 @@ describe("database recovery boundaries", () => {
           backupNames,
           failingDirectorySync === 1
             ? []
-            : [`database.sqlite3.pre-migration-v51-to-v${DATABASE_COMPATIBILITY.maximum}.sqlite3`],
+            : [`database.sqlite3.pre-migration-v54-to-v${DATABASE_COMPATIBILITY.maximum}.sqlite3`],
         );
       });
     }
@@ -335,16 +335,16 @@ async function withOrderDatabase(
       database.close();
     };
     try {
-      const identity = new IdentityService(database, config);
+      const identity = new IdentityService(database);
       await identity.initialize();
       const settings = configureRuntimeSettings(database, config);
       const orders = new OrderService(
         database,
         () => settings.instanceSnapshot(),
         undefined,
-        settings.siteStore() ?? undefined,
+        settings.siteStore(),
         "default",
-        { accounts: () => settings.accountService()!.store().snapshots() },
+        { accounts: () => settings.accountService().store().snapshots() },
       );
       orders.initialize();
       const created = orders.create(
@@ -434,9 +434,9 @@ function configureRuntimeSettings(
       .toString(),
   }, audit);
   seedFixedSite(database, "default", Date.now(), config.masterKey);
-  store.siteStore()!.rotateSecret("default", "api_secret", 0, audit);
-  const site = store.siteStore()!.get("default")!;
-  store.siteStore()!.update("default", {
+  store.siteStore().rotateSecret("default", "api_secret", 0, audit);
+  const site = store.siteStore().get("default")!;
+  store.siteStore().update("default", {
     revision: site.revision,
     configuration: {
       ...site.configuration,

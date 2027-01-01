@@ -32,6 +32,20 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Use the pinned Node.js release
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24.22.1
+          cache: npm
+
+      - uses: ./.github/actions/native-v2-baseline
+
+      - name: Verify Native v2 merchant upgrades
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts --no-audit --no-fund
+          node --experimental-strip-types --test test/client-demo.test.mjs test/native-v2-contract.test.mjs
+
       - name: Build the application image
         run: |
           set -euo pipefail
@@ -65,23 +79,17 @@ jobs:
           format: table
           timeout: 10m0s
 
-      - name: Use the pinned Node.js release
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 24.22.1
-
-      - name: Validate upgrades and temporary storage on both supported 1.1 baselines
+      - name: Validate both v54 upgrades and temporary storage
         run: |
           set -euo pipefail
-          for baseline in 1.1.0 1.1.1; do
-            image="ghcr.io/mashiro0619/perpay:${baseline}"
+          for baseline in 1.2.0 1.2.1; do
+            image="ghcr.io/mashiro0619/perpay:$baseline"
             docker pull --platform "linux/${ARCHITECTURE}" "$image"
-            for phase in upgrade storage; do
-              node scripts/validation/run-linux-validation.mjs --phase="$phase" \
-                --baseline-image="$image" --baseline-version="$baseline" --candidate-image="$IMAGE"
-            done
+            node scripts/validation/run-linux-validation.mjs --phase=upgrade \
+              --baseline-image="$image" --baseline-version="$baseline" --candidate-image="$IMAGE"
           done
-
+          node scripts/validation/run-linux-validation.mjs --phase=storage \
+            --baseline-image=ghcr.io/mashiro0619/perpay:1.2.0 --baseline-version=1.2.0 --candidate-image="$IMAGE"
       - name: Verify recovery after payment and notification crashes
         run: node scripts/validation/run-linux-validation.mjs --phase=recovery --candidate-image="$IMAGE"
 

@@ -10,7 +10,7 @@ import { AppDatabase } from "../src/database/database.ts";
 import { closeLegacySettledOrder, createLegacyAmountReuseOrder } from "./legacy-amount-reuse-fixture.ts";
 import { seedLegacyRefund } from "./legacy-refund-fixture.ts";
 import { OrderStore, type StoredOrderAggregate } from "../src/database/order-store.ts";
-import type { AccountLogDetail } from "../src/infrastructure/alipay/types.ts";
+import { createdEntry, formatProviderTimestamp, ledgerPage } from "./ledger-page-fixture.ts";
 import type { LedgerEntry } from "../src/ledger/model.ts";
 import { LedgerStore } from "../src/ledger/store.ts";
 import { LedgerScanCadencePolicy, type LedgerScanCadenceOptions } from "../src/ledger/cadence.ts";
@@ -414,6 +414,24 @@ describe("automatic reconciliation settlement", () => {
       );
       assert.equal(reconciliation.ledgerEntry(broadEntry.ledgerEntryId)?.state, "UNALLOCATED");
       assert.equal(database.integrityCheck().ok, true);
+
+      // Swap the two confirmations. The automatic match now follows a manual
+      // one in a different slot covered by the same one-second timestamp.
+      database.write((db) => {
+        const guard = db.prepare("SELECT sql FROM sqlite_schema WHERE name = 'payment_match_events_no_update'")
+          .get() as { sql: string };
+        db.exec(`
+          DROP TRIGGER payment_match_events_no_update;
+          UPDATE payment_match_events SET event_sequence = 3 WHERE event_sequence = 1;
+          UPDATE payment_match_events SET event_sequence = 1 WHERE event_sequence = 2;
+          UPDATE payment_match_events SET event_sequence = 2 WHERE event_sequence = 3;
+        `);
+        db.exec(guard.sql);
+      });
+      const damaged = database.integrityCheck();
+      assert.equal(damaged.schema, "ok");
+      assert.equal(damaged.domainViolations, 1);
+      assert.equal(damaged.ok, false);
     });
   });
 
@@ -510,6 +528,29 @@ describe("automatic reconciliation settlement", () => {
     });
   });
 
+  it("keeps every eligible slot in order when a popular amount is ambiguous within one second", async () => {
+    await withStores(({ database, orders, reconciliation, recordCredit, setNow }) => {
+      const orderIds: string[] = [];
+      for (let index = 0; index < 10; index++) {
+        const now = BASE_TIME + index * 90;
+        setNow(now);
+        const historical = index === 0 ? undefined : { database, now };
+        const { order } = createOrder(orders, `popular-${index}`, 999, historical);
+        assert.equal(order.payableAmountCents, 1_000);
+        orderIds.push(order.orderId);
+        setNow(now + 50);
+        assert.ok(orders.closeOrder(API_CLIENT_ID, order.orderId));
+      }
+      const entry = recordCredit("popular-without-unique-owner", 1_000, BASE_TIME);
+      const result = reconciliation.reconcileEntry(entry.ledgerEntryId, BASE_TIME + 2_000);
+      assert.equal(result.kind, "ambiguous");
+      assert.deepEqual(result.candidateIds.map(id => reconciliation.candidate(id)?.orderId), orderIds);
+      assert.equal(reconciliation.exception(result.exceptionId)?.exceptionType, "AMBIGUOUS_MATCH");
+      assert.equal(database.read(db => readCount(db, "payment_matches")), 0);
+      assert.equal(database.integrityCheck().ok, true);
+    });
+  });
+
   it("leaves ambiguous amount reuse for an administrator exception", async () => {
     await withStores(async ({ database, orders, reconciliation, recordCredit, setNow }) => {
       const first = createOrder(orders, "ambiguous-first", 999);
@@ -532,6 +573,27 @@ describe("automatic reconciliation settlement", () => {
         assert.equal(readCount(connection, "payment_matches"), 0);
         assert.equal(readCount(connection, "outbox_events"), 0);
       });
+      assert.equal(database.integrityCheck().ok, true);
+
+      const claim = {
+        financialOperationId: randomUUID(),
+        orderId: second.order.orderId,
+        ledgerEntryId: entry.ledgerEntryId,
+        actorId: "admin",
+        now: BASE_TIME + 3_000,
+      };
+      const settled = reconciliation.settleManually(claim);
+      assert.equal(settled.paymentMatch.candidateId, null);
+      const decisions = result.candidateIds.map((id) => {
+        const candidate = reconciliation.candidate(id);
+        assert.equal(candidate?.status, "SUPERSEDED");
+        assert.ok(candidate.decidedByOperationId);
+        assert.notEqual(candidate.decidedByOperationId, claim.financialOperationId);
+        return candidate.decidedByOperationId;
+      });
+      assert.equal(new Set(decisions).size, 2);
+      assert.equal(reconciliation.settleManually(claim).replayed, true);
+      assert.equal(database.read((db) => readCount(db, "financial_operations")), 3);
       assert.equal(database.integrityCheck().ok, true);
     });
   });
@@ -653,30 +715,88 @@ describe("automatic reconciliation settlement", () => {
     });
   });
 
+  it("keeps settlement and reversal atomic when a triggered history write is skipped", async () => {
+    await withStores(({ database, orders, reconciliation, recordCredit }) => {
+      const order = createOrder(orders, "history", 999).order;
+      const entry = recordCredit("history-entry", order.payableAmountCents, EVENT_TIME);
+      const settle = () => reconciliation.reconcileEntry(entry.ledgerEntryId, BASE_TIME + 120_000);
+      const skipHistory = (operation: () => unknown) => {
+        for (const table of ["payment_match_events", "native_event_log"]) {
+          database.write(db => db.exec(`
+            CREATE TEMP TRIGGER skip_history BEFORE INSERT ON main.${table}
+            BEGIN SELECT RAISE(IGNORE); END;
+          `));
+          assert.throws(operation, /settlement history was not persisted/);
+          database.write(db => db.exec("DROP TRIGGER temp.skip_history"));
+          assert.equal(database.integrityCheck().ok, true);
+        }
+      };
+      skipHistory(settle);
+      assert.equal(orders.orderById(API_CLIENT_ID, order.orderId)?.order.paymentStatus, "UNPAID");
+      const result = settle();
+      assert.equal(result.kind, "auto_settled");
+      const input = {
+        financialOperationId: randomUUID(),
+        paymentMatchId: result.paymentMatchId,
+        actorId: "admin",
+        reason: "duplicate receipt",
+        now: BASE_TIME + 130_000,
+      };
+      skipHistory(() => reconciliation.reverseSettlement(input));
+      assert.equal(reconciliation.paymentMatch(result.paymentMatchId)?.status, "SETTLED");
+      assert.equal(reconciliation.reverseSettlement(input).paymentMatch.status, "REVERSED");
+      assert.equal(database.integrityCheck().ok, true);
+    });
+  });
+
+  it("shares a simulated order timeline without changing the database clock for other readers", async () => {
+    await withStores(({ database, orders, recordCredit, setNow }) => {
+      const { order } = createOrder(orders, "manual-clock", 999);
+      const entry = recordCredit("manual-clock-credit", 990, EVENT_TIME);
+      const now = EVENT_TIME + 60_000;
+      const store = new ReconciliationStore(database, () => now);
+      setNow(now);
+      const settled = store.settleManually({
+        financialOperationId: randomUUID(),
+        orderId: order.orderId,
+        ledgerEntryId: entry.ledgerEntryId,
+        actorId: "admin",
+      });
+      assert.equal(settled.operation.createdAt, now);
+      assert.equal(orders.orderById(API_CLIENT_ID, order.orderId)?.order.paymentStatus, "CONFIRMED");
+
+      const reversal = {
+        financialOperationId: randomUUID(),
+        paymentMatchId: settled.paymentMatch.paymentMatchId,
+        actorId: "admin",
+        reason: "payment dispute",
+      };
+      const behind = new ReconciliationStore(database, () => now - 600_000);
+      assert.throws(() => behind.reverseSettlement(reversal), { code: "financial_clock_unavailable" });
+      assert.equal(store.paymentMatch(reversal.paymentMatchId)?.status, "SETTLED");
+      assert.equal(store.reverseSettlement(reversal).operation.createdAt, now);
+      assert.equal(orders.orderById(API_CLIENT_ID, order.orderId)?.order.paymentStatus, "DISPUTED");
+      assert.ok(database.integrityCheck().ok);
+    });
+  });
+
   it("supports manual claim and reversal while retaining legacy partial-to-full refund history", async () => {
     await withStores(async ({ database, orders, reconciliation, recordCredit, recordDebit }) => {
       const order = createOrder(orders, "manual", 999);
       const credit = recordCredit("manual-credit", order.order.payableAmountCents + 7, EVENT_TIME);
-      const manualOperationId = randomUUID();
-      const manual = reconciliation.settleManually({
-        financialOperationId: manualOperationId,
+      const claim = {
+        financialOperationId: randomUUID(),
         orderId: order.order.orderId,
         ledgerEntryId: credit.ledgerEntryId,
         actorId: "admin",
         reason: "exception claim",
         now: BASE_TIME + 120_000,
-      });
+      };
+      const manual = reconciliation.settleManually(claim);
       assert.equal(manual.operation.operationType, "MANUAL_SETTLEMENT");
       assert.equal(manual.replayed, false);
       assert.equal(orders.orderById(API_CLIENT_ID, order.order.orderId)?.order.paymentBasis, "MANUAL");
-      const replay = reconciliation.settleManually({
-        financialOperationId: manualOperationId,
-        orderId: order.order.orderId,
-        ledgerEntryId: credit.ledgerEntryId,
-        actorId: "admin",
-        reason: "exception claim",
-        now: BASE_TIME + 121_000,
-      });
+      const replay = reconciliation.settleManually({ ...claim, now: BASE_TIME + 121_000 });
       assert.equal(replay.replayed, true);
       assert.equal(reconciliation.paymentMatch(manual.paymentMatch.paymentMatchId)?.status, "SETTLED");
 
@@ -691,6 +811,14 @@ describe("automatic reconciliation settlement", () => {
       assert.equal(orders.orderById(API_CLIENT_ID, order.order.orderId)?.order.paymentStatus, "DISPUTED");
       assert.equal(orders.orderById(API_CLIENT_ID, order.order.orderId)?.order.paymentBasis, "MANUAL");
       assert.equal(reconciliation.paymentMatch(manual.paymentMatch.paymentMatchId)?.status, "REVERSED");
+
+      const historical = reconciliation.settleManually({ ...claim, now: BASE_TIME + 123_000 });
+      assert.deepEqual(historical, { ...manual, replayed: true });
+      assert.equal(reconciliation.paymentMatch(manual.paymentMatch.paymentMatchId)?.status, "REVERSED");
+      assert.equal(orders.orderById(API_CLIENT_ID, order.order.orderId)?.order.version, reversed.orderVersion);
+      assert.throws(() => reconciliation.settleManually({ ...claim, actorId: "another-admin", now: BASE_TIME + 123_000 }), {
+        code: "operation_conflict",
+      });
 
       const refundOrder = createOrder(orders, "refund", 99_999);
       const refundCredit = recordCredit("refund-credit", refundOrder.order.payableAmountCents, BASE_TIME + 180_000);
@@ -802,6 +930,11 @@ describe("automatic reconciliation settlement", () => {
       const page = reconciliation.paymentMatchHistoryPage("SETTLED");
       assert.equal(page.matches.length, 1);
       assert.equal(page.matches[0]?.paymentMatch.paymentMatchId, result.paymentMatchId);
+      assert.deepEqual(page.matches[0], detail);
+      assert.deepEqual(detail?.ledgerEntry, reconciliation.ledgerEntry(entry.ledgerEntryId));
+      assert.equal(detail?.ledgerEntry.occurred_at_interval_end_exclusive, EVENT_TIME + 1_000);
+      assert.equal(detail?.order.merchant_order_no, order.order.merchantOrderNo);
+      assert.equal(detail?.order.received_amount_cents, order.order.payableAmountCents);
       assert.throws(
         () => reconciliation.paymentMatchHistoryPage("PROPOSED" as never),
         /payment match history status is invalid/,
@@ -1063,44 +1196,13 @@ function recordLedgerEntry(
   startedAt: number,
   direction: "CREDIT" | "DEBIT",
 ): LedgerEntry {
-  const amount = (amountCents / 100).toFixed(2);
-  const occurredAtText = formatProviderTimestamp(occurredAt);
-  const detail: AccountLogDetail = {
-    raw: { account_log_id: externalEventId, amount, direction, occurred_at: occurredAtText },
-    accountLogId: externalEventId,
-    occurredAt: occurredAtText,
-    amount,
-    direction,
-    alipayOrderNo: `platform-${externalEventId}`,
-    merchantOrderNo: null,
-    transMemo: null,
-    otherAccount: null,
-  };
-  const record = (runStartedAt: number, observedAt: number) => {
-    const run = store.startIngestRun({ ...WINDOW, pageSize: 1, now: runStartedAt });
-    return store.recordPage({
-      ingestRunId: run.ingestRunId,
-      page: { pageNo: 1, pageSize: 1, totalSize: 1, hasMore: false, details: [detail] },
-      evidence: {
-        httpStatus: 200,
-        headers: { "alipay-request-id": `trace-${externalEventId}` },
-        body: JSON.stringify({ external_event_id: externalEventId, amount }),
-        traceId: `trace-${externalEventId}`,
-        signatureVerified: true,
-      },
-      now: observedAt,
-    });
-  };
+  const record = ledgerPage(store, WINDOW, { externalEventId, amountCents, occurredAt, direction });
   let recorded = record(startedAt, startedAt + 1);
   if (recorded.kind === "variant") {
     recorded = record(startedAt + 2, startedAt + 3);
     assert.equal(recorded.kind, "confirmed_variant");
   }
-  const normalized = recorded.normalized[0];
-  if (!normalized || normalized.kind !== "created") {
-    throw new Error(`expected a created ledger entry, received ${normalized?.kind ?? "missing"}`);
-  }
-  return normalized.entry;
+  return createdEntry(recorded);
 }
 
 function recordLedgerConflict(
@@ -1112,46 +1214,16 @@ function recordLedgerConflict(
   direction: "CREDIT" | "DEBIT",
 ): LedgerEntry {
   const first = recordLedgerEntry(store, externalEventId, amountCents, occurredAt, startedAt, direction);
-  const amount = ((amountCents + 1) / 100).toFixed(2);
-  const occurredAtText = formatProviderTimestamp(occurredAt);
-  const detail: AccountLogDetail = {
-    raw: { account_log_id: externalEventId, amount, direction, occurred_at: occurredAtText },
-    accountLogId: externalEventId,
-    occurredAt: occurredAtText,
-    amount,
+  const record = ledgerPage(store, WINDOW, {
+    externalEventId,
+    amountCents: amountCents + 1,
+    occurredAt,
     direction,
-    alipayOrderNo: `platform-${externalEventId}`,
-    merchantOrderNo: null,
-    transMemo: null,
-    otherAccount: null,
-  };
-  const run = store.startIngestRun({ ...WINDOW, pageSize: 1, now: startedAt + 2 });
-  const firstVariant = store.recordPage({
-    ingestRunId: run.ingestRunId,
-    page: { pageNo: 1, pageSize: 1, totalSize: 1, hasMore: false, details: [detail] },
-    evidence: {
-      httpStatus: 200,
-      headers: { "alipay-request-id": `trace-conflict-${externalEventId}` },
-      body: JSON.stringify({ external_event_id: externalEventId, amount }),
-      traceId: `trace-conflict-${externalEventId}`,
-      signatureVerified: true,
-    },
-    now: startedAt + 3,
   });
+  const trace = `trace-conflict-${externalEventId}`;
+  const firstVariant = record(startedAt + 2, startedAt + 3, trace);
   assert.equal(firstVariant.kind, "variant");
-  const secondVariantRun = store.startIngestRun({ ...WINDOW, pageSize: 1, now: startedAt + 4 });
-  const result = store.recordPage({
-    ingestRunId: secondVariantRun.ingestRunId,
-    page: { pageNo: 1, pageSize: 1, totalSize: 1, hasMore: false, details: [detail] },
-    evidence: {
-      httpStatus: 200,
-      headers: { "alipay-request-id": `trace-conflict-${externalEventId}-2` },
-      body: JSON.stringify({ external_event_id: externalEventId, amount }),
-      traceId: `trace-conflict-${externalEventId}-2`,
-      signatureVerified: true,
-    },
-    now: startedAt + 5,
-  });
+  const result = record(startedAt + 4, startedAt + 5, trace + "-2");
   assert.equal(result.kind, "confirmed_variant");
   assert.equal(result.normalized[0]?.kind, "conflict");
   const conflict = result.normalized[0];
@@ -1250,11 +1322,4 @@ function insertUnsafeAutomaticMatch(
       now,
     );
   });
-}
-
-function formatProviderTimestamp(milliseconds: number): string {
-  const local = new Date(milliseconds + 8 * 60 * 60 * 1_000);
-  const pad = (value: number): string => String(value).padStart(2, "0");
-  return `${local.getUTCFullYear()}-${pad(local.getUTCMonth() + 1)}-${pad(local.getUTCDate())} ` +
-    `${pad(local.getUTCHours())}:${pad(local.getUTCMinutes())}:${pad(local.getUTCSeconds())}`;
 }

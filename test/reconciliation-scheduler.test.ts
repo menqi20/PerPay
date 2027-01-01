@@ -205,6 +205,114 @@ describe("ReconciliationScheduler", () => {
     await observerFailure.stop();
   });
 
+  it("serves queued I/O between a requested order and background transactions without skipping a row", async t => {
+    let elapsed = 0;
+    t.mock.method(performance, "now", () => elapsed);
+    const entries = [randomUUID(), randomUUID()];
+    const seen: string[] = [];
+    const store = {
+      ...createFakeStore(entries, []),
+      reconcileOrder() {
+        seen.push("order");
+        setImmediate(() => seen.push("after-order"));
+        return { processed: 0, results: [], hasMore: false };
+      },
+      reconcileEntry(id: typeof entries[number]) {
+        seen.push(id);
+        elapsed += 4;
+        if (id === entries[0]) setImmediate(() => seen.push("after-entry"));
+        return autoSettledResult(randomUUID(), id);
+      },
+    } as unknown as ReconciliationStore;
+    const scheduler = new ReconciliationScheduler({ store });
+    try {
+      const task = scheduler.triggerOrder(randomUUID());
+      await Promise.all([task, scheduler.triggerSweep()]);
+      assert.deepEqual(seen, ["order", "after-order", entries[0], "after-entry", entries[1]]);
+      assert.equal(scheduler.health().continuationPending, false);
+    } finally { await scheduler.stop(); }
+  });
+
+  it("preserves the last completed run when a sweep stops inside a page", async t => {
+    let elapsed = 0;
+    t.mock.method(performance, "now", () => elapsed);
+    const ids = [randomUUID(), randomUUID(), randomUUID()];
+    const seen: string[] = [];
+    const store = createFakeStore(ids, seen);
+    const scheduler = new ReconciliationScheduler({
+      batchSize: 2,
+      store: {
+        ...store,
+        reconcileEntry(id: string) {
+          const result = store.reconcileEntry(id);
+          elapsed += 10;
+          setImmediate(() => { void scheduler.stop(); });
+          return result;
+        },
+      } as ReconciliationStore,
+    });
+    try {
+      const result = await scheduler.triggerSweep();
+      await scheduler.stop();
+      assert.deepEqual(seen, ids.slice(0, 1));
+      assert.equal(scheduler.health().lastSuccessAt, null);
+      assert.equal(result.continuationPending, false);
+      assert.equal(scheduler.health().state, "stopped");
+    } finally { await scheduler.stop(); }
+  });
+
+  it("does not announce a continuation for a stopped sweep with a saved page cursor", async () => {
+    const ids = [randomUUID(), randomUUID(), randomUUID()];
+    const seen: string[] = [];
+    const store = createFakeStore(ids, seen);
+    const reported: boolean[] = [];
+    const scheduler = new ReconciliationScheduler({
+      batchSize: 1,
+      store: {
+        ...store,
+        reconcileEntry(id: string) {
+          if (id === ids[1]) void scheduler.stop();
+          return store.reconcileEntry(id);
+        },
+      } as ReconciliationStore,
+      onResult: (_, health) => reported.push(health.continuationPending),
+    });
+    try {
+      const result = await scheduler.triggerSweep();
+      assert.deepEqual(seen, ids.slice(0, 2));
+      assert.equal(result.continuationPending, false);
+      assert.deepEqual(reported, [false]);
+    } finally { await scheduler.stop(); }
+  });
+
+  it("serves an order queued between sweep pages before reading the next page", async t => {
+    t.mock.method(performance, "now", () => 0);
+    const ids = [randomUUID(), randomUUID()];
+    const order = randomUUID();
+    const seen: string[] = [];
+    const store = createFakeStore(ids, seen, { reconciledOrders: seen });
+    let check: Promise<void> | undefined;
+    const scheduler = new ReconciliationScheduler({
+      batchSize: 1,
+      store: {
+        ...store,
+        reconcileEntry(id: string) {
+          if (id === ids[0]) setImmediate(() => { check = scheduler.verifyOrder(order); });
+          return store.reconcileEntry(id);
+        },
+      } as ReconciliationStore,
+    });
+    try {
+      await scheduler.triggerSweep();
+      assert.ok(check);
+      await check;
+      assert.deepEqual(seen, [ids[0], order]);
+      await waitUntil(() => !scheduler.health().inFlight && !scheduler.health().continuationPending);
+      assert.deepEqual(seen, [ids[0], order, ids[1]]);
+      assert.equal(scheduler.health().continuationPending, false);
+    } finally { await scheduler.stop(); }
+  });
+
   it("yields to timers when pending ledger pages keep failing", async () => {
     let pageAttempts = 0;
     let stoppedForSafety = false;

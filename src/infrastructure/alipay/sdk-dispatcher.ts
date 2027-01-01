@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 import { Dispatcher } from "urllib";
 
-import { AlipayProviderError, classifyHttpResponse, getHeader } from "./errors.ts";
+import { AlipayProviderError, classifyHttpResponse, type AlipayProviderErrorOptions } from "./errors.ts";
+import { validateRawResponse } from "./provider.ts";
 import { normalizeV3Headers } from "./headers.ts";
 import {
   ACCOUNT_LOG_QUERY_PATH,
   type RawV3Response,
+  type V3HeaderValue,
   type SignedV3Request,
   type V3Transport,
 } from "./types.ts";
@@ -17,6 +19,7 @@ export interface SdkTransportDispatcherOptions {
   readonly signal?: AbortSignal | undefined;
   readonly timeoutMilliseconds: number;
   readonly requestId: string;
+  readonly expectedAlipayCertSn?: string | undefined;
 }
 
 type LegacyDispatchHandler = Required<Pick<Dispatcher.DispatchHandler,
@@ -25,9 +28,7 @@ type LegacyDispatchHandler = Required<Pick<Dispatcher.DispatchHandler,
 
 /** A single SDK call owns this dispatcher and its original response evidence. */
 export class SdkTransportDispatcher extends Dispatcher {
-  readonly #transport: V3Transport;
-  readonly #timeoutMilliseconds: number;
-  readonly #requestId: string;
+  readonly #options: SdkTransportDispatcherOptions;
   readonly #abort = new AbortController();
   readonly #signal: AbortSignal;
   #signedRequest: SignedV3Request | null = null;
@@ -39,9 +40,7 @@ export class SdkTransportDispatcher extends Dispatcher {
 
   constructor(options: SdkTransportDispatcherOptions) {
     super();
-    this.#transport = options.transport;
-    this.#timeoutMilliseconds = options.timeoutMilliseconds;
-    this.#requestId = options.requestId;
+    this.#options = { ...options };
     this.#signal = options.signal
       ? AbortSignal.any([options.signal, this.#abort.signal])
       : this.#abort.signal;
@@ -50,6 +49,32 @@ export class SdkTransportDispatcher extends Dispatcher {
   get signedRequest(): SignedV3Request | null { return this.#signedRequest; }
   get response(): RawV3Response | null { return this.#response; }
   get failure(): unknown { return this.#failure; }
+
+  // Response headers have already been normalized and checked for duplicate names.
+  get traceId(): string {
+    return unique(this.#response?.headers["alipay-trace-id"]) ?? this.#options.requestId;
+  }
+
+  error(reason: keyof typeof responseErrors | AlipayProviderError): AlipayProviderError {
+    const response = this.#response;
+    const failure: AlipayProviderErrorOptions | AlipayProviderError =
+      typeof reason === "string" ? responseErrors[reason] : reason;
+    if (failure instanceof AlipayProviderError && failure.rawBody !== null) return failure;
+    if (!response) return failure instanceof AlipayProviderError ? failure : new AlipayProviderError(failure);
+
+    return new AlipayProviderError({
+      kind: failure.kind,
+      code: failure.code,
+      message: failure.message,
+      signatureVerified: failure.signatureVerified,
+      status: failure.status ?? response.status,
+      traceId: failure.traceId ?? this.traceId,
+      retryAfterSeconds: failure.retryAfterSeconds ?? undefined,
+      ...(failure.validationReason ? { validationReason: failure.validationReason } : {}),
+      responseHeaders: response.headers,
+      rawBody: Buffer.from(response.body).toString("utf8"),
+    });
+  }
 
   override dispatch(options: Dispatcher.DispatchOptions, handler: Dispatcher.DispatchHandler): boolean {
     requireLegacyHandler(handler);
@@ -69,23 +94,31 @@ export class SdkTransportDispatcher extends Dispatcher {
   }
 
   async #run(options: Dispatcher.DispatchOptions, handler: LegacyDispatchHandler): Promise<void> {
-    this.#signedRequest = prepareRequest(options, this.#requestId);
+    const { requestId, transport, timeoutMilliseconds, expectedAlipayCertSn } = this.#options;
+    this.#signedRequest = prepareRequest(options, requestId);
     handler.onConnect(reason => this.#abort.abort(reason ?? cancellationError()));
-    this.#response = await this.#transport.request(this.#signedRequest, {
-      timeoutMilliseconds: this.#timeoutMilliseconds,
-      signal: this.#signal,
-    });
+    const response = validateRawResponse(await transport.request(this.#signedRequest, {
+      timeoutMilliseconds, signal: this.#signal,
+    }));
+    // Keep the original bytes even if the SDK rejects the response or the caller cancels.
+    this.#response = response;
+    const { headers } = response;
+    if (response.status < 200 || response.status >= 300) {
+      throw classifyHttpResponse(response, this.traceId);
+    }
+    if (headers["content-encoding"] !== undefined && unique(headers["content-encoding"]) !== "identity") {
+      throw this.error("unsupportedEncoding");
+    }
+    for (const name of ["alipay-timestamp", "alipay-nonce", "alipay-signature"]) {
+      if (!unique(headers[name])) throw this.error("missingSignature");
+    }
+    if (expectedAlipayCertSn !== undefined && unique(headers["alipay-sn"]) !== expectedAlipayCertSn) {
+      throw this.error("certificateMismatch");
+    }
     this.#throwIfAborted();
 
-    // urllib follows redirects by default. Reject them before handing over the response.
-    if (this.#response.status < 200 || (this.#response.status >= 300 && this.#response.status < 400)) {
-      throw classifyHttpResponse(this.#response,
-        getHeader(this.#response.headers, "alipay-trace-id") ?? this.#requestId);
-    }
-
-    const headers = normalizeV3Headers(this.#response.headers);
     const rawHeaders: Buffer[] = [];
-    for (const [name, values] of Object.entries(headers)) {
+    for (const [name, values] of Object.entries(response.headers)) {
       for (const value of typeof values === "string" ? [values] : values) {
         rawHeaders.push(Buffer.from(name, "latin1"), Buffer.from(value, "latin1"));
       }
@@ -98,29 +131,23 @@ export class SdkTransportDispatcher extends Dispatcher {
       resumeWaiter?.();
     };
     const waitForResume = async (accepted: boolean | void): Promise<void> => {
-      this.#throwIfAborted();
-      if (accepted !== false || resumed) return;
-      await new Promise<void>((resolve, reject) => {
-        const finish = (error?: Error): void => {
-          this.#signal.removeEventListener("abort", onAbort);
-          resumeWaiter = null;
-          if (error) reject(error);
-          else resolve();
-        };
-        const onAbort = (): void => finish(cancellationError());
-        resumeWaiter = () => finish();
-        this.#signal.addEventListener("abort", onAbort, { once: true });
-        if (this.#signal.aborted) onAbort();
-      });
+      if (accepted !== false || resumed || this.#signal.aborted) return;
+      const pending = Promise.withResolvers<void>();
+      resumeWaiter = pending.resolve;
+      this.#signal.addEventListener("abort", resume, { once: true });
+      await pending.promise;
+      this.#signal.removeEventListener("abort", resume);
+      resumeWaiter = null;
     };
 
-    await waitForResume(handler.onHeaders(this.#response.status, rawHeaders, resume, ""));
-    const body = Buffer.from(this.#response.body);
-    if (body.length > 0) {
-      resumed = false;
-      await waitForResume(handler.onData(body));
-    }
+    await waitForResume(handler.onHeaders(response.status, rawHeaders, resume, ""));
+    // Cancellation can win the microtask between resume and the next callback.
     this.#throwIfAborted();
+    if (response.body.byteLength > 0) {
+      resumed = false;
+      await waitForResume(handler.onData(Buffer.from(response.body)));
+      this.#throwIfAborted();
+    }
     handler.onComplete([]);
   }
 
@@ -204,6 +231,53 @@ function prepareRequest(options: Dispatcher.DispatchOptions, requestId: string):
     requestId,
   });
 }
+
+function unique(value: V3HeaderValue | undefined): string | null {
+  if (typeof value === "string") return value;
+  return value?.length === 1 ? value[0] ?? null : null;
+}
+
+const responseErrors = {
+  missingSignature: {
+    kind: "signature_invalid",
+    code: "response_signature_missing",
+    message: "provider response is missing a unique signature header",
+    signatureVerified: false,
+  },
+  invalidSignature: {
+    kind: "signature_invalid",
+    code: "response_signature_invalid",
+    message: "provider response signature verification failed",
+    signatureVerified: false,
+  },
+  certificateMismatch: {
+    kind: "signature_invalid",
+    code: "response_certificate_mismatch",
+    message: "provider response certificate did not match the configured certificate",
+    signatureVerified: false,
+  },
+  invalidJson: {
+    kind: "invalid_response",
+    code: "response_invalid_json",
+    message: "provider returned invalid JSON",
+    signatureVerified: true,
+  },
+  unsupportedEncoding: {
+    kind: "invalid_response",
+    code: "response_invalid_shape",
+    message: "provider response uses an unsupported content encoding",
+  },
+  unexpected: {
+    kind: "invalid_response",
+    code: "response_invalid_shape",
+    message: "provider SDK returned an unexpected failure",
+  },
+  noResponse: {
+    kind: "invalid_response",
+    code: "response_invalid_shape",
+    message: "provider SDK completed without response evidence",
+  },
+} satisfies Record<string, AlipayProviderErrorOptions>;
 
 function configurationError(message: string): AlipayProviderError {
   return new AlipayProviderError({ kind: "configuration", code: "configuration_invalid", message });

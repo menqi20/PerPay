@@ -317,9 +317,12 @@ test("release builds, scans, verifies, and publishes fixed and latest images", (
   ]);
   const native = workflow.jobs.qualify.steps.find(step => step.env?.CANDIDATE_IMAGE);
   assert.equal(native.env.CANDIDATE_IMAGE, "${{ env.IMAGE_NAME }}@${{ needs.images.outputs[matrix.arch] }}");
-  assert.match(native.run, /for baseline in 1\.1\.0 1\.1\.1/u);
-  assert.match(native.run, /--phase=upgrade/u);
-  assert.match(native.run, /--phase=storage/u);
+  assert.ok(native.run.includes("for baseline in 1.2.0 1.2.1; do"));
+  assert.ok(native.run.includes('docker pull "${IMAGE_NAME}:$baseline"'));
+  assert.ok(native.run.includes('run-linux-validation.mjs --phase=upgrade'));
+  assert.ok(native.run.includes('--baseline-image="${IMAGE_NAME}:$baseline" --baseline-version="$baseline"'));
+  assert.ok(native.run.includes('--baseline-image="${IMAGE_NAME}:1.2.0" --baseline-version=1.2.0'));
+  assert.ok(native.run.includes('run-linux-validation.mjs --phase=storage'));
   assert.ok(native.run.replaceAll("\\\n", " ").replace(/\s+/gu, " ")
     .includes('run-linux-validation.mjs --phase=recovery --candidate-image="$CANDIDATE_IMAGE"'));
   assert.equal(native["continue-on-error"], undefined);
@@ -481,6 +484,31 @@ test("release builds, scans, verifies, and publishes fixed and latest images", (
   assert.doesNotMatch(checkVersionText, /image tag=.*does not match package\.json/u);
 });
 
+test("CI, release and manual container checks require a pinned Native v2 merchant before testing", () => {
+  const action = "./.github/actions/native-v2-baseline";
+  const { runs } = parse(readFileSync(new URL("../.github/actions/native-v2-baseline/action.yml", import.meta.url), "utf8"));
+  const checkout = runs.steps.find(step => step.uses?.startsWith("actions/checkout@"));
+  assert.match(checkout.with.ref, /^[a-f0-9]{40}$/);
+  assert.equal(checkout.with["persist-credentials"], false);
+  assert.equal(checkout.with["sparse-checkout"], "/examples/node-client/");
+  const prepare = runs.steps.find(step => step.run?.includes("PERPAY_PREVIOUS_V2_DEMO="));
+  assert.ok(prepare.run.includes(checkout.with.path + "/examples/node-client"));
+  assert.match(prepare.run, />> "\$GITHUB_ENV"/);
+  for (const [job, command] of [
+    [parse(ciWorkflowText).jobs.check, "npm run check"],
+    [parse(releaseWorkflowText).jobs.verify, "npm test"],
+    [parse(validationWorkflowText).jobs.validate, "test/client-demo.test.mjs"],
+  ]) {
+    const baseline = job.steps.findIndex(step => step.uses === action);
+    const check = job.steps.findIndex(step => step.run?.includes(command));
+    assert.ok(baseline >= 0 && check > baseline, command);
+    for (const step of [job.steps[baseline], job.steps[check]]) {
+      assert.equal(step.if, undefined);
+      assert.equal(step["continue-on-error"], undefined);
+    }
+  }
+});
+
 test("daily CI keeps bounded Linux checks and complete independent Chromium shards", () => {
   const workflow = parse(ciWorkflowText);
   assert.deepEqual(Object.keys(workflow.jobs), ["check", "ui"]);
@@ -542,13 +570,14 @@ test("container validation is manual and exercises the real deployment lifecycle
   const scan = steps.find((step) => step.uses?.includes("aquasecurity/trivy-action@"));
   assert.equal(scan.with.severity, "HIGH,CRITICAL");
   assert.equal(scan.with["exit-code"], 1);
-  const validation = steps.find(step => step.run?.includes("for baseline in 1.1.0 1.1.1; do"));
+  const validation = steps.find(step => step.run?.includes("for baseline in 1.2.0 1.2.1; do"));
   for (const required of [
-    'image="ghcr.io/mashiro0619/perpay:${baseline}"',
+    'image="ghcr.io/mashiro0619/perpay:$baseline"',
     'docker pull --platform "linux/${ARCHITECTURE}" "$image"',
-    "for phase in upgrade storage; do",
-    'node scripts/validation/run-linux-validation.mjs --phase="$phase"',
+    'node scripts/validation/run-linux-validation.mjs --phase=upgrade',
     '--baseline-image="$image" --baseline-version="$baseline" --candidate-image="$IMAGE"',
+    'node scripts/validation/run-linux-validation.mjs --phase=storage',
+    '--baseline-image=ghcr.io/mashiro0619/perpay:1.2.0 --baseline-version=1.2.0 --candidate-image="$IMAGE"',
   ]) assert.ok(validation?.run.includes(required), `missing upgrade validation: ${required}`);
   assert.ok(steps.some(step => step.run?.includes('run-linux-validation.mjs --phase=recovery --candidate-image="$IMAGE"')));
   const evidence = steps.find(step => step.name === "Preserve validation reports");

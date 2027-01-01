@@ -104,7 +104,7 @@ it("preserves financial evidence and delivers a pre-rename notification with the
     const credential = sites.credential("default")!;
     const notificationSecret = sites.notificationSecret("default")!;
     const now = Date.now();
-    fixture.webhooks.materialize(100, now);
+
     const tables = ["payment_orders", "checkout_sessions", "order_events", "financial_operations", "outbox_events", "webhook_targets", "webhook_deliveries", "site_secrets", "api_client_keys", "webhook_signing_keys"];
     const before = fixture.database.read(connection => tables.map(table => connection.prepare("SELECT * FROM " + table + " ORDER BY rowid").all()));
     const current = sites.get("default")!;
@@ -124,11 +124,10 @@ it("preserves financial evidence and delivers a pre-rename notification with the
         assert.equal(clientId, "default");
         const headers = input.headers;
         assert.equal(headers["x-perpay-webhook-signature"], webhookSignature({ secret: notificationSecret,
-          keyId: headers["x-perpay-webhook-key-id"]!, timestamp: Number(headers["x-perpay-webhook-timestamp"]),
+          siteId: headers["x-perpay-webhook-site-id"]!, timestamp: Number(headers["x-perpay-webhook-timestamp"]),
           deliveryId: headers["x-perpay-webhook-delivery-id"]!, eventId: headers["x-perpay-webhook-event-id"]!,
           attemptNumber: Number(headers["x-perpay-webhook-attempt"]), body: input.body }));
-        const body = Buffer.from(JSON.stringify({ schema: "perpay:webhook-ack:v1", ack: true,
-          event_id: headers["x-perpay-webhook-event-id"], delivery_id: headers["x-perpay-webhook-delivery-id"] }));
+        const body = Buffer.from(JSON.stringify({ ack: true }));
         return { status: 200, contentType: "application/json", contentEncoding: "identity", body,
           responseFingerprint: createHash("sha256").update(body).digest("hex"), resolvedAddressesFingerprint: "a".repeat(64), connectedAddress: "8.8.8.8" };
       },

@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useLayoutEffect, useRef } from "react";
 import { useLocation, useSearchParams } from "react-router";
 import type { ToolbarSearchHandle } from "@/components/page-toolbar";
 
@@ -13,22 +13,27 @@ export function useListSearchParams(defaultValues?: Readonly<Record<string, stri
   const location = useLocation();
   const searchRef = useRef<ToolbarSearchHandle | null>(null);
 
+  const path = useRef("");
+  const latest = useRef(searchParams);
+
+  useLayoutEffect(() => {
+    latest.current = searchParams;
+  }, [searchParams, location.pathname]);
+
   const updateParams = (
-    updater: (next: URLSearchParams, prev: URLSearchParams) => void,
+    updater: (next: URLSearchParams) => void,
     preserveState = true,
   ) => {
-    setSearchParams(
-      (prev) => {
-        const next = new URLSearchParams(prev);
-        updater(next, prev);
-        return next;
-      },
-      {
-        replace: true,
-        preventScrollReset: true,
-        ...(preserveState ? { state: location.state } : {}),
-      },
-    );
+    if (path.current !== window.location.pathname) return;
+    // Router setters in the same render all see the same snapshot.
+    const next = new URLSearchParams(latest.current);
+    updater(next);
+    latest.current = next;
+    setSearchParams(next, {
+      replace: true,
+      preventScrollReset: true,
+      ...(preserveState ? { state: location.state } : {}),
+    });
   };
 
   const patchParams = (updates: Record<string, string | undefined>) => {
@@ -43,15 +48,27 @@ export function useListSearchParams(defaultValues?: Readonly<Record<string, stri
     });
   };
 
+  function flushSearch() {
+    searchRef.current?.flush();
+    return latest.current.toString();
+  }
+
   const cancelPendingSearch = () => {
     searchRef.current?.cancel();
   };
+
+  // The router keeps the list mounted across sites, even when both URLs have the same q.
+  useLayoutEffect(() => {
+    path.current = window.location.pathname;
+    cancelPendingSearch();
+  }, [location.pathname]);
 
   return {
     searchParams,
     searchRef,
     patchParams,
     updateParams,
+    flushSearch,
     cancelPendingSearch,
   };
 }

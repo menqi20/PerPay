@@ -1,6 +1,8 @@
+import { encodeEvidence, sha256 } from "../infrastructure/evidence.ts";
 import type { ListPosition } from "../shared/list-query.ts";
-import { createHash } from "node:crypto";
 
+import { createLedgerParsers, providerSecond, type LedgerDirection, type ParsedOccurredAt } from "../shared/ledger-values.ts";
+import type { LedgerConflictAdminAction, LedgerConflictType } from "../shared/ledger-conflict.ts";
 import type { AccountLogDetail, AccountLogPage } from "../infrastructure/alipay/types.ts";
 
 export const LEDGER_PROVIDER_ACCOUNT_KEY = "primary" as const;
@@ -12,33 +14,31 @@ export const LEDGER_MAX_PAGE_SIZE = 2_000;
 export const LEDGER_MAX_RAW_PAGE_BYTES = 2 * 1024 * 1024;
 export const LEDGER_MAX_RAW_EVENT_BYTES = 512 * 1024;
 
-export type LedgerDirection = "CREDIT" | "DEBIT";
-export type LedgerEntryState =
-  | "UNALLOCATED"
-  | "CANDIDATE"
-  | "ALLOCATED"
-  | "CONFLICT"
-  | "ISOLATED"
-  | "IGNORED";
+export type { LedgerDirection, ParsedOccurredAt } from "../shared/ledger-values.ts";
+export const LEDGER_ENTRY_STATES = [
+  "UNALLOCATED", "CANDIDATE", "ALLOCATED", "CONFLICT", "ISOLATED", "IGNORED",
+] as const;
+export type LedgerEntryState = typeof LEDGER_ENTRY_STATES[number];
 export type IngestRunStatus = "RUNNING" | "COMPLETED" | "PARTIAL" | "FAILED";
-export type IngestScanKind = "NORMAL" | "COMPENSATION_10M" | "COMPENSATION_1H" | "COMPENSATION_1D";
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+
+// Longest first. Completing a tier also covers all shorter sweeps.
+export const COMPENSATION_TIERS = [
+  { kind: "COMPENSATION_1D", dueKey: "next1dAt", interval: DAY, lookback: 7 * DAY },
+  { kind: "COMPENSATION_1H", dueKey: "next1hAt", interval: HOUR, lookback: 6 * HOUR },
+  { kind: "COMPENSATION_10M", dueKey: "next10mAt", interval: MINUTE, lookback: 10 * MINUTE },
+] as const;
+
+export type IngestScanKind = "NORMAL" | typeof COMPENSATION_TIERS[number]["kind"];
 export type IngestScanLane = "NORMAL" | "COMPENSATION";
 export type IngestSegmentState = "PENDING" | "SPLIT" | "COMPLETE";
 export type SegmentObservationKind = "OVERSIZED_PROBE" | "ACCEPTED_LEAF";
-export type LedgerConflictType =
-  | "RAW_PAGE_VARIANT"
-  | "DUPLICATE_EXTERNAL_ID"
-  | "MISSING_EXTERNAL_ID"
-  | "INVALID_AMOUNT"
-  | "INVALID_TIMESTAMP"
-  | "INVALID_DIRECTION"
-  | "INVALID_SHAPE";
-export type LedgerConflictStatus = "OPEN" | "RESOLVED" | "IGNORED";
-export type LedgerConflictAction =
-  | "CONFIRM_VARIANT"
-  | "KEEP_EXISTING"
-  | "ACKNOWLEDGE_ISOLATED";
-export type LedgerConflictAdminAction = Exclude<LedgerConflictAction, "CONFIRM_VARIANT">;
+export type { LedgerConflictAdminAction, LedgerConflictType } from "../shared/ledger-conflict.ts";
+export const LEDGER_CONFLICT_STATUSES = Object.freeze(["OPEN", "RESOLVED", "IGNORED"] as const);
+export type LedgerConflictStatus = (typeof LEDGER_CONFLICT_STATUSES)[number];
+export type LedgerConflictAction = "CONFIRM_VARIANT" | LedgerConflictAdminAction;
 export type LedgerConflictActorType = "SYSTEM" | "ADMIN";
 
 export interface ProviderIdentityInput {
@@ -360,74 +360,53 @@ export class LedgerConflictError extends Error {
   }
 }
 
-export type RecordPageResult =
-  | {
-      readonly kind: "inserted";
-      readonly page: RawPageRecord;
-      readonly normalized: readonly PageNormalizationResult[];
-      readonly cursor: LedgerCursor;
-    }
-  | {
-      readonly kind: "duplicate";
-      readonly page: RawPageRecord;
-      readonly normalized: readonly PageNormalizationResult[];
-      readonly cursor: LedgerCursor;
-    }
-  | {
-      readonly kind: "confirmed_variant";
-      readonly page: RawPageRecord;
-      readonly normalized: readonly PageNormalizationResult[];
-      readonly cursor: LedgerCursor;
-    }
-  | {
-      readonly kind: "variant";
-      readonly page: RawPageRecord;
-      readonly normalized: readonly [];
-      readonly cursor: LedgerCursor;
-    };
+interface RecordedPage {
+  readonly page: RawPageRecord;
+  readonly cursor: LedgerCursor;
+}
 
-export type RecordSegmentPageResult =
+interface ProcessedPage extends RecordedPage {
+  readonly normalized: readonly PageNormalizationResult[];
+}
+
+export type RecordPageResult =
+  | (ProcessedPage & { readonly kind: "inserted" })
+  | (ProcessedPage & { readonly kind: "duplicate" })
+  | (ProcessedPage & { readonly kind: "confirmed_variant" })
+  | (RecordedPage & { readonly kind: "variant"; readonly normalized: readonly [] });
+
+type ProcessedObservation = Exclude<RecordPageResult["kind"], "variant">;
+
+export type RecordSegmentPageResult = RecordedPage & {
+  readonly segment: IngestSegment;
+  readonly run: IngestRun;
+} & (
   | {
       readonly kind: "split";
-      readonly observation: "inserted" | "duplicate" | "confirmed_variant";
-      readonly page: RawPageRecord;
-      readonly segment: IngestSegment;
+      readonly observation: ProcessedObservation;
       readonly children: readonly [IngestSegment, IngestSegment];
       readonly normalized: readonly [];
-      readonly cursor: LedgerCursor;
-      readonly run: IngestRun;
     }
   | {
       readonly kind: "density_exceeded";
-      readonly observation: "inserted" | "duplicate" | "confirmed_variant";
-      readonly page: RawPageRecord;
-      readonly segment: IngestSegment;
+      readonly observation: ProcessedObservation;
       readonly children: readonly [];
       readonly normalized: readonly [];
-      readonly cursor: LedgerCursor;
-      readonly run: IngestRun;
     }
   | {
       readonly kind: "variant";
       readonly observation: "variant";
-      readonly page: RawPageRecord;
-      readonly segment: IngestSegment;
       readonly children: readonly [];
       readonly normalized: readonly [];
-      readonly cursor: LedgerCursor;
-      readonly run: IngestRun;
     }
   | {
       readonly kind: "accepted";
-      readonly observation: "inserted" | "duplicate" | "confirmed_variant";
-      readonly page: RawPageRecord;
-      readonly segment: IngestSegment;
+      readonly observation: ProcessedObservation;
       readonly children: readonly [];
       readonly normalized: readonly PageNormalizationResult[];
-      readonly cursor: LedgerCursor;
-      readonly run: IngestRun;
       readonly rootCompleted: boolean;
-    };
+    }
+);
 
 export type PageNormalizationResult =
   | { readonly kind: "created"; readonly entry: LedgerEntry; readonly rawEventId: string; readonly conflict?: LedgerConflict }
@@ -505,17 +484,18 @@ export function normalizeProviderIdentity(input: ProviderIdentityInput): Provide
   };
 }
 
-export function providerIdentityFingerprint(input: ProviderIdentityInput): string {
-  return normalizeProviderIdentity(input).identityFingerprint;
+const FIRST_LEDGER_SECOND = Date.UTC(2000, 0, 1) - 8 * 3_600_000;
+
+function windowBounds(window: LedgerWindow): readonly [number, number] {
+  const start = providerSecond(window.start);
+  const end = providerSecond(window.end);
+  if (!(start >= FIRST_LEDGER_SECOND && end >= FIRST_LEDGER_SECOND)) throw new RangeError("ledger window is invalid");
+  if (start >= end) throw new RangeError("ledger window start must be earlier than its end");
+  return [start, end];
 }
 
 export function validateWindow(window: LedgerWindow): void {
-  if (!isProviderTimestamp(window.start) || !isProviderTimestamp(window.end)) {
-    throw new RangeError("ledger window is invalid");
-  }
-  if (window.start >= window.end) {
-    throw new RangeError("ledger window start must be earlier than its end");
-  }
+  windowBounds(window);
 }
 
 export function splitLedgerWindow(window: LedgerWindow): {
@@ -523,9 +503,7 @@ export function splitLedgerWindow(window: LedgerWindow): {
   readonly left: LedgerWindow;
   readonly right: LedgerWindow;
 } | null {
-  validateWindow(window);
-  const start = parseOccurredAt(window.start);
-  const end = parseOccurredAt(window.end);
+  const [start, end] = windowBounds(window);
   if (end - start <= 1_000) return null;
   const midpoint = Math.floor((start + end) / 2_000) * 1_000;
   if (midpoint <= start || midpoint >= end) return null;
@@ -553,10 +531,7 @@ export function rewindProviderWindowStart(
   const pivot = lastEventOccurredAt ?? start;
   if (!Number.isSafeInteger(pivot) || pivot < 0) throw new RangeError("ledger overlap pivot is invalid");
   const rewound = Math.max(0, pivot - overlapMilliseconds);
-  const local = new Date(rewound + 8 * 60 * 60 * 1000);
-  const pad = (value: number): string => String(value).padStart(2, "0");
-  return `${local.getUTCFullYear()}-${pad(local.getUTCMonth() + 1)}-${pad(local.getUTCDate())} ` +
-    `${pad(local.getUTCHours())}:${pad(local.getUTCMinutes())}:${pad(local.getUTCSeconds())}`;
+  return formatProviderTimestamp(rewound - rewound % 1_000);
 }
 
 export function validatePageSize(pageSize: number): void {
@@ -591,11 +566,11 @@ export function requestFingerprint(
 }
 
 export function responseFingerprint(body: string | Uint8Array): string {
-  return sha256(toBytes(body));
+  return sha256(body);
 }
 
 export function payloadFingerprint(payload: string | Uint8Array): string {
-  return sha256(toBytes(payload));
+  return sha256(payload);
 }
 
 export function conflictFingerprint(parts: readonly unknown[]): string {
@@ -614,10 +589,13 @@ export function ledgerConflictOperationRequest(
   });
 }
 
+export function ledgerConflictOperationKey(operationId: string, request: LedgerConflictOperationRequest): string {
+  return request.actorType === "SYSTEM" ? `system:confirm_variant:${request.conflictId}` : `admin:${operationId}`;
+}
+
 export function ledgerConflictOperationEvidence(
-  input: LedgerConflictOperationRequest,
+  request: LedgerConflictOperationRequest,
 ): Readonly<Record<string, unknown>> {
-  const request = ledgerConflictOperationRequest(input);
   return Object.freeze({
     schema: "perpay:ledger-conflict-operation:v1",
     conflict_id: request.conflictId,
@@ -631,7 +609,7 @@ export function ledgerConflictOperationEvidence(
 export function ledgerConflictOperationFingerprint(
   input: LedgerConflictOperationRequest,
 ): string {
-  return sha256(JSON.stringify(ledgerConflictOperationEvidence(input)));
+  return encodeEvidence(ledgerConflictOperationEvidence(input)).fingerprint;
 }
 
 export interface PageVariantConflictEvidence {
@@ -695,111 +673,59 @@ export function semanticFingerprint(input: SemanticFingerprintFacts & {
   );
 }
 
-export function parseAmountCents(value: string | null): number {
-  if (value === null) throw new LedgerNormalizationError("INVALID_AMOUNT", "amount is missing");
-  const text = value.trim();
-  const match = /^[+-]?(0|[1-9][0-9]{0,11})(?:\.([0-9]{1,2}))?$/.exec(text);
-  if (!match) throw new LedgerNormalizationError("INVALID_AMOUNT", "amount is not a supported CNY decimal");
-  const whole = Number(match[1]);
-  const fraction = (match[2] ?? "").padEnd(2, "0");
-  const cents = whole * 100 + Number(fraction || 0);
-  if (!Number.isSafeInteger(cents) || cents < 1 || cents > 999_999_999_999) {
-    throw new LedgerNormalizationError("INVALID_AMOUNT", "amount is outside the supported range");
-  }
-  return cents;
-}
-
-function isProviderTimestamp(value: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value)) return false;
-  try {
-    parseOccurredAt(value);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export interface ParsedOccurredAt {
-  readonly milliseconds: number;
-  readonly precisionMilliseconds: 1 | 10 | 100 | 1_000;
-}
-
-export function parseOccurredAtWithPrecision(value: string | null): ParsedOccurredAt {
-  if (value === null || value.trim().length === 0) {
-    throw new LedgerNormalizationError("INVALID_TIMESTAMP", "occurred time is missing");
-  }
-  const trimmed = value.trim();
-  const local = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?$/.exec(
-    trimmed,
-  );
-  const zoned = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?(Z|[+-]\d{2}:\d{2})$/.exec(
-    trimmed,
-  );
-  const parts = local ?? zoned;
-  if (!parts) {
-    throw new LedgerNormalizationError("INVALID_TIMESTAMP", "occurred time is invalid");
-  }
-  const [, yearText, monthText, dayText, hourText, minuteText, secondText, fractionText, offsetText] = parts;
-  const year = Number(yearText);
-  const month = Number(monthText);
-  const day = Number(dayText);
-  const hour = Number(hourText);
-  const minute = Number(minuteText);
-  const second = Number(secondText);
-  const fraction = Number((fractionText ?? "").padEnd(3, "0"));
-  const calendar = new Date(Date.UTC(year, month - 1, day, hour, minute, second, fraction));
-  if (
-    (local !== null && year < 2000) ||
-    month < 1 ||
-    month > 12 ||
-    hour > 23 ||
-    minute > 59 ||
-    second > 59 ||
-    calendar.getUTCFullYear() !== year ||
-    calendar.getUTCMonth() !== month - 1 ||
-    calendar.getUTCDate() !== day
-  ) {
-    throw new LedgerNormalizationError("INVALID_TIMESTAMP", "occurred time is invalid");
-  }
-
-  // Account-log timestamps without an offset are documented in China Standard Time.
-  let offsetMinutes = 8 * 60;
-  if (offsetText === "Z") {
-    offsetMinutes = 0;
-  } else if (offsetText !== undefined) {
-    const offsetHour = Number(offsetText.slice(1, 3));
-    const offsetMinute = Number(offsetText.slice(4, 6));
-    if (offsetHour > 23 || offsetMinute > 59) {
-      throw new LedgerNormalizationError("INVALID_TIMESTAMP", "occurred time offset is invalid");
-    }
-    offsetMinutes = (offsetText.startsWith("-") ? -1 : 1) * (offsetHour * 60 + offsetMinute);
-  }
-  const milliseconds = calendar.getTime() - offsetMinutes * 60_000;
-  const precisionMilliseconds = precisionFromFraction(fractionText);
-  if (
-    !Number.isSafeInteger(milliseconds) ||
-    milliseconds < 0 ||
-    !Number.isSafeInteger(milliseconds + precisionMilliseconds)
-  ) {
-    throw new LedgerNormalizationError("INVALID_TIMESTAMP", "occurred time is invalid");
-  }
-  return Object.freeze({ milliseconds, precisionMilliseconds });
-}
+export const { parseAmountCents, parseDirection, parseOccurredAtWithPrecision } =
+  createLedgerParsers((code, message): never => {
+    throw new LedgerNormalizationError(code, message);
+  });
 
 export function parseOccurredAt(value: string | null): number {
   return parseOccurredAtWithPrecision(value).milliseconds;
 }
 
-function precisionFromFraction(
-  fraction: string | undefined,
-): ParsedOccurredAt["precisionMilliseconds"] {
-  if (fraction === undefined) return 1_000;
-  if (fraction.length === 1) return 100;
-  if (fraction.length === 2) return 10;
-  return 1;
+// Keep parsed values for one page. Each pass checks its own bounds and the
+// current text, including the segment actually owned by the write transaction.
+export class PageTimestamps {
+  readonly #values: Map<string, ParsedOccurredAt>;
+
+  constructor(preflight?: PageTimestamps) {
+    this.#values = preflight ? preflight.#values : new Map();
+  }
+
+  within(
+    segment: IngestSegment,
+    details: readonly AccountLogDetail[],
+    checkId?: (id: string) => void,
+  ): boolean {
+    const start = parseOccurredAt(segment.windowStart);
+    const end = parseOccurredAt(segment.windowEnd);
+    for (const detail of details) {
+      if (checkId && detail.accountLogId !== null) checkId(detail.accountLogId);
+      const value = detail.occurredAt;
+      if (typeof value !== "string") continue;
+      let time: ParsedOccurredAt;
+      try {
+        time = this.parse(value.trim());
+      } catch {
+        // Retain malformed evidence. Normalization reports errors in field order.
+        continue;
+      }
+      if (time.milliseconds < start || time.milliseconds > end) return false;
+    }
+    return true;
+  }
+
+  parse(text: string | null): ParsedOccurredAt {
+    if (text === null) return parseOccurredAtWithPrecision(null);
+    let time = this.#values.get(text);
+    if (!time) {
+      time = Object.freeze(parseOccurredAtWithPrecision(text));
+      this.#values.set(text, time);
+    }
+    return time;
+  }
 }
 
-function formatProviderTimestamp(milliseconds: number): string {
+export function formatProviderTimestamp(milliseconds: number): string {
   if (!Number.isSafeInteger(milliseconds) || milliseconds < 0 || milliseconds % 1_000 !== 0) {
     throw new RangeError("provider timestamp is invalid");
   }
@@ -807,18 +733,6 @@ function formatProviderTimestamp(milliseconds: number): string {
   const pad = (value: number): string => String(value).padStart(2, "0");
   return `${local.getUTCFullYear()}-${pad(local.getUTCMonth() + 1)}-${pad(local.getUTCDate())} ` +
     `${pad(local.getUTCHours())}:${pad(local.getUTCMinutes())}:${pad(local.getUTCSeconds())}`;
-}
-
-export function parseDirection(value: string | null): LedgerDirection {
-  if (value === null) throw new LedgerNormalizationError("INVALID_DIRECTION", "direction is missing");
-  const normalized = value.trim().toUpperCase();
-  if (["CREDIT", "IN", "INCOME", "RECEIVE", "RECEIVED", "收入", "收款", "转入"].includes(normalized)) {
-    return "CREDIT";
-  }
-  if (["DEBIT", "OUT", "EXPENSE", "PAY", "PAID", "支出", "付款", "转出"].includes(normalized)) {
-    return "DEBIT";
-  }
-  throw new LedgerNormalizationError("INVALID_DIRECTION", "direction is invalid");
 }
 
 export class LedgerNormalizationError extends Error {
@@ -868,8 +782,4 @@ function normalizeExternalAccountId(value: string): string {
     throw new RangeError("provider external account ID is invalid");
   }
   return value;
-}
-
-function sha256(value: string | Uint8Array): string {
-  return createHash("sha256").update(value).digest("hex");
 }

@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { useMemo, useRef, useState, type RefObject } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { ORDER_ORIGIN_LABEL } from "../../../../src/shared/order-origin";
 import { Link } from "react-router";
 import { DetailLink } from "@/components/detail-navigation";
 import {
@@ -12,15 +13,12 @@ import {
   EyeOffIcon,
   Link2Icon,
   MoreHorizontalIcon,
-  RefreshCwIcon,
   RotateCcwIcon,
-  SendIcon,
   TagIcon,
 } from "lucide-react";
 import { cn } from "cn";
 import {
   ApiError,
-  refreshOperationalData,
   type AdminOrderDetail,
   type OrderWebhookDeliveryDetail,
 } from "@/api/client";
@@ -28,11 +26,10 @@ import { ConfirmDialog } from "@/components/confirm-dialog";
 import { CopyText } from "@/components/copy-text";
 import {
   MetaRow,
-  MobileBackLink,
-  safeUrlOrigin,
   SectionBlock,
   StepProgressBar,
 } from "@/components/detail-layout";
+import { RecordButton, RecordDot, RecordFallback, RecordLayout } from "@/components/record-layout";
 import { Disclosure } from "@/components/disclosure";
 import { ErrorState } from "@/components/error-state";
 import { JsonDialog } from "@/components/json-dialog";
@@ -63,7 +60,6 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
-import { toast } from "@/components/ui/toast";
 import { useAuth } from "@/context/auth";
 import { useWorkspace } from "@/context/workspace";
 import {
@@ -72,12 +68,14 @@ import {
   preciseDateTime,
   signedMoneyDelta,
 } from "@/lib/format";
-import { useOperationKey } from "@/lib/idempotency";
+import { useDetailPair } from "@/hooks/use-detail-pair";
+import { useDetailActions, useReminderAction } from "@/lib/detail-actions";
+import { DeliveryAction } from "@/features/notifications/delivery-action";
 import {
   CHECKOUT_STATUS_META,
   EXCEPTION_TYPE_LABEL,
-  MATCH_EVIDENCE_LABEL,
-  MATCH_STATUS_META,
+  matchEvidenceLabel,
+  matchStatusSpec,
   ORDER_EVENT_LABEL,
   ORDER_NOTIFICATION_META,
   orderPrimaryStatus,
@@ -88,26 +86,19 @@ import {
   webhookErrorLabel,
   webhookEventLabel,
 } from "@/lib/labels";
-import { scopedPath } from "@/lib/scope";
-import { canRedeliverWebhook } from "@/lib/webhook-actions";
+import { detailTarget, scopedPath } from "@/lib/scope";
 import {
   closeOrder,
   fetchOrderDeliveries,
   fetchOrderDetail,
-  ignoreAllWorkItems,
   orderCheckoutRedirectUrl,
-  redeliverWebhook,
-  restoreWorkItem,
-  retryWebhook,
   setOrderRefundMark,
   submitReverseMatch,
 } from "@/lib/site-api";
 
 import { orderAmount } from "./order-amount";
 
-function formatElapsedDelta(baseIso: string, targetIso: string): string | null {
-  const baseMs = Date.parse(baseIso);
-  const targetMs = Date.parse(targetIso);
+function formatElapsedDelta(baseMs: number, targetMs: number): string | null {
   if (!Number.isFinite(baseMs) || !Number.isFinite(targetMs)) return null;
   const diffSec = Math.floor(targetMs / 1000) - Math.floor(baseMs / 1000);
   if (diffSec <= 0) return null;
@@ -122,104 +113,252 @@ function formatElapsedDelta(baseIso: string, targetIso: string): string | null {
   return `+${days}d`;
 }
 
-export function OrderDetailView({
-  orderId,
-  siteId = null,
-  mode = "page",
-  backTo,
-}: {
+function OrderNumberRow({ label, value }: { label: string; value: string }) {
+  return (
+    <MetaRow
+      label={label}
+      wrap
+      value={
+        <CopyText
+          subtle
+          wrap
+          label={label}
+          value={value}
+          className="text-right! leading-5 [&>span]:text-balance"
+        />
+      }
+    />
+  );
+}
+
+type OrderDetailProps = {
   orderId: string;
   siteId?: string | null;
   mode?: "sheet" | "page";
   backTo?: string;
+};
+
+type OrderDialog =
+  | { kind: "close" | "json" }
+  | { kind: "manual"; order: AdminOrderDetail }
+  | { kind: "reverse"; id: string }
+  | {
+      kind: "refund";
+      orderId: string;
+      orderVersion: number;
+      markVersion: number;
+      draft: RefObject<{ marked: boolean; note: string }>;
+      match: AdminOrderDetail["reconciliation"]["matches"][number];
+    };
+
+function orderHistory(order: AdminOrderDetail) {
+  const { payment, checkout, latest_notification: notification, reconciliation } = order;
+  const isConfirmed = payment.status === "CONFIRMED";
+  const isDisputed = payment.status === "DISPUTED";
+  const isLivePending = payment.status === "UNPAID" && checkout.status === "OPEN";
+  const primaryStatus = orderPrimaryStatus(payment.status, checkout.status);
+  const events = [...order.events].reverse();
+  const confirmed = events.find((event) => event.event_type === "PAYMENT_CONFIRMED");
+  const paymentEvent = isDisputed
+    ? events.find((event) => event.event_type === "PAYMENT_DISPUTED")
+    : confirmed;
+  const ended = events.find((event) => event.event_type === "CHECKOUT_CLOSED" || event.event_type === "CHECKOUT_EXPIRED");
+  const createdAt = Date.parse(order.created_at);
+  const confirmedAt = isConfirmed && confirmed ? Date.parse(confirmed.occurred_at) : NaN;
+
+  const timelineSection = (
+    <SectionBlock title="状态时间线">
+      {events.length === 0 ? (
+        <p className="text-xs text-muted-foreground">暂无事件记录。</p>
+      ) : (
+        <div className="rounded-lg border bg-card px-4 py-3.5">
+          <ol className="flex flex-col">
+            {events.map((ev, index) => {
+              const time = Date.parse(ev.occurred_at);
+              const expiredAfterPayment = ev.event_type === "CHECKOUT_EXPIRED" && confirmedAt <= time;
+              const delta = formatElapsedDelta(createdAt, time);
+              return (
+                <li key={ev.event_id} className="flex items-stretch gap-3">
+                  <div className="flex flex-col items-center pt-1.5">
+                    <span
+                      aria-hidden="true"
+                      className={cn(
+                        "size-2 shrink-0 rounded-full",
+                        index === 0 && !expiredAfterPayment ? "bg-foreground" : "bg-border",
+                      )}
+                    />
+                    {index < events.length - 1 && (
+                      <span aria-hidden="true" className="my-1 w-px flex-1 bg-border/80" />
+                    )}
+                  </div>
+                  <div
+                    className={cn(
+                      "flex min-w-0 flex-1 items-baseline justify-between gap-2 text-[13px]",
+                      index < events.length - 1 ? "pb-3.5" : "pb-0.5",
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        expiredAfterPayment ? "text-muted-foreground" : index === 0 ? "font-medium text-foreground" : "text-foreground/80",
+                      )}
+                    >
+                      {expiredAfterPayment ? "付款入口到期" : ORDER_EVENT_LABEL[ev.event_type] ?? ev.event_type}
+                    </span>
+                    <span
+                      title={preciseDateTime(time)}
+                      className="flex shrink-0 items-baseline gap-2 text-xs text-muted-foreground tabular-nums"
+                    >
+                      {delta && <span className="font-mono text-[11px]">{delta}</span>}
+                      <span>{compactTimelineTime(time, createdAt)}</span>
+                    </span>
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
+        </div>
+      )}
+    </SectionBlock>
+  );
+
+  const eventLabel = notification && {
+    PAYMENT_CONFIRMED: "收款通知",
+    PAYMENT_DISPUTED: "争议通知",
+    REFUND_UPDATED: "退款通知",
+  }[notification.event_type];
+  const callback = order.notification.notify_url;
+  const stepTime = (iso?: string | null) => iso ? compactTimelineTime(iso, order.created_at) : undefined;
+  const steps = [
+    { label: "已下单", meta: stepTime(order.created_at), state: "done" },
+    {
+      label: isConfirmed ? "已收款" : primaryStatus.label,
+      meta: stepTime((paymentEvent ?? ended)?.occurred_at),
+      state: isConfirmed ? "done" : isDisputed ? "error" : isLivePending ? "active" : "idle",
+    },
+    {
+      label: !callback
+        ? "未配置回调"
+        : notification
+          ? `${eventLabel}${ORDER_NOTIFICATION_META[notification.status].label}`
+          : "尚无通知事件",
+      meta: stepTime(notification?.completed_at),
+      state: !callback ? "skipped"
+        : !notification ? "idle"
+        : notification.status === "ACKNOWLEDGED" ? "done"
+        : notification.status === "DEAD_LETTER" ? "error"
+        : "active",
+    },
+  ] as const;
+
+  const endLabel = checkout.status === "CLOSED" ? "关闭时间" : checkout.status === "EXPIRED" ? "过期时间" : "结束时间";
+  const expiry = <MetaRow label="计划到期时间" value={preciseDateTime(checkout.expires_at)} tabular />;
+  const closed = checkout.closed_at
+    ? <MetaRow label={endLabel} value={preciseDateTime(checkout.closed_at)} tabular />
+    : null;
+  const primaryTime = paymentEvent ? (
+    <MetaRow
+      label={paymentEvent.event_type === "PAYMENT_DISPUTED" ? "争议时间" : "确认时间"}
+      value={preciseDateTime(paymentEvent.occurred_at)}
+      tabular
+    />
+  ) : closed ?? expiry;
+
+  return {
+    isConfirmed, isDisputed, isLivePending, primaryStatus, eventLabel,
+    steps, timelineSection, primaryTime,
+    otherTimes: (
+      <>
+        {(paymentEvent || closed) && expiry}
+        {paymentEvent && closed}
+      </>
+    ),
+    openExceptions: reconciliation.exceptions.filter((e) => e.status === "OPEN"),
+    activeMatches: reconciliation.matches.filter((m) => m.status === "SETTLED"),
+    reversedMatches: reconciliation.matches.filter((m) => m.status !== "SETTLED"),
+    refundMatch: reconciliation.matches.find((match) => match.payment_match_id === confirmed?.details.payment_match_id),
+  };
+}
+
+function OrderNote({ note, saved }: { note: AdminOrderDetail["note"]; saved: RefObject<boolean> }) {
+  const [expanded, setExpanded] = useState(() => saved.current);
+  function toggle() {
+    saved.current = !saved.current;
+    setExpanded(saved.current);
+  }
+
+  if (!note) return null;
+  const long = note.length > 120 || note.split("\n").length > 3;
+  return (
+    <MetaRow
+      label="订单备注"
+      multiline
+      value={long ? (
+        <div className="flex flex-col items-end gap-1">
+          <span className={cn(!expanded && "line-clamp-3")}>{note}</span>
+          <Button
+            type="button"
+            variant="link"
+            size="xs"
+            className="h-auto p-0 text-xs text-muted-foreground hover:text-foreground"
+            onClick={toggle}
+          >
+            {expanded ? "收起" : "展开全部"}
+          </Button>
+        </div>
+      ) : note}
+    />
+  );
+}
+
+export function OrderDetailView(props: OrderDetailProps) {
+  const { siteId = null, orderId, mode } = props;
+  const queries = useDetailPair(
+    [siteId, orderId],
+    ["order-detail", (signal) => fetchOrderDetail(siteId, orderId, signal)],
+    ["order-deliveries", (signal) => fetchOrderDeliveries(siteId, orderId, signal)],
+    mode === "sheet",
+  );
+
+  // Keep the query observers for same-site placeholders. The new order never
+  // inherits a draft, an in-flight action or an operation ID from its predecessor.
+  return <OrderPane key={JSON.stringify([siteId, orderId])} {...props} queries={queries} />;
+}
+
+function OrderPane({
+  orderId,
+  siteId = null,
+  mode = "page",
+  backTo,
+  queries: [detailQuery, deliveriesQuery],
+}: OrderDetailProps & {
+  queries: ReturnType<typeof useDetailPair<AdminOrderDetail, OrderWebhookDeliveryDetail>>;
 }) {
+  const queryClient = useQueryClient();
   const { demoReadOnly } = useAuth();
   const { siteName, settings } = useWorkspace();
   const systemName = settings?.display.system_name?.trim() || "PerPay";
-  const getOpKey = useOperationKey();
-
-  const [closeOpen, setCloseOpen] = useState(false);
-  const [closing, setClosing] = useState(false);
-  const [manualOrder, setManualOrder] = useState<AdminOrderDetail | null>(null);
-  const [reverseMatchId, setReverseMatchId] = useState<string | null>(null);
-  const [reversing, setReversing] = useState(false);
-  const [refundTarget, setRefundTarget] = useState<{
-    orderId: string;
-    orderVersion: number;
-    markVersion: number;
-    match: AdminOrderDetail["reconciliation"]["matches"][number];
-  } | null>(null);
-  const [refundMarked, setRefundMarked] = useState(false);
-  const [refundNote, setRefundNote] = useState("");
-  const [refundSaving, setRefundSaving] = useState(false);
-  const [redeliverId, setRedeliverId] = useState<string | null>(null);
-  const [redelivering, setRedelivering] = useState(false);
-  const [retryingId, setRetryingId] = useState<string | null>(null);
-  const [reminderBusyId, setReminderBusyId] = useState<string | null>(null);
-  const [jsonOpen, setJsonOpen] = useState(false);
-  const [noteExpanded, setNoteExpanded] = useState(false);
-
-  useEffect(() => {
-    setCloseOpen(false);
-    setManualOrder(null);
-    setReverseMatchId(null);
-    setRefundTarget(null);
-    setRedeliverId(null);
-    setJsonOpen(false);
-    setNoteExpanded(false);
-    getOpKey.reset();
-  }, [orderId, getOpKey]);
-
-  const detailQuery = useQuery({
-    queryKey: ["order-detail", siteId ?? "all", orderId],
-    placeholderData: mode === "sheet" ? keepPreviousData : undefined,
-    queryFn: ({ signal }) => fetchOrderDetail(siteId, orderId, signal),
+  // A failed refetch temporarily replaces the note with the retry screen.
+  const noteExpanded = useRef(false);
+  const [dialog, setDialog] = useState<OrderDialog | null>(null);
+  const [pending, run] = useDetailActions("order", siteId, orderId);
+  const [reminderBusyId, changeReminder] = useReminderAction(siteId, "FINANCIAL_EXCEPTION", orderId, {
+    ignored: "已忽略此异常提醒",
+    restored: "已恢复异常提醒",
+    failure: "更新提醒状态失败",
   });
 
-  const deliveriesQuery = useQuery({
-    queryKey: ["order-deliveries", siteId ?? "all", orderId],
-    placeholderData: mode === "sheet" ? keepPreviousData : undefined,
-    queryFn: ({ signal }) => fetchOrderDeliveries(siteId, orderId, signal),
-  });
+  const reverseMatchId = dialog?.kind === "reverse" ? dialog.id : null;
+  const manualOrder = dialog?.kind === "manual" ? dialog.order : null;
+  const refundTarget = dialog?.kind === "refund" ? dialog : null;
+  const refundSaving = pending.includes("refund");
 
   const order: AdminOrderDetail | undefined = detailQuery.data?.data;
   const deliveries: readonly OrderWebhookDeliveryDetail[] = deliveriesQuery.data?.data ?? [];
 
-  const eventsDesc = useMemo(
-    () => (order ? [...order.events].reverse() : []),
-    [order],
-  );
+  const history = useMemo(() => order && orderHistory(order), [order]);
 
-  if (detailQuery.isPending) {
-    if (mode === "page") {
-      return (
-        <div className="flex flex-col gap-6">
-          {backTo && <MobileBackLink to={backTo} label="返回订单" />}
-          <div className="flex flex-col gap-2">
-            <Skeleton className="h-4 w-24" />
-            <Skeleton className="h-10 w-48" />
-            <Skeleton className="h-4 w-64" />
-          </div>
-          <div className="grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1fr)_336px]">
-            <div className="flex flex-col gap-6">
-              <Skeleton className="h-36 w-full rounded-xl" />
-              <Skeleton className="h-36 w-full rounded-xl" />
-            </div>
-            <Skeleton className="h-72 w-full rounded-xl" />
-          </div>
-        </div>
-      );
-    }
-    return (
-      <div className="flex flex-col gap-4">
-        <Skeleton className="h-24 w-full rounded-xl" />
-        <Skeleton className="h-40 w-full rounded-xl" />
-        <Skeleton className="h-32 w-full rounded-xl" />
-      </div>
-    );
-  }
-
-  if (detailQuery.error || !order) {
+  const view = { kind: "order", mode, backTo, backLabel: "返回订单" } as const;
+  if (detailQuery.isPending || detailQuery.error || !order || !history) {
     if (detailQuery.error instanceof ApiError && detailQuery.error.status === 404) {
       return (
         <div className="flex flex-col items-start gap-3">
@@ -230,290 +369,128 @@ export function OrderDetailView({
         </div>
       );
     }
-    return (
-      <div className="flex flex-col gap-4">
-        {mode === "page" && backTo && <MobileBackLink to={backTo} label="返回订单" />}
-        <ErrorState
-          error={detailQuery.error ?? new Error("找不到该订单。")}
-          onRetry={() => void detailQuery.refetch()}
-        />
-      </div>
-    );
+    return <RecordFallback view={view} query={detailQuery} />;
   }
 
+  const { isLivePending, isConfirmed, isDisputed } = history;
+  const { activeMatches, reversedMatches, openExceptions, refundMatch } = history;
   const staleOrder = detailQuery.isPlaceholderData || order.order_id !== orderId;
-  const staleDeliveries =
-    staleOrder ||
-    deliveriesQuery.isPlaceholderData ||
-    deliveries.some((item) => item.event.order_id !== orderId);
-  const primaryStatus = orderPrimaryStatus(order.payment.status, order.checkout.status);
-  const isLivePending = order.payment.status === "UNPAID" && order.checkout.status === "OPEN";
-  const isTerminalUnpaid = order.payment.status === "UNPAID" && !isLivePending;
-  const isTerminal = order.payment.status === "CONFIRMED" || isTerminalUnpaid;
-  const canClose = !staleOrder && isLivePending;
-  const canRefundMark =
-    !staleOrder &&
-    (order.refund_mark.marked ||
-      ((order.payment.status === "CONFIRMED" || order.payment.status === "DISPUTED") &&
-        (order.payment.received_amount_cents ?? 0) > 0));
-  const canManualSettle = !staleOrder && order.payment.status !== "CONFIRMED" &&
-    !order.refund_mark.marked && order.refund.status === "NONE";
-  const openExceptions = order.reconciliation.exceptions.filter((e) => e.status === "OPEN");
-  const hasOffset = order.payable_amount_cents !== order.requested_amount_cents;
+  const canAct = !staleOrder && !demoReadOnly;
+  const canActOnDeliveries = canAct && deliveries.every((item) => item.event.order_id === orderId);
+  const canManualSettle = canAct && !isConfirmed && !order.refund_mark.marked && order.refund.status === "NONE";
+  const canRefundMark = canAct && refundMatch !== undefined && (
+    order.refund_mark.marked || ((isConfirmed || isDisputed) && (order.payment.received_amount_cents ?? 0) > 0)
+  );
+  const checkoutLabel = !order.checkout_available
+    ? "付款链接已失效"
+    : order.checkout.status === "OPEN" && !isLivePending
+      ? "已停止收款"
+      : CHECKOUT_STATUS_META[order.checkout.status].label;
   const offsetDelta = order.payable_amount_cents - order.requested_amount_cents;
   const { headline, received, variance } = orderAmount(order);
-  const showAmountBreakdown = hasOffset || variance !== null;
   const resolvedSiteName = order.site_name ?? siteName(order.api_client_id);
-  const checkoutUrl = orderCheckoutRedirectUrl(siteId, order.order_id);
-
-  const activeMatches = order.reconciliation.matches.filter((m) => m.status === "SETTLED");
-  const reverseTarget = activeMatches.find((match) => match.payment_match_id === reverseMatchId);
-  const reversedMatches = order.reconciliation.matches.filter((m) => m.status !== "SETTLED");
-
-  const confirmedEv = eventsDesc.find((e) => e.event_type === "PAYMENT_CONFIRMED");
-  const refundMatch = order.reconciliation.matches.find(
-    (match) => match.payment_match_id === confirmedEv?.details.payment_match_id,
+  const checkoutLink = (
+    <a href={orderCheckoutRedirectUrl(siteId, order.order_id)} target="_blank" rel="noopener noreferrer" />
   );
+
+  const reverseTarget = activeMatches.find((match) => match.payment_match_id === reverseMatchId);
   const refundChanged = refundTarget !== null && (
     refundTarget.orderId !== order.order_id ||
     refundTarget.orderVersion !== order.version ||
     refundTarget.markVersion !== order.refund_mark.version ||
     refundTarget.match.payment_match_id !== refundMatch?.payment_match_id
   );
-  const endedEv = eventsDesc.find(
-    (e) => e.event_type === "CHECKOUT_CLOSED" || e.event_type === "CHECKOUT_EXPIRED",
-  );
-  const paymentEvent = order.payment.status === "DISPUTED"
-    ? eventsDesc.find((event) => event.event_type === "PAYMENT_DISPUTED")
-    : confirmedEv;
-  const notification = order.latest_notification;
-  const eventLabel = notification && {
-    PAYMENT_CONFIRMED: "收款通知",
-    PAYMENT_DISPUTED: "争议通知",
-    REFUND_UPDATED: "退款通知",
-  }[notification.event_type];
 
-  // 3-step hairline lifecycle bar: 下单 → 收款 → 通知
-  const paymentStepState =
-    order.payment.status === "CONFIRMED"
-      ? "done"
-      : order.payment.status === "DISPUTED"
-        ? "error"
-        : isLivePending
-          ? "active"
-          : "idle";
-  const notifyStepState = !order.notification.notify_url
-    ? "skipped"
-    : !notification
-      ? "idle"
-      : notification.status === "ACKNOWLEDGED"
-        ? "done"
-        : notification.status === "DEAD_LETTER"
-          ? "error"
-          : "active";
-  const notifyStepLabel = !order.notification.notify_url
-    ? "未配置回调"
-    : notification
-      ? `${eventLabel}${ORDER_NOTIFICATION_META[notification.status].label}`
-      : "尚无通知事件";
+  function dismiss(open: boolean) {
+    if (!open) setDialog(current => current === dialog ? null : current);
+  }
 
-  const lifecycleSteps = [
-    {
-      label: "已下单",
-      meta: compactTimelineTime(order.created_at, order.created_at),
-      state: "done" as const,
-    },
-    {
-      label:
-        order.payment.status === "CONFIRMED"
-          ? "已收款"
-          : order.payment.status === "DISPUTED"
-            ? "有争议"
-            : isLivePending
-              ? "待付款"
-              : CHECKOUT_STATUS_META[order.checkout.status].label,
-      meta: paymentEvent
-        ? compactTimelineTime(paymentEvent.occurred_at, order.created_at)
-        : endedEv
-          ? compactTimelineTime(endedEv.occurred_at, order.created_at)
-          : undefined,
-      state: paymentStepState,
-    },
-    {
-      label: notifyStepLabel,
-      meta: notification?.completed_at
-        ? compactTimelineTime(notification.completed_at, order.created_at)
-        : undefined,
-      state: notifyStepState,
-    },
-  ] as const;
+  function confirm(
+    failure: string,
+    success: string,
+    payload: unknown,
+    send: (operationId: string) => Promise<unknown>,
+    onError?: (error: unknown) => void,
+  ) {
+    if (!dialog || staleOrder || pending.includes(dialog.kind)) return;
+    const target = "id" in dialog ? dialog.kind + ":" + dialog.id : dialog.kind;
+    return run(dialog.kind, {
+      target, payload, failure, success, send, onError,
+      onSuccess: () => dismiss(false),
+    });
+  }
 
-  const handleClose = async (reason: string) => {
-    if (staleOrder) return;
-    const targetOrderId = order.order_id;
-    setClosing(true);
-    try {
-      const opId = getOpKey({ kind: "close", orderId: targetOrderId, reason });
-      await closeOrder(siteId, targetOrderId, {
-        operation_id: opId,
-        ...(reason ? { reason } : {}),
-      });
-      toast.add({ title: "收银台已关闭", type: "success" });
-      setCloseOpen(false);
-      getOpKey.reset();
-      await refreshOperationalData();
-    } catch (err) {
-      toast.add({
-        title: "关闭失败",
-        description: err instanceof Error ? err.message : undefined,
-        type: "error",
-      });
-    } finally {
-      setClosing(false);
-    }
-  };
+  const handleClose = (reason: string) =>
+    confirm("关闭失败", "收银台已关闭", reason, operation_id => closeOrder(siteId, orderId, {
+      operation_id,
+      ...(reason ? { reason } : {}),
+    }));
 
-  const handleReverse = async (reason: string) => {
-    if (staleOrder || !reverseMatchId) return;
-    setReversing(true);
-    try {
-      const opId = getOpKey({ kind: "reverse", reverseMatchId, reason });
-      await submitReverseMatch(siteId, reverseMatchId, {
-        financial_operation_id: opId,
-        reason,
-      });
-      toast.add({ title: "已撤销收款关联", type: "success" });
-      setReverseMatchId(null);
-      getOpKey.reset();
-      await refreshOperationalData();
-    } catch (err) {
-      toast.add({
-        title: "撤销失败",
-        description: err instanceof Error ? err.message : undefined,
-        type: "error",
-      });
-    } finally {
-      setReversing(false);
-    }
+  const handleReverse = (reason: string) => {
+    if (!reverseMatchId) return;
+    return confirm("撤销失败", "已撤销收款关联", reason, financial_operation_id => submitReverseMatch(siteId, reverseMatchId, {
+      financial_operation_id,
+      reason,
+    }));
   };
 
   const openRefundDialog = () => {
-    if (!refundMatch || staleOrder) return;
-    setRefundTarget({
+    if (!canRefundMark) return;
+    setDialog({
+      kind: "refund",
       orderId: order.order_id,
       orderVersion: order.version,
       markVersion: order.refund_mark.version,
+      draft: { current: { marked: true, note: order.refund_mark.note ?? "" } },
       match: refundMatch,
     });
-    // Opening from "标记已退款" on an unmarked order defaults the switch ON so saving actually marks it.
-    setRefundMarked(order.refund_mark.marked || true);
-    setRefundNote(order.refund_mark.note ?? "");
   };
 
-  const handleSaveRefundMark = async () => {
+  const handleSaveRefundMark = (marked: boolean, note: string) => {
     if (staleOrder || !refundTarget || refundChanged) return;
     const payload = {
       version: refundTarget.markVersion,
       order_version: refundTarget.orderVersion,
       payment_match_id: refundTarget.match.payment_match_id,
-      marked: refundMarked,
-      ...(refundNote.trim() ? { note: refundNote.trim() } : {}),
+      marked,
+      ...(note ? { note } : {}),
     };
-    setRefundSaving(true);
-    try {
-      await setOrderRefundMark(siteId, refundTarget.orderId, {
-        operation_id: getOpKey({ kind: "refund-mark", orderId: refundTarget.orderId, ...payload }),
-        ...payload,
-      });
-      toast.add({ title: refundMarked ? "已标记为已退款" : "已取消退款标记", type: "success" });
-      setRefundTarget(null);
-      getOpKey.reset();
-      await refreshOperationalData();
-    } catch (err) {
-      if (err instanceof ApiError && err.code === "refund_mark_version_conflict") {
-        void detailQuery.refetch();
+    const success = marked ? "已标记为已退款" : "已取消退款标记";
+    return confirm("更新退款标记失败", success, payload, operation_id => setOrderRefundMark(siteId, refundTarget.orderId, {
+      operation_id,
+      ...payload,
+    }), error => {
+      if (error instanceof ApiError && error.code === "refund_mark_version_conflict") {
+        void queryClient.refetchQueries({ queryKey: ["order-detail", siteId, orderId], exact: true, type: "active" });
       }
-      toast.add({
-        title: "更新退款标记失败",
-        description: err instanceof Error ? err.message : undefined,
-        type: "error",
-      });
-    } finally {
-      setRefundSaving(false);
-    }
+    });
   };
 
-  const handleRetry = async (deliveryId: string) => {
-    if (staleDeliveries) return;
-    setRetryingId(deliveryId);
-    try {
-      await retryWebhook(siteId, deliveryId);
-      toast.add({ title: "已安排立即重试通知", type: "success" });
-      await refreshOperationalData();
-    } catch (err) {
-      toast.add({
-        title: "重试失败",
-        description: err instanceof Error ? err.message : undefined,
-        type: "error",
-      });
-    } finally {
-      setRetryingId(null);
-    }
-  };
-
-  const redeliveryTarget = deliveries.find((item) => item.delivery.delivery_id === redeliverId);
-  const canConfirmRedelivery = !staleDeliveries && !!redeliveryTarget &&
-    canRedeliverWebhook(redeliveryTarget, redeliveryTarget.delivery.status);
-  const handleRedeliver = async (reason: string) => {
-    if (!canConfirmRedelivery || !redeliverId) return;
-    setRedelivering(true);
-    try {
-      const opId = getOpKey({ kind: "redeliver", redeliverId, reason });
-      await redeliverWebhook(siteId, redeliverId, { redelivery_id: opId, reason });
-      toast.add({ title: "已创建补发通知任务", type: "success" });
-      setRedeliverId(null);
-      getOpKey.reset();
-      await refreshOperationalData();
-    } catch (err) {
-      toast.add({
-        title: "补发失败",
-        description: err instanceof Error ? err.message : undefined,
-        type: "error",
-      });
-    } finally {
-      setRedelivering(false);
-    }
-  };
-
-  const highlightManualSettle =
-    order.payment.status === "DISPUTED" || (isTerminalUnpaid && openExceptions.length > 0);
-  const collapseManualSettleOnTiny =
-    canManualSettle && !demoReadOnly && !highlightManualSettle && !isTerminal;
-  const collapseCheckoutOnTiny =
-    !isTerminal && canManualSettle && !demoReadOnly && highlightManualSettle;
+  const highlightManualSettle = isDisputed || (
+    order.payment.status === "UNPAID" && !isLivePending && openExceptions.length > 0
+  );
+  const collapseManualSettleOnTiny = canManualSettle && isLivePending;
+  const openManualDialog = () => setDialog({ kind: "manual", order });
 
   const actionControls = (
-    <div className="flex min-w-0 flex-wrap items-center gap-2">
-      {canManualSettle && !demoReadOnly && (
+    <div className="flex flex-wrap items-center gap-2">
+      {canManualSettle && (
         <Button
           variant={highlightManualSettle ? "default" : "secondary"}
           size="sm"
           className={cn(collapseManualSettleOnTiny && "max-[24rem]:hidden")}
-          onClick={() => setManualOrder(order)}
+          onClick={openManualDialog}
         >
           <Link2Icon data-icon="inline-start" aria-hidden="true" />
-          {order.payment.status === "DISPUTED" ? "重新核对收款" : "人工确认收款"}
+          {isDisputed ? "重新核对收款" : "人工确认收款"}
         </Button>
       )}
-      {!isTerminal && (
+      {isLivePending && order.checkout_available && (
         <Button
           variant="ghost"
           size="sm"
-          className={cn(
-            "text-muted-foreground hover:text-foreground",
-            collapseCheckoutOnTiny && "max-[24rem]:hidden",
-          )}
-          render={<a href={checkoutUrl} target="_blank" rel="noopener noreferrer" />}
+          className="text-muted-foreground hover:text-foreground"
+          render={checkoutLink}
           nativeButton={false}
         >
           <ExternalLinkIcon data-icon="inline-start" aria-hidden="true" />
@@ -530,24 +507,17 @@ export function OrderDetailView({
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-48">
           <DropdownMenuGroup>
-            {isTerminal && (
+            {!order.checkout_available ? (
+              <DropdownMenuItem disabled>付款链接已失效</DropdownMenuItem>
+            ) : !isLivePending && (
               <DropdownMenuItem
-                render={<a href={checkoutUrl} target="_blank" rel="noopener noreferrer" />}
+                render={checkoutLink}
               >
                 <ExternalLinkIcon aria-hidden="true" />
-                预览收银台页
+                {isDisputed ? "查看核实页" : "预览收银台页"}
               </DropdownMenuItem>
             )}
-            {collapseCheckoutOnTiny && (
-              <DropdownMenuItem
-                className="min-[24rem]:hidden"
-                render={<a href={checkoutUrl} target="_blank" rel="noopener noreferrer" />}
-              >
-                <ExternalLinkIcon aria-hidden="true" />
-                打开收银台
-              </DropdownMenuItem>
-            )}
-            <DropdownMenuItem onClick={() => setJsonOpen(true)}>
+            <DropdownMenuItem onClick={() => setDialog({ kind: "json" })}>
               <Code2Icon aria-hidden="true" />
               查看原始数据
             </DropdownMenuItem>
@@ -556,14 +526,14 @@ export function OrderDetailView({
             <>
               <DropdownMenuSeparator className="min-[24rem]:hidden" />
               <DropdownMenuGroup className="min-[24rem]:hidden">
-                <DropdownMenuItem onClick={() => setManualOrder(order)}>
+                <DropdownMenuItem onClick={openManualDialog}>
                   <Link2Icon aria-hidden="true" />
                   人工确认收款
                 </DropdownMenuItem>
               </DropdownMenuGroup>
             </>
           )}
-          {canRefundMark && refundMatch && !demoReadOnly && (
+          {canRefundMark && (
             <>
               <DropdownMenuSeparator />
               <DropdownMenuGroup>
@@ -574,11 +544,11 @@ export function OrderDetailView({
               </DropdownMenuGroup>
             </>
           )}
-          {canClose && !demoReadOnly && (
+          {canAct && isLivePending && (
             <>
               <DropdownMenuSeparator />
               <DropdownMenuGroup>
-                <DropdownMenuItem variant="destructive" onClick={() => setCloseOpen(true)}>
+                <DropdownMenuItem variant="destructive" onClick={() => setDialog({ kind: "close" })}>
                   <BanIcon aria-hidden="true" />
                   关闭收银台
                 </DropdownMenuItem>
@@ -592,26 +562,17 @@ export function OrderDetailView({
 
   const renderMatchTile = (match: AdminOrderDetail["reconciliation"]["matches"][number]) => {
     const showAmount = match.ledger_entry.amount_cents !== order.payable_amount_cents;
-    const ledgerTo = siteId
-      ? scopedPath(
-          `/reconciliation/ledger/${encodeURIComponent(match.ledger_entry_id)}?order_id=${encodeURIComponent(order.order_id)}`,
-          siteId,
-        )
-      : `/ledger/${encodeURIComponent(match.ledger_entry_id)}`;
+    const ledger = detailTarget("ledger", match.ledger_entry_id, siteId, order.order_id);
     return (
       <div
         key={match.payment_match_id}
         className="flex flex-col justify-between gap-2.5 rounded-lg border bg-card p-3.5"
       >
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <StatusPill
-              label={MATCH_STATUS_META[match.status]?.label ?? match.status}
-              tone={MATCH_STATUS_META[match.status]?.tone ?? "muted"}
-              size="xs"
-            />
+          <div className="flex flex-wrap items-center gap-2">
+            <StatusPill spec={matchStatusSpec(match.status)} size="xs" />
             <span className="text-xs text-muted-foreground">
-              {MATCH_EVIDENCE_LABEL[match.evidence_type] ?? match.evidence_type}
+              {matchEvidenceLabel(match.evidence_type)}
             </span>
           </div>
           {showAmount && (
@@ -632,15 +593,7 @@ export function OrderDetailView({
               variant="ghost"
               size="xs"
               className="-ml-2 text-muted-foreground hover:text-foreground"
-              render={
-                <DetailLink
-                  returnLabel="返回匹配"
-                  to={scopedPath(
-                    `/reconciliation/matches/${encodeURIComponent(match.payment_match_id)}`,
-                    siteId,
-                  )}
-                />
-              }
+              render={<DetailLink {...detailTarget("match", match.payment_match_id, siteId)} />}
               nativeButton={false}
             >
               匹配详情
@@ -649,13 +602,13 @@ export function OrderDetailView({
               variant="ghost"
               size="xs"
               className="text-muted-foreground hover:text-foreground"
-              render={<DetailLink returnLabel="返回流水" to={ledgerTo} />}
+              render={<DetailLink {...ledger} />}
               nativeButton={false}
             >
               流水
             </Button>
           </div>
-          {match.status === "SETTLED" && !demoReadOnly && !staleOrder && (
+          {match.status === "SETTLED" && canAct && (
             <DropdownMenu>
               <DropdownMenuTrigger
                 render={
@@ -675,7 +628,7 @@ export function OrderDetailView({
                   <DropdownMenuItem
                     variant="destructive"
                     onClick={() => {
-                      if (!staleOrder) setReverseMatchId(match.payment_match_id);
+                      if (!staleOrder) setDialog({ kind: "reverse", id: match.payment_match_id });
                     }}
                   >
                     <RotateCcwIcon aria-hidden="true" />
@@ -690,37 +643,7 @@ export function OrderDetailView({
     );
   };
 
-  const handleToggleExceptionReminder = async (exceptionId: string, currentlyIgnored: boolean) => {
-    if (staleOrder) return;
-    setReminderBusyId(exceptionId);
-    try {
-      const opId = getOpKey({ exceptionId, ignore: !currentlyIgnored });
-      if (currentlyIgnored) {
-        await restoreWorkItem(siteId, "FINANCIAL_EXCEPTION", exceptionId, opId);
-        toast.add({ title: "已恢复异常提醒", type: "success" });
-      } else {
-        await ignoreAllWorkItems(siteId, {
-          operation_id: opId,
-          type: "FINANCIAL_EXCEPTION",
-          resource_id: exceptionId,
-        });
-        toast.add({ title: "已忽略此异常提醒", type: "success" });
-      }
-      getOpKey.reset();
-      await refreshOperationalData();
-    } catch (err) {
-      toast.add({
-        title: "更新提醒状态失败",
-        description: err instanceof Error ? err.message : undefined,
-        type: "error",
-      });
-    } finally {
-      setReminderBusyId(null);
-    }
-  };
-
-  const disputeGuidance = (() => {
-    if (order.payment.status !== "DISPUTED") return null;
+  const disputeGuidance = () => {
     const reversedOnly = activeMatches.length === 0 && reversedMatches.length > 0;
     if (order.refund_mark.marked) {
       return reversedOnly
@@ -730,26 +653,23 @@ export function OrderDetailView({
     return reversedOnly
       ? "收款关联已撤销。请核对付款人、凭证和金额，再确认收款或标记已退款。"
       : "请核对付款人、凭证和实收金额，再确认收款或标记已退款。";
-  })();
+  };
 
-  const disputeBanner = (order.payment.status === "DISPUTED" || openExceptions.length > 0) && (
+  const disputeBanner = (isDisputed || openExceptions.length > 0) && (
     <Alert variant="destructive">
       <AlertTriangleIcon aria-hidden="true" />
       <AlertTitle>
-        {order.payment.status === "DISPUTED"
+        {isDisputed
           ? "该订单存在收款争议"
           : `存在 ${openExceptions.length} 条待处理异常`}
       </AlertTitle>
       <AlertDescription className="flex flex-col gap-2">
-        {disputeGuidance && <p className="text-xs leading-relaxed">{disputeGuidance}</p>}
+        {isDisputed && <p className="text-xs leading-relaxed">{disputeGuidance()}</p>}
         {openExceptions.map((ex) => {
-          const canToggleReminder =
-            !staleOrder &&
-            !demoReadOnly &&
-            (ex.reminder_ignored ||
-              (ex.exception_type !== "UNMATCHED_DEBIT" &&
-                ex.exception_type !== "UNLINKED_REFUND"));
-          const busy = reminderBusyId === ex.exception_id;
+          const canToggleReminder = canAct && (
+            ex.reminder_ignored || (ex.exception_type !== "UNMATCHED_DEBIT" && ex.exception_type !== "UNLINKED_REFUND")
+          );
+          const ReminderIcon = reminderBusyId === ex.exception_id ? Spinner : ex.reminder_ignored ? EyeIcon : EyeOffIcon;
           return (
             <div
               key={ex.exception_id}
@@ -771,17 +691,9 @@ export function OrderDetailView({
                     size="xs"
                     disabled={reminderBusyId !== null}
                     className="h-auto p-0 text-inherit underline opacity-85 hover:opacity-100"
-                    onClick={() =>
-                      void handleToggleExceptionReminder(ex.exception_id, ex.reminder_ignored)
-                    }
+                    onClick={() => void changeReminder(ex.exception_id, ex.reminder_ignored)}
                   >
-                    {busy ? (
-                      <Spinner data-icon="inline-start" aria-hidden="true" />
-                    ) : ex.reminder_ignored ? (
-                      <EyeIcon data-icon="inline-start" aria-hidden="true" />
-                    ) : (
-                      <EyeOffIcon data-icon="inline-start" aria-hidden="true" />
-                    )}
+                    <ReminderIcon data-icon="inline-start" aria-hidden="true" />
                     {ex.reminder_ignored ? "恢复提醒" : "忽略提醒"}
                   </Button>
                 )}
@@ -789,15 +701,7 @@ export function OrderDetailView({
                   variant="link"
                   size="xs"
                   className="h-auto p-0 text-inherit underline"
-                  render={
-                    <DetailLink
-                      returnLabel="返回异常"
-                      to={scopedPath(
-                        `/reconciliation/exceptions/${encodeURIComponent(ex.exception_id)}`,
-                        siteId,
-                      )}
-                    />
-                  }
+                  render={<DetailLink {...detailTarget("exception", ex.exception_id, siteId)} />}
                   nativeButton={false}
                 >
                   去处理
@@ -815,7 +719,7 @@ export function OrderDetailView({
     <SectionBlock
       title="收款凭证"
       description={
-        order.payment.status === "CONFIRMED"
+        isConfirmed
           ? `确认方式：${PAYMENT_BASIS_LABEL[order.payment.basis] ?? order.payment.basis}`
           : undefined
       }
@@ -828,7 +732,7 @@ export function OrderDetailView({
         <div
           className={cn(
             "grid grid-cols-1 gap-3",
-            mode === "page" && activeMatches.length > 1 && "sm:grid-cols-2",
+            mode === "page" && activeMatches.length > 1 && "grid-cols-[repeat(auto-fit,minmax(min(100%,18rem),1fr))]",
           )}
         >
           {activeMatches.map(renderMatchTile)}
@@ -836,7 +740,9 @@ export function OrderDetailView({
       )}
       {reversedMatches.length > 0 && (
         <Disclosure label={`已撤销关联（${reversedMatches.length}）`}>
-          <div className="grid grid-cols-1 gap-2.5">{reversedMatches.map(renderMatchTile)}</div>
+          {() => (
+            <div className="grid grid-cols-1 gap-2.5">{reversedMatches.map(renderMatchTile)}</div>
+          )}
         </Disclosure>
       )}
     </SectionBlock>
@@ -856,8 +762,8 @@ export function OrderDetailView({
         />
       ) : deliveries.length === 0 ? (
         <div className="rounded-lg border border-dashed px-4 py-6 text-center text-xs text-muted-foreground">
-          {notification?.status === "UNMATERIALIZED"
-            ? `${eventLabel}已记录，等待发送。`
+          {order.latest_notification?.status === "UNMATERIALIZED"
+            ? `${history.eventLabel}已记录，未生成投递批次。`
             : !order.notification.notify_url ? "未配置回调地址。" : "暂无回调投递记录。"}
         </div>
       ) : (
@@ -868,14 +774,8 @@ export function OrderDetailView({
               label: d.status,
               tone: "muted" as const,
             };
-            const canRetry =
-              !staleDeliveries &&
-              item.is_latest &&
-              !item.redelivery_blocked_reason &&
-              d.status === "RETRY_WAIT";
-            const canRedeliver = !staleDeliveries && canRedeliverWebhook(item, d.status);
             const lastHttp =
-              [...item.attempts].reverse().find((a) => a.outcome !== "STARTED")?.http_status ??
+              item.attempts.findLast((a) => a.outcome !== "STARTED")?.http_status ??
               item.attempts.at(-1)?.http_status ??
               null;
             return (
@@ -937,48 +837,17 @@ export function OrderDetailView({
                     )}
                   </span>
                   <div className="flex items-center gap-1.5">
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      render={
-                        <DetailLink
-                          returnLabel="返回通知"
-                          to={scopedPath(
-                            `/notifications/${encodeURIComponent(d.delivery_id)}`,
-                            siteId,
-                          )}
-                        />
-                      }
-                      nativeButton={false}
-                    >
+                    <RecordButton target={detailTarget("delivery", d.delivery_id, siteId)}>
                       详情
-                    </Button>
-                    {canRetry && !demoReadOnly && (
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        disabled={retryingId === d.delivery_id}
-                        onClick={() => void handleRetry(d.delivery_id)}
-                      >
-                        {retryingId === d.delivery_id ? (
-                          <Spinner data-icon="inline-start" aria-hidden="true" />
-                        ) : (
-                          <RefreshCwIcon data-icon="inline-start" aria-hidden="true" />
-                        )}
-                        重试
-                      </Button>
-                    )}
-                    {canRedeliver && !demoReadOnly && (
-                      <Button
-                        variant="outline"
-                        size="xs"
-                        onClick={() => {
-                          if (!staleDeliveries) setRedeliverId(d.delivery_id);
-                        }}
-                      >
-                        <SendIcon data-icon="inline-start" aria-hidden="true" />
-                        补发
-                      </Button>
+                    </RecordButton>
+                    {canActOnDeliveries && (
+                      <DeliveryAction
+                        siteId={siteId}
+                        detail={item}
+                        siteName={resolvedSiteName}
+                        orderNo={order.merchant_order_no}
+                        compact
+                      />
                     )}
                   </div>
                 </div>
@@ -990,99 +859,18 @@ export function OrderDetailView({
     </SectionBlock>
   );
 
-  const timelineSection = (
-    <SectionBlock title="状态时间线">
-      {eventsDesc.length === 0 ? (
-        <p className="text-xs text-muted-foreground">暂无事件记录。</p>
-      ) : (
-        <div className="rounded-lg border bg-card px-4 py-3.5">
-          <ol className="flex flex-col">
-            {eventsDesc.map((ev, index) => {
-              const expiredAfterPayment = ev.event_type === "CHECKOUT_EXPIRED" &&
-                order.payment.status === "CONFIRMED" && confirmedEv &&
-                Date.parse(confirmedEv.occurred_at) <= Date.parse(ev.occurred_at);
-              const delta = formatElapsedDelta(order.created_at, ev.occurred_at);
-              return (
-                <li key={ev.event_id} className="flex items-stretch gap-3">
-                  <div className="flex flex-col items-center pt-1.5">
-                    <span
-                      aria-hidden="true"
-                      className={cn(
-                        "size-2 shrink-0 rounded-full",
-                        index === 0 && !expiredAfterPayment ? "bg-foreground" : "bg-border",
-                      )}
-                    />
-                    {index < eventsDesc.length - 1 && (
-                      <span aria-hidden="true" className="my-1 w-px flex-1 bg-border/80" />
-                    )}
-                  </div>
-                  <div
-                    className={cn(
-                      "flex min-w-0 flex-1 items-baseline justify-between gap-2 text-[13px]",
-                      index < eventsDesc.length - 1 ? "pb-3.5" : "pb-0.5",
-                    )}
-                  >
-                    <span
-                      className={cn(
-                        expiredAfterPayment ? "text-muted-foreground" : index === 0 ? "font-medium text-foreground" : "text-foreground/80",
-                      )}
-                    >
-                      {expiredAfterPayment ? "付款入口到期" : ORDER_EVENT_LABEL[ev.event_type] ?? ev.event_type}
-                    </span>
-                    <span
-                      title={preciseDateTime(ev.occurred_at)}
-                      className="flex shrink-0 items-baseline gap-2 text-xs text-muted-foreground tabular-nums"
-                    >
-                      {delta && <span className="font-mono text-[11px]">{delta}</span>}
-                      <span>{compactTimelineTime(ev.occurred_at, order.created_at)}</span>
-                    </span>
-                  </div>
-                </li>
-              );
-            })}
-          </ol>
-        </div>
-      )}
-    </SectionBlock>
-  );
-
-  const checkoutEndLabel =
-    order.checkout.status === "CLOSED"
-      ? "关闭时间"
-      : order.checkout.status === "EXPIRED"
-        ? "过期时间"
-        : "结束时间";
-
-  const primaryTimestamp = paymentEvent
-    ? {
-        field: "payment" as const,
-        label: paymentEvent.event_type === "PAYMENT_DISPUTED" ? "争议时间" : "确认时间",
-        value: preciseDateTime(paymentEvent.occurred_at),
-      }
-    : order.checkout.closed_at
-      ? {
-          field: "closed_at" as const,
-          label: checkoutEndLabel,
-          value: preciseDateTime(order.checkout.closed_at),
-        }
-      : {
-          field: "expires_at" as const,
-          label: "计划到期时间",
-          value: preciseDateTime(order.checkout.expires_at),
-        };
-
   const inspectorCard = (
     <div className="flex flex-col gap-4 rounded-lg border bg-card p-4 sm:p-5">
-      <StepProgressBar steps={lifecycleSteps} ariaLabel="订单生命周期进度" />
+      <StepProgressBar steps={history.steps} ariaLabel="订单生命周期进度" />
 
-      {showAmountBreakdown && (
+      {(offsetDelta !== 0 || variance !== null) && (
         <>
           <Separator className="bg-border/70" />
           <div className="flex flex-col gap-1">
-            {hasOffset && (
+            {offsetDelta !== 0 && (
               <>
                 <MetaRow label="原始金额" value={money(order.requested_amount_cents)} tabular />
-                <MetaRow label="付款尾数" value={signedMoneyDelta(offsetDelta)} tabular />
+                <MetaRow label="调价金额" value={signedMoneyDelta(offsetDelta)} tabular />
               </>
             )}
             <MetaRow label="应付金额" value={money(order.payable_amount_cents)} tabular />
@@ -1102,10 +890,7 @@ export function OrderDetailView({
       <div className="flex flex-col">
         {mode === "sheet" && (
           <>
-            <MetaRow
-              label="商户单号"
-              value={<CopyText subtle value={order.merchant_order_no} label="商户单号" />}
-            />
+            <OrderNumberRow label="商户单号" value={order.merchant_order_no} />
             <MetaRow label="所属网站" value={resolvedSiteName} />
           </>
         )}
@@ -1113,34 +898,11 @@ export function OrderDetailView({
           label="收款账号"
           value={order.alipay_account_name ?? order.alipay_account_id ?? "—"}
         />
-        <MetaRow label={primaryTimestamp.label} value={primaryTimestamp.value} tabular />
-        {order.note && (() => {
-          const isLongNote = order.note.length > 120 || order.note.split("\n").length > 3;
-          return (
-            <MetaRow
-              label="订单备注"
-              multiline
-              value={
-                isLongNote ? (
-                  <div className="flex flex-col items-end gap-1">
-                    <span className={cn(!noteExpanded && "line-clamp-3")}>{order.note}</span>
-                    <Button
-                      type="button"
-                      variant="link"
-                      size="xs"
-                      className="h-auto p-0 text-xs text-muted-foreground hover:text-foreground"
-                      onClick={() => setNoteExpanded((v) => !v)}
-                    >
-                      {noteExpanded ? "收起" : "展开全部"}
-                    </Button>
-                  </div>
-                ) : (
-                  order.note
-                )
-              }
-            />
-          );
-        })()}
+        {history.primaryTime}
+        {order.order_origin === "UNATTRIBUTED" && (
+          <MetaRow label="订单来源" value="历史订单，仅后台可查" />
+        )}
+        <OrderNote note={order.note} saved={noteExpanded} />
       </div>
 
       {(order.refund_mark.marked || order.refund_mark_history.length > 0) && (
@@ -1154,19 +916,21 @@ export function OrderDetailView({
             )}
             {order.refund_mark_history.length > 1 && (
               <Disclosure label={`变更记录（${order.refund_mark_history.length}）`}>
-                <div className="flex flex-col gap-1.5 text-xs text-muted-foreground">
-                  {order.refund_mark_history.map((h) => (
-                    <div key={h.operation_id} className="flex items-start justify-between gap-2">
-                      <span className="min-w-0 wrap-anywhere">
-                        {h.marked ? "标记已退款" : "取消标记"}
-                        {h.note ? ` · ${h.note}` : ""}
-                      </span>
-                      <span className="shrink-0 tabular-nums">
-                        {preciseDateTime(h.updated_at)}
-                      </span>
-                    </div>
-                  ))}
-                </div>
+                {() => (
+                  <div className="flex flex-col gap-1.5 text-xs text-muted-foreground">
+                    {order.refund_mark_history.map((h) => (
+                      <div key={h.operation_id} className="flex items-start justify-between gap-2">
+                        <span className="min-w-0 wrap-anywhere">
+                          {h.marked ? "标记已退款" : "取消标记"}
+                          {h.note ? ` · ${h.note}` : ""}
+                        </span>
+                        <span className="shrink-0 tabular-nums">
+                          {preciseDateTime(h.updated_at)}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </Disclosure>
             )}
           </div>
@@ -1175,119 +939,77 @@ export function OrderDetailView({
 
       <Disclosure label="更多时间与编号">
         <div className="flex flex-col">
-          <MetaRow
-            label="收银台状态"
-            value={CHECKOUT_STATUS_META[order.checkout.status].label}
-          />
+          {order.order_origin !== "UNATTRIBUTED" && (
+            <MetaRow label="订单来源" value={ORDER_ORIGIN_LABEL[order.order_origin]} />
+          )}
+          <MetaRow label="收银台状态" value={checkoutLabel} />
           <MetaRow label="创建时间" value={preciseDateTime(order.created_at)} tabular />
-          {primaryTimestamp.field !== "expires_at" && (
-            <MetaRow label="计划到期时间" value={preciseDateTime(order.checkout.expires_at)} tabular />
-          )}
-          {order.checkout.closed_at && primaryTimestamp.field !== "closed_at" && (
-            <MetaRow label={checkoutEndLabel} value={preciseDateTime(order.checkout.closed_at)} tabular />
-          )}
-          <MetaRow
-            label="系统订单号"
-            value={<CopyText subtle value={order.order_id} label="系统订单号" truncate />}
-          />
+          {history.otherTimes}
+          <OrderNumberRow label="系统订单号" value={order.order_id} />
         </div>
       </Disclosure>
     </div>
   );
 
+  const compact = mode === "sheet";
+  const heading = {
+    title: headline,
+    context: (
+      <>
+        <span>订单</span>
+        <RecordDot />
+        <span className="min-w-0 wrap-anywhere">{resolvedSiteName}</span>
+        <RecordDot />
+        <span>{preciseDateTime(order.created_at)}</span>
+      </>
+    ),
+    status: (
+      <>
+        <StatusPill spec={history.primaryStatus} size={compact ? "xs" : "sm"} pulse={isLivePending} />
+        {order.refund_mark.marked && (
+          <Badge variant="outline" className={compact ? "h-5 text-xs" : undefined}>已退</Badge>
+        )}
+        {order.refund.status !== "NONE" && (
+          <StatusPill spec={REFUND_STATUS_META[order.refund.status]} size="xs" />
+        )}
+      </>
+    ),
+    description: (
+      <div className="flex min-w-0 flex-col items-start gap-1 pt-0.5 text-sm text-muted-foreground sm:flex-row sm:flex-wrap sm:items-center sm:gap-2">
+        <span className="min-w-0 font-medium text-foreground/90 wrap-break-word">
+          {order.product_name}
+        </span>
+        <span
+          aria-hidden="true"
+          className="hidden size-0.5 shrink-0 rounded-full bg-muted-foreground/55 sm:inline-block"
+        />
+        <CopyText subtle wrap value={order.merchant_order_no} label="商户单号" className="[&>span]:text-balance" />
+      </div>
+    ),
+  };
+
   return (
     <>
-      {mode === "page" ? (
-        <div className="flex flex-col gap-6">
-          <header className="flex flex-col gap-3 border-b border-border/75 pb-5">
-            {backTo && <MobileBackLink to={backTo} label="返回订单" />}
-            <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
-              <div className="flex min-w-0 flex-col gap-1.5">
-                <p className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground tabular-nums">
-                  <span>订单</span>
-                  <span
-                    aria-hidden="true"
-                    className="inline-block size-0.5 shrink-0 rounded-full bg-muted-foreground/55"
-                  />
-                  <span className="min-w-0 wrap-anywhere">{resolvedSiteName}</span>
-                  <span
-                    aria-hidden="true"
-                    className="inline-block size-0.5 shrink-0 rounded-full bg-muted-foreground/55"
-                  />
-                  <span>{preciseDateTime(order.created_at)}</span>
-                </p>
-                <div className="flex flex-wrap items-center gap-2.5">
-                  <h1 className="text-3xl leading-none font-semibold tracking-[-0.03em] text-foreground tabular-nums md:text-[34px]">
-                    {headline}
-                  </h1>
-                  <StatusPill spec={primaryStatus} pulse={isLivePending} />
-                  {order.refund_mark.marked && <Badge variant="outline">已退</Badge>}
-                  {order.refund.status !== "NONE" && (
-                    <StatusPill spec={REFUND_STATUS_META[order.refund.status]} size="xs" />
-                  )}
-                </div>
-                <div className="flex min-w-0 flex-col items-start gap-1 pt-0.5 text-sm text-muted-foreground sm:flex-row sm:flex-wrap sm:items-center sm:gap-2">
-                  <span className="min-w-0 font-medium text-foreground/90 wrap-break-word">
-                    {order.product_name}
-                  </span>
-                  <span
-                    aria-hidden="true"
-                    className="hidden size-0.5 shrink-0 rounded-full bg-muted-foreground/55 sm:inline-block"
-                  />
-                  <CopyText subtle value={order.merchant_order_no} label="商户单号" />
-                </div>
-              </div>
-              {actionControls}
-            </div>
-          </header>
-
-          <div className="grid grid-cols-1 gap-6 xl:grid-cols-[minmax(0,1fr)_336px] xl:gap-8">
-            <div className="flex min-w-0 flex-col gap-6">
-              {disputeBanner}
-              {matchSection}
-              {notificationsSection}
-              {timelineSection}
-            </div>
-            <aside className="order-first flex min-w-0 flex-col gap-4 self-start xl:sticky xl:top-[calc(var(--header-height)+1rem)] xl:order-none">
-              {inspectorCard}
-            </aside>
-          </div>
-        </div>
-      ) : (
-        <div className="flex flex-col gap-5">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/75 pb-4">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-2xl font-semibold tracking-[-0.03em] text-foreground tabular-nums">
-                {headline}
-              </span>
-              <StatusPill spec={primaryStatus} size="xs" pulse={isLivePending} />
-              {order.refund_mark.marked && (
-                <Badge variant="outline" className="h-5 text-xs">
-                  已退
-                </Badge>
-              )}
-              {order.refund.status !== "NONE" && (
-                <StatusPill spec={REFUND_STATUS_META[order.refund.status]} size="xs" />
-              )}
-            </div>
-            {actionControls}
-          </div>
-          {disputeBanner}
-          {inspectorCard}
-          {matchSection}
-          {notificationsSection}
-          {timelineSection}
-        </div>
-      )}
+      <RecordLayout
+        view={view}
+        heading={heading}
+        actions={actionControls}
+        alerts={disputeBanner}
+        summary={inspectorCard}
+      >
+        {matchSection}
+        {notificationsSection}
+        {history.timelineSection}
+      </RecordLayout>
 
       <ConfirmDialog
-        open={closeOpen && !staleOrder}
-        onOpenChange={setCloseOpen}
+        open={dialog?.kind === "close" && !staleOrder}
+        onOpenChange={dismiss}
         title="关闭收银台"
         description={`关闭订单 ${order.merchant_order_no} 的收银台后，买家将看不到付款码。若已转账，请到「待处理」核对收款。`}
         confirmLabel="确认关闭"
         destructive
-        pending={closing}
+        pending={pending.includes("close")}
         reasonLabel="关闭原因"
         reasonPlaceholder="例如：买家取消下单"
         onConfirm={handleClose}
@@ -1295,7 +1017,7 @@ export function OrderDetailView({
 
       <ConfirmDialog
         open={!!reverseTarget && !staleOrder}
-        onOpenChange={(open) => !open && setReverseMatchId(null)}
+        onOpenChange={dismiss}
         title="撤销收款关联"
         description="订单将转为「有争议」，流水解除关联。原收款通知不能再重试或补发。"
         summary={reverseTarget && (
@@ -1306,43 +1028,16 @@ export function OrderDetailView({
         )}
         confirmLabel="确认撤销"
         destructive
-        pending={reversing}
+        pending={pending.includes("reverse")}
         reasonLabel="撤销原因"
         reasonRequired
         reasonPlaceholder="例如：误关联至其他买家同额转账"
         onConfirm={handleReverse}
       />
 
-      <ConfirmDialog
-        open={canConfirmRedelivery}
-        onOpenChange={(open) => !open && setRedeliverId(null)}
-        title="补发回调通知"
-        description="将向业务网站再次发送这条通知。请先确认商户不会重复发货或充值。"
-        summary={redeliveryTarget && (
-          <>
-            <span>{resolvedSiteName} · {webhookEventLabel(redeliveryTarget.event.event_type)}</span>
-            <span className="font-mono text-xs">{order.merchant_order_no}</span>
-            <span className="text-xs text-muted-foreground">
-              目标域名{" "}
-              <span className="font-mono text-foreground">
-                {redeliveryTarget.target.allowed_origin?.trim() ||
-                  safeUrlOrigin(redeliveryTarget.target.target_url) ||
-                  "—"}
-              </span>
-            </span>
-          </>
-        )}
-        confirmLabel="确认补发"
-        pending={redelivering}
-        reasonLabel="补发原因"
-        reasonRequired
-        reasonPlaceholder="例如：业务站短暂故障已恢复"
-        onConfirm={handleRedeliver}
-      />
-
       <Dialog
         open={refundTarget !== null && refundTarget.orderId === order.order_id && !staleOrder}
-        onOpenChange={(open) => { if (!open && !refundSaving) setRefundTarget(null); }}
+        onOpenChange={open => !refundSaving && dismiss(open)}
       >
         <DialogContent className="sm:max-w-md">
           <DialogHeader className="min-w-0 pr-8">
@@ -1351,93 +1046,126 @@ export function OrderDetailView({
               仅记录已在线下完成的退款，{systemName} 不会发起退款或转账。请在支付宝退回资金后再登记。
             </DialogDescription>
           </DialogHeader>
-          <form
-            className="flex flex-col gap-4"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void handleSaveRefundMark();
-            }}
-          >
-            {refundTarget && (
-              <div className="flex min-w-0 flex-col gap-1 text-sm">
-                <span>
-                  {refundTarget.match.status === "REVERSED" ? "最近一次已撤销的收款" : "本次收款"}
-                  {" · "}{money(refundTarget.match.ledger_entry.amount_cents)}
-                </span>
-                <span className="text-muted-foreground">{preciseDateTime(refundTarget.match.ledger_entry.occurred_at)}</span>
-                <span className="break-all text-muted-foreground">流水号 {refundTarget.match.ledger_entry.external_event_id}</span>
-              </div>
-            )}
-            {refundChanged && (
-              <p role="alert" className="text-sm text-destructive">
-                订单、收款关联或退款标记已变化，请关闭窗口并重新核对。
-              </p>
-            )}
-            <Field
-              orientation="horizontal"
-              className="justify-between rounded-lg border border-border/80 bg-muted/35 p-3"
-            >
-              <FieldLabel htmlFor="refund-mark-switch" className="font-medium">
-                标记为已退款
-              </FieldLabel>
-              <Switch
-                id="refund-mark-switch"
-                checked={refundMarked}
-                onCheckedChange={(v) => setRefundMarked(Boolean(v))}
-                disabled={refundSaving}
-              />
-            </Field>
-            <Field>
-              <FieldLabel htmlFor="refund-mark-note">备注（可选）</FieldLabel>
-              <Textarea
-                id="refund-mark-note"
-                rows={3}
-                maxLength={500}
-                value={refundNote}
-                onChange={(e) => setRefundNote(e.target.value)}
-                placeholder="填写支付宝退款单号或说明…"
-                disabled={refundSaving}
-              />
-            </Field>
-            <DialogFooter>
-              <Button
-                type="button"
-                variant="outline"
-                disabled={refundSaving}
-                onClick={() => setRefundTarget(null)}
-              >
-                取消
-              </Button>
-              <Button
-                type="submit"
-                disabled={
-                  refundSaving ||
-                  refundChanged ||
-                  (refundMarked === order.refund_mark.marked &&
-                    refundNote.trim() === (order.refund_mark.note ?? "").trim())
-                }
-              >
-                <ButtonBusyContent pending={refundSaving}>保存标记</ButtonBusyContent>
-              </Button>
-            </DialogFooter>
-          </form>
+          <RefundMarkForm
+            target={refundTarget}
+            current={order.refund_mark}
+            changed={refundChanged}
+            saving={refundSaving}
+            onCancel={() => dismiss(false)}
+            onSave={handleSaveRefundMark}
+          />
         </DialogContent>
       </Dialog>
 
       <ManualSettlementDialog
         open={manualOrder?.order_id === orderId && !staleOrder}
-        onOpenChange={(open) => !open && setManualOrder(null)}
+        onOpenChange={dismiss}
         siteId={siteId}
         source={{ order: manualOrder ?? order }}
       />
 
       <JsonDialog
-        open={jsonOpen}
-        onOpenChange={setJsonOpen}
+        open={dialog?.kind === "json"}
+        onOpenChange={dismiss}
         title="订单原始数据"
         description={order.merchant_order_no}
         value={order}
       />
     </>
+  );
+}
+
+function RefundMarkForm({ target, current, changed, saving, onCancel, onSave }: {
+  target: Extract<OrderDialog, { kind: "refund" }> | null;
+  current: AdminOrderDetail["refund_mark"];
+  changed: boolean;
+  saving: boolean;
+  onCancel: () => void;
+  onSave: (marked: boolean, note: string) => void;
+}) {
+  // A new opening owns a new snapshot, including during an unfinished exit animation.
+  const initial = () => ({ target, marked: true, note: "", ...target?.draft.current });
+  const [draft, setDraft] = useState(initial);
+  if (target && target !== draft.target) setDraft(initial);
+
+  // A failed refetch unmounts the form. Keep edits with this opening without
+  // rendering the entire order on every keystroke.
+  function edit(marked: boolean, note: string) {
+    if (!target) return;
+    target.draft.current = { marked, note };
+    setDraft({ target, marked, note });
+  }
+
+  return (
+    <form
+      className="flex flex-col gap-4"
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSave(draft.marked, draft.note.trim());
+      }}
+    >
+      {target && (
+        <div className="flex min-w-0 flex-col gap-1 text-sm">
+          <span>
+            {target.match.status === "REVERSED" ? "最近一次已撤销的收款" : "本次收款"}
+            {" · "}{money(target.match.ledger_entry.amount_cents)}
+          </span>
+          <span className="text-muted-foreground">{preciseDateTime(target.match.ledger_entry.occurred_at)}</span>
+          <span className="break-all text-muted-foreground">流水号 {target.match.ledger_entry.external_event_id}</span>
+        </div>
+      )}
+      {changed && (
+        <p role="alert" className="text-sm text-destructive">
+          订单、收款关联或退款标记已变化，请关闭窗口并重新核对。
+        </p>
+      )}
+      <Field
+        orientation="horizontal"
+        className="justify-between rounded-lg border border-border/80 bg-muted/35 p-3"
+      >
+        <FieldLabel htmlFor="refund-mark-switch" className="font-medium">
+          标记为已退款
+        </FieldLabel>
+        <Switch
+          id="refund-mark-switch"
+          checked={draft.marked}
+          onCheckedChange={(v) => edit(Boolean(v), draft.note)}
+          disabled={saving}
+        />
+      </Field>
+      <Field>
+        <FieldLabel htmlFor="refund-mark-note">备注（可选）</FieldLabel>
+        <Textarea
+          id="refund-mark-note"
+          rows={3}
+          maxLength={500}
+          value={draft.note}
+          onChange={(e) => edit(draft.marked, e.target.value)}
+          placeholder="填写支付宝退款单号或说明…"
+          disabled={saving}
+        />
+      </Field>
+      <DialogFooter>
+        <Button
+          type="button"
+          variant="outline"
+          disabled={saving}
+          onClick={onCancel}
+        >
+          取消
+        </Button>
+        <Button
+          type="submit"
+          disabled={
+            saving ||
+            changed ||
+            (draft.marked === current.marked &&
+              draft.note.trim() === (current.note ?? "").trim())
+          }
+        >
+          <ButtonBusyContent pending={saving}>保存标记</ButtonBusyContent>
+        </Button>
+      </DialogFooter>
+    </form>
   );
 }

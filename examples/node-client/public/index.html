@@ -10,7 +10,7 @@
 <body>
   <header class="page-heading"><div><h1>PerPay 商户接入示例</h1><p id="connection">正在连接本机示例服务…</p></div><button id="reload" type="button">重新检查接口</button></header>
   <main>
-    <div class="notice"><strong>扫码付款会实际转账</strong><p>请核对收款方，按收银台显示的金额付款（可能含尾数）。示例不发货、不充值、不退款。</p></div>
+    <div class="notice"><strong>扫码付款会实际转账</strong><p>请核对收款方，按收银台显示的应付金额付款。示例不发货、不充值、不退款。</p></div>
     <p id="notification-hint" class="muted"></p>
     <p id="readiness" role="status"></p>
     <p id="feedback" role="status" aria-live="polite"></p>
@@ -22,7 +22,7 @@
           <textarea name="merchant_order_no" id="merchant-no" required maxlength="64" rows="2" autocomplete="off" spellcheck="false" autocapitalize="none"></textarea>
           <p class="hint">重试时请保留原单号和参数。</p>
           <label>商品名称<input name="product_name" required maxlength="200" value="PerPay 接入演示"></label>
-          <label>金额（0.01–100 元）<input name="amount" required inputmode="decimal" value="0.01" pattern="(0|[1-9][0-9]{0,2})(\.[0-9]{1,2})?"></label>
+          <label>原价（0.01–100 元）<input name="amount" required inputmode="decimal" value="0.02" pattern="(0|[1-9][0-9]{0,2})(\.[0-9]{1,2})?"></label>
           <label><span id="note-label">备注（可选）</span><input name="note" maxlength="500" placeholder="请勿填写敏感信息"></label>
           <label class="check"><input name="confirm_real_payment" type="checkbox" required><span>我了解这会创建真实收款订单。</span></label>
           <button id="create" type="submit" class="primary" disabled>创建订单</button>
@@ -31,7 +31,13 @@
       </section>
       <section aria-labelledby="orders-heading"><div class="section-heading"><h2 id="orders-heading">本机订单记录</h2><span class="muted">最近 30 笔</span></div><p class="hint" id="lookup-hint">每 5 秒刷新本机记录。付款后状态未更新，请手动查单。</p><div id="orders"><p class="empty">暂无订单。</p></div></section>
     </div>
-    <section class="events" aria-labelledby="events-heading"><h2 id="events-heading">已验签通知</h2><p class="hint">回跳和手动查单不计入通知。可在 PerPay 后台「回调通知」核对回执。</p><p id="events-empty" class="muted events-empty">尚未接到通知。</p><ol id="events" hidden></ol></section>
+    <section class="events" aria-labelledby="events-heading">
+      <h2 id="events-heading">收款事件</h2>
+      <p id="sync-hint" class="hint" hidden>首次从可查的历史事件开始，之后从上次进度继续。</p>
+      <button type="button" id="sync" aria-describedby="sync-hint" hidden>补拉事件</button>
+      <p id="events-empty" class="muted events-empty">暂无记录。</p>
+      <ol id="events" hidden></ol>
+    </section>
   </main>
   <footer>仅限本机使用。公网只转发通知和回跳路径，配置见示例目录的 README.md。</footer>
 </body>

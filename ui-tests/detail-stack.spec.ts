@@ -1,5 +1,5 @@
 import type { Page } from "@playwright/test";
-import { expect, login, test, type Manifest } from "./fixtures";
+import { expect, login, showEditableControls, test, type Manifest } from "./fixtures";
 
 async function openPaidOrder(page: Page, manifest: Manifest, singleSite = false) {
   const paid = manifest.details.orderPaid!;
@@ -225,6 +225,145 @@ test("related drawers open to the left, scroll independently and keep older reco
   await expect(top.getByRole("heading", { name: "对应流水" })).toBeVisible();
 });
 
+test("recent orders restore the opening row after a round trip across layouts", async ({ page, manifest }) => {
+  await page.setViewportSize({ width: 1600, height: 900 });
+  await login(page, manifest);
+  await page.goto(manifest.origin + "/admin/");
+  const panel = page.getByRole("tabpanel", { name: "近期订单" });
+  const rows = panel.locator("tbody tr:visible td:first-child button");
+  await rows.nth(1).focus();
+  await page.keyboard.press("Enter");
+  const drawer = page.locator("[data-detail-pane]");
+  await expect(drawer).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator("main [role=tabpanel] li > button:visible").first()).toBeVisible();
+  await page.setViewportSize({ width: 1600, height: 900 });
+  await expect(page.locator("main [role=tabpanel] tbody tr:visible").first()).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(drawer).toHaveCount(0);
+  await expect(rows.nth(1)).toBeFocused();
+});
+
+test("the mobile inbox restores its trigger after resizing with a linked order open", async ({ page, manifest }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await login(page, manifest);
+  await page.goto(manifest.origin + "/admin/work-items?type=NOTIFICATION_FAILURE");
+  const row = page.locator("main button:visible").filter({ has: page.locator(".wrap-anywhere") }).nth(1);
+  await row.focus();
+  await page.keyboard.press("Enter");
+  const panes = page.locator("[data-detail-pane]");
+  await panes.getByText("关联订单", { exact: true }).click();
+  await expect(panes).toHaveCount(2);
+  await page.setViewportSize({ width: 1600, height: 900 });
+  await expect(page.locator("main .work-items-scroll").first()).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(row).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(panes).toHaveCount(1);
+  await page.keyboard.press("Escape");
+  await expect(panes).toHaveCount(0);
+  await expect(row).toBeFocused();
+});
+
+test("the desktop inbox focuses the item reached by stepping in the mobile drawer", async ({ page, manifest }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await login(page, manifest);
+  await page.goto(manifest.origin + "/admin/work-items?type=NOTIFICATION_FAILURE");
+  const rows = page.locator("main [data-detail-trigger]");
+  const second = await rows.nth(1).getAttribute("data-detail-trigger");
+  await rows.first().press("Enter");
+  const drawer = page.locator("[data-detail-pane]");
+  const open = drawer.locator('a[aria-label="在独立页面打开"]');
+  const first = await open.getAttribute("href");
+  await page.keyboard.press("j");
+  await expect(open).not.toHaveAttribute("href", first!);
+  await page.setViewportSize({ width: 1600, height: 900 });
+  await expect(drawer).toHaveCount(0);
+  const current = page.locator('main [data-detail-trigger][aria-current="true"]');
+  await expect(current).toHaveAttribute("data-detail-trigger", second!);
+  await expect(current).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(current).toHaveAttribute("data-detail-trigger", second!);
+});
+
+test("a cold mobile inbox keeps the same notification when widening to the desktop inspector", async ({ page, manifest }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await login(page, manifest);
+  const list = manifest.origin + "/admin/work-items?type=NOTIFICATION_FAILURE";
+  await page.goto(list);
+  const rows = page.locator("main button:visible").filter({ has: page.locator(".wrap-anywhere") });
+  await rows.nth(1).click();
+  const drawer = page.locator("[data-detail-pane]");
+  const open = 'a[aria-label="在独立页面打开"][href^="/admin/notifications/"]';
+  await expect(drawer.locator(open)).toBeVisible();
+  const href = await drawer.locator(open).getAttribute("href");
+
+  await page.setViewportSize({ width: 1600, height: 900 });
+  await expect(drawer).toHaveCount(0);
+  await expect(page.locator("main").locator(open)).toHaveAttribute("href", href!);
+  await expect(page).toHaveURL(list);
+});
+
+test("the inbox sends one request for simultaneous shortcuts and retries the same operation", async ({ page, manifest }) => {
+  await page.setViewportSize({ width: 1600, height: 900 });
+  await login(page, manifest);
+  const url = manifest.origin + "/admin/work-items?type=NOTIFICATION_FAILURE";
+  await showEditableControls(page, url);
+  const operations: string[] = [];
+  await page.route("**/work-items/actions/ignore-selected", async route => {
+    const body = route.request().postDataJSON();
+    operations.push(body.operation_id);
+    await route.fulfill({ status: 409, json: { error: { code: "conflict", message: "模拟冲突" } } });
+  });
+  await page.goto(url);
+  await expect(page.getByRole("button", { name: "关联订单", exact: true })).toBeVisible();
+  await page.getByRole("button", { name: "待处理批量操作" }).click();
+  const menu = page.getByRole("menuitem", { name: /忽略当前筛选/ });
+  await expect(menu).toBeVisible();
+  expect(await page.evaluate(() =>
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "i", cancelable: true })),
+  )).toBe(true);
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  expect(operations).toHaveLength(0);
+
+  await page.evaluate(() => {
+    for (let i = 0; i < 2; i++) window.dispatchEvent(new KeyboardEvent("keydown", { key: "i", cancelable: true }));
+  });
+  await expect(page.getByText("忽略失败", { exact: true })).toBeVisible();
+  expect(operations).toHaveLength(1);
+  expect(operations[0]).toBeTruthy();
+  await page.keyboard.press("i");
+  await expect.poll(() => operations.slice()).toEqual([operations[0], operations[0]]);
+});
+
+test("Escape returns from a related order without clearing the inbox selection", async ({ page, manifest }) => {
+  await page.setViewportSize({ width: 1600, height: 900 });
+  await login(page, manifest);
+  const list = manifest.origin + "/admin/work-items?type=NOTIFICATION_FAILURE";
+  await showEditableControls(page, list);
+  await page.goto(list);
+  const order = page.getByRole("button", { name: "关联订单", exact: true });
+  const selected = page.getByText("已选 1 项", { exact: true }).first();
+  await expect(order).toBeVisible();
+  await page.keyboard.press("x");
+  await expect(selected).toBeVisible();
+  await order.focus();
+  await page.keyboard.press("Enter");
+
+  const pane = page.getByRole("dialog", { name: "订单详情" });
+  await expect(pane).toBeVisible();
+  await expect(pane.locator('[data-slot="skeleton"]')).toHaveCount(0);
+  await page.keyboard.press("x");
+  await expect(selected).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(pane).toHaveCount(0);
+  await expect(order).toBeFocused();
+  await expect(selected).toBeVisible();
+  await page.keyboard.press("x");
+  await expect(selected).toBeHidden();
+});
+
 test("returning to a notification in the desktop inbox closes its linked order", async ({ page, manifest }) => {
   await page.setViewportSize({ width: 1920, height: 900 });
   await login(page, manifest);
@@ -241,6 +380,15 @@ test("returning to a notification in the desktop inbox closes its linked order",
   await back.click();
   await expect(drawers).toHaveCount(0);
   await expect(notification).toHaveAttribute("href", href!);
+  await expect(page).toHaveURL(list);
+
+  await page.getByText("关联订单", { exact: true }).click();
+  await expect(back).toHaveAttribute("href", href!);
+  await page.setViewportSize({ width: 390, height: 840 });
+  await expect(notification).toHaveCount(0);
+  await expect(back).toHaveAttribute("href", href!);
+  await back.click();
+  await expect(drawers).toHaveCount(0);
   await expect(page).toHaveURL(list);
 });
 
@@ -293,7 +441,7 @@ test("latest notification generation filters precede pagination and stay site sc
   }
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(manifest.origin + "/admin" + site + "/notifications?status=DEAD_LETTER");
-  await expect(page.getByRole("button", { name: /^切换网站，当前为/ })).toBeVisible();
+  await expect(page.locator('[data-slot="site-header"] [aria-current="page"]')).toHaveText("回调通知");
   await page.getByRole("button", { name: "仅看最新批次" }).click();
   await expect(page).toHaveURL(/latest=1/);
   await expect(page.getByText("旧批次", { exact: true }).first()).toBeHidden();

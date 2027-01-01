@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Page } from "@playwright/test";
 import { audit } from "./audit";
-import { expect, login, record, test } from "./fixtures";
+import { expect, login, record, showEditableControls, test } from "./fixtures";
 
 const CAPTURE_DIR = process.env.PERPAY_CAPTURE_DIR;
 
@@ -419,6 +419,39 @@ test.describe("admin core flows & visual verification", () => {
     expect(errors).toEqual([]);
   });
 
+  test("navigation follows the CSS breakpoint and discards only mobile drawers on resize", async ({ page, manifest }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await login(page, manifest);
+    const sidebar = page.locator('[data-slot="sidebar"]');
+    const trigger = page.locator('[data-sidebar="trigger"]');
+    const drawer = page.locator('[data-slot="sheet-content"]');
+    const more = page.getByRole("button", { name: "更多页面与操作" });
+
+    await trigger.click();
+    await expect(sidebar).toHaveAttribute("data-state", "collapsed");
+
+    // Media query rem units use the browser default, not an inline root font size.
+    const browser = await page.context().newCDPSession(page);
+    await browser.send("Page.setFontSizes", { fontSizes: { standard: 32 } });
+    await expect(more).toBeVisible();
+    await trigger.press("Enter");
+    await expect(drawer).toHaveAccessibleName("导航菜单");
+    await browser.send("Page.setFontSizes", { fontSizes: { standard: 16 } });
+    await expect(sidebar).toHaveAttribute("data-state", "collapsed");
+    await expect(drawer).toHaveCount(0);
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(more).toBeVisible();
+    await expect(drawer).toHaveCount(0);
+    await more.click();
+    await expect(drawer).toBeVisible();
+    await page.setViewportSize({ width: 1024, height: 844 });
+    await expect(sidebar).toHaveAttribute("data-state", "collapsed");
+    await expect(drawer).toHaveCount(0);
+    await trigger.click();
+    await expect(sidebar).toHaveAttribute("data-state", "expanded");
+  });
+
   test("narrow 360px mobile layout keeps overview, settings tabs, core pages and checkout studio overflow-free", async ({
     page,
     manifest,
@@ -461,21 +494,20 @@ test.describe("admin core flows & visual verification", () => {
 
     // 2. Settings 4-tab bar fits inside 360px with zero clipped tabs
     await page.goto(`${manifest.origin}/admin/settings/display`);
+    const settingsTabs = page.getByRole("main").getByRole("tab");
+    await expect(settingsTabs).toHaveCount(4);
     await waitPageReady(page);
-    const settingsTabs = await page.evaluate(() => {
-      const tabs = [...document.querySelectorAll('main [role="tab"]')];
+    const settingsLayout = await settingsTabs.evaluateAll((tabs) => {
       return {
         overflow: document.documentElement.scrollWidth - window.innerWidth,
-        count: tabs.length,
         outOfView: tabs.filter((el) => {
           const r = el.getBoundingClientRect();
           return r.right > window.innerWidth + 1 || el.scrollWidth > el.clientWidth + 2;
         }).length,
       };
     });
-    expect(settingsTabs.overflow).toBeLessThanOrEqual(1);
-    expect(settingsTabs.count).toBe(4);
-    expect(settingsTabs.outOfView).toBe(0);
+    expect(settingsLayout.overflow).toBeLessThanOrEqual(1);
+    expect(settingsLayout.outOfView).toBe(0);
 
     // 3. Checkout Studio: 6-col rail fits inside 360px, toggles to preview, and Desktop preview fits 360px
     const siteSettingsRoute = manifest.routes.find((r) => /^\/sites\/[^/]+\/settings$/.test(r));
@@ -495,6 +527,15 @@ test.describe("admin core flows & visual verification", () => {
     expect(studioEditor.tabCount).toBe(6);
     expect(studioEditor.outOfView).toBe(0);
 
+    await page.getByRole("tab", { name: "风格", exact: true }).click();
+    const color = page.getByRole("textbox", { name: "自定义品牌主色十六进制色值" });
+    await expect(color).toHaveCSS("font-size", "16px");
+    await expect(color).toHaveCSS("height", "28px");
+    await page.getByRole("tab", { name: "内容", exact: true }).click();
+    const notice = page.getByRole("textbox", { name: "顶部公告提醒文案" });
+    await expect(notice).toHaveCSS("font-size", "16px");
+    await expect(notice).toHaveCSS("height", "64px");
+
     await page.getByRole("button", { name: "预览", exact: true }).first().click();
     await page.getByRole("button", { name: "桌面预览" }).click();
     await page.waitForTimeout(200);
@@ -513,6 +554,97 @@ test.describe("admin core flows & visual verification", () => {
 
     expect(errors).toEqual([]);
   });
+});
+
+test("the Client ID draft stays visible until the dialog closes and resets on reopen", async ({ page, manifest }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await login(page, manifest);
+  const path = manifest.extendedRoutes.find(path => path.endsWith("/settings/integration"))!;
+  const url = manifest.origin + "/admin" + path;
+  await showEditableControls(page, url);
+  await page.goto(url);
+  const edit = page.getByRole("button", { name: "修改 Client ID", exact: true });
+  await edit.click();
+  const field = page.getByLabel("新的公开 Client ID");
+  const initial = await field.inputValue();
+  for (const value of ["different-client-id", "a"]) {
+    const invalid = value === "a";
+    await field.fill(value);
+    if (invalid) {
+      await field.press("Enter");
+      await expect(field).toHaveAttribute("aria-invalid", "true");
+    }
+    const duringExit = await page.getByRole("dialog").getByRole("button", { name: "取消" }).evaluate(cancel => {
+      if (!(cancel instanceof HTMLButtonElement)) throw new Error("missing cancel button");
+      const dialog = cancel.closest('[role="dialog"]')!;
+      return new Promise(resolve => {
+        const observer = new MutationObserver(() => {
+          observer.disconnect();
+          const input = dialog.querySelector<HTMLTextAreaElement>("#rename-cid");
+          resolve({
+            value: input?.value,
+            invalid: input?.getAttribute("aria-invalid") === "true",
+            error: dialog.textContent?.includes("须为 3–64 位"),
+          });
+        });
+        observer.observe(dialog, { attributeFilter: ["data-ending-style"] });
+        cancel.click();
+      });
+    });
+    expect(duringExit).toEqual({ value, invalid, error: invalid });
+    await expect(field).toHaveCount(0);
+    await edit.click();
+    await expect(field).toHaveValue(initial);
+    await expect(field).not.toHaveAttribute("aria-invalid", "true");
+  }
+});
+
+test("a new site keeps edits made only to its order policy until they are reverted", async ({ page, manifest }) => {
+  await login(page, manifest);
+  const url = manifest.origin + "/admin/sites/new";
+  await showEditableControls(page, url);
+  await page.goto(url);
+  const form = page.locator("main form");
+  await form.getByRole("button", { name: "自定义设置" }).click();
+  const ttl = form.locator("#op-ttl");
+  const initial = await ttl.inputValue();
+  const changed = initial === "17" ? "16" : "17";
+  await ttl.fill(changed);
+  const cancel = form.getByText("取消", { exact: true });
+  await cancel.click();
+  const dialog = page.getByRole("alertdialog", { name: "放弃未保存的更改？" });
+  await expect(dialog).toBeVisible();
+  await dialog.getByRole("button", { name: "留在当前页" }).click();
+  await expect(ttl).toHaveValue(changed);
+  await ttl.fill(initial);
+  await cancel.click();
+  await expect(page).toHaveURL(manifest.origin + "/admin/sites");
+});
+
+test("a settings conflict keeps the edited draft until the administrator discards it", async ({ page, manifest }) => {
+  await login(page, manifest);
+  const url = manifest.origin + "/admin/settings/display";
+  await showEditableControls(page, url);
+  await page.route(manifest.origin + "/api/admin/v1/settings/display", route => route.fulfill({
+    status: 409,
+    json: { error: { code: "settings_revision_conflict", message: "设置已更新", request_id: "conflict" } },
+  }));
+  await page.goto(url);
+  const name = page.locator("#ds-sysname");
+  const bar = page.getByRole("region", { name: "未保存更改操作栏" });
+  const original = await name.inputValue();
+  await expect(bar).toBeHidden();
+  await name.fill("待保存的实例名称");
+  await bar.getByRole("button", { name: /保存更改/ }).click();
+  await expect(page.getByText("保存失败", { exact: true }).first()).toBeVisible();
+  await expect(name).toHaveValue("待保存的实例名称");
+  await page.getByRole("tab", { name: "安全与访问" }).click();
+  const dialog = page.getByRole("alertdialog", { name: "放弃未保存的更改？" });
+  await dialog.getByRole("button", { name: "取消" }).click();
+  await expect(name).toHaveValue("待保存的实例名称");
+  await bar.getByRole("button", { name: "放弃" }).click();
+  await expect(bar).toBeHidden();
+  await expect(name).toHaveValue(original);
 });
 
 test("defaults and site checkout editors fill the viewport and return to their source", async ({ page, manifest }) => {
@@ -572,19 +704,23 @@ test("defaults and site checkout editors fill the viewport and return to their s
 test.describe("touch header sizing", () => {
   test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
 
-  test("site name and title fit the header and studio actions use their own sizes", async ({ page, manifest }) => {
+  test("mobile header keeps one title and the sidebar still switches sites", async ({ page, manifest }) => {
     await login(page, manifest);
     const site = manifest.routes.find((path) => /^\/sites\/[^/]+\/settings$/.test(path))!;
     await page.goto(manifest.origin + "/admin" + site);
     const header = page.locator('[data-slot="site-header"]');
-    const scope = header.getByRole("button", { name: /^切换网站，当前为/ });
     const title = header.locator('[aria-current="page"]');
-    await expect(scope).toBeVisible();
+    await expect(header.getByRole("button", { name: /^切换网站，当前为/ })).toHaveCount(0);
     await expect(title).toBeVisible();
     const bounds = (await header.boundingBox())!;
     const label = (await title.boundingBox())!;
-    expect((await scope.boundingBox())!.y).toBeGreaterThanOrEqual(bounds.y);
+    expect(label.y).toBeGreaterThanOrEqual(bounds.y);
     expect(label.y + label.height).toBeLessThanOrEqual(bounds.y + bounds.height);
+    await header.locator('[data-slot="sidebar-trigger"]').click();
+    const switcher = page.locator('[aria-description="切换工作区"]:visible');
+    await expect(switcher).toHaveAccessibleName(/单站点/);
+    await switcher.click();
+    await expect(page.getByPlaceholder("搜索业务网站…")).toBeVisible();
 
     await page.goto(manifest.origin + "/admin" + site + "/checkout");
     const tools = page.locator("[data-checkout-studio] header");

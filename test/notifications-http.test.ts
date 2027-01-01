@@ -10,7 +10,7 @@ import type { AppConfig } from "../src/config.ts";
 import { AppDatabase } from "../src/database/database.ts";
 import { createApp } from "../src/http/app.ts";
 import { IdentityService } from "../src/identity/service.ts";
-import type { AccountLogDetail } from "../src/infrastructure/alipay/types.ts";
+import { createdEntry, formatProviderTimestamp, ledgerPage } from "./ledger-page-fixture.ts";
 import type { LedgerEntry } from "../src/ledger/model.ts";
 import { LedgerStore } from "../src/ledger/store.ts";
 import {
@@ -20,27 +20,35 @@ import {
 import type { OrderProjection } from "../src/orders/model.ts";
 import { OrderService } from "../src/orders/service.ts";
 import { ReconciliationStore } from "../src/reconciliation/store.ts";
-import { signApiRequest } from "../src/security/api-signature.ts";
+import { signFixtureRequest } from "./native-requests.ts";
 import type { RuntimeSettingsService, RuntimeSettingsStore } from "../src/settings/index.ts";
-import { createConfiguredHttpServices, HTTP_TEST_ADMIN_PASSWORD } from "./http-fixture.ts";
+import {
+  adminHeaders,
+  createConfiguredHttpServices,
+  login,
+  PUBLIC_ORIGIN,
+  readyPaymentRuntime,
+  responseData,
+  responseErrorCode,
+  type SessionAuth,
+} from "./http-fixture.ts";
 
-const ADMIN_PASSWORD = HTTP_TEST_ADMIN_PASSWORD;
 const API_SECRET = Buffer.alloc(32, 41).toString("base64url");
 const COLLECTION_CODE = "https://qr.alipay.com/fkx-notifications-http";
-const PUBLIC_ORIGIN = "http://localhost:6190";
 const ALLOWED_ORIGIN = "https://hooks.mashiro.dev";
 const ROTATED_ORIGIN = "https://callbacks.mashiro.dev";
 const API_CLIENT_ID = "default";
 const ISOLATED_CLIENT_ID = "isolated-client";
 describe("notification HTTP contract", () => {
-  it("projects notify_url and returns only events owned by the signed API client", async () => {
+  it("omits private callback configuration and returns only events owned by the signed API client", async () => {
     await withNotificationFixture(async (fixture) => {
       const firstOrder = fixture.orders[0];
       assert.ok(firstOrder);
-      assert.equal(firstOrder.httpProjection.notification.notify_url, firstOrder.notifyUrl);
+      assert.equal("notification" in firstOrder.httpProjection, false);
+      assert.equal(JSON.stringify(firstOrder.httpProjection).includes(firstOrder.notifyUrl), false);
 
       const event = firstOrder.event;
-      const eventTarget = `/api/v1/events/${event.eventId}`;
+      const eventTarget = `/api/v2/events/${event.eventId}`;
       const response = await fixture.app.request(eventTarget, {
         headers: apiHeaders("GET", eventTarget, Buffer.alloc(0)),
       });
@@ -50,25 +58,24 @@ describe("notification HTTP contract", () => {
         event_type: string;
         order_id: string;
         order_version: number;
-        payload: { event_id: string; order_id: string; schema: string };
-        payload_fingerprint: string;
-        created_at: string;
+        schema: string;
+        occurred_at_ms: number;
       }>(response);
       assert.equal(eventData.event_id, event.eventId);
       assert.equal(eventData.event_type, "PAYMENT_CONFIRMED");
       assert.equal(eventData.order_id, firstOrder.order.orderId);
-      assert.equal(eventData.payload.event_id, event.eventId);
-      assert.equal(eventData.payload.order_id, firstOrder.order.orderId);
-      assert.equal(eventData.payload.schema, "perpay:outbox-event:v2");
-      assert.equal(eventData.payload_fingerprint, event.payloadFingerprint);
-      assert.equal(eventData.created_at, new Date(event.createdAt).toISOString());
+      assert.equal(eventData.schema, "perpay:event:v2");
+      assert.equal(eventData.occurred_at_ms, event.createdAt);
+      assert.equal("payload" in eventData, false);
+      assert.equal("payload_fingerprint" in eventData, false);
+      assert.equal(JSON.stringify(eventData).includes(firstOrder.notifyUrl), false);
 
       assert.equal(
         fixture.webhooks.eventForApiClient(ISOLATED_CLIENT_ID, fixture.isolatedEvent.eventId)?.eventId,
         fixture.isolatedEvent.eventId,
       );
       for (const hiddenEventId of [fixture.isolatedEvent.eventId, randomUUID()]) {
-        const target = `/api/v1/events/${hiddenEventId}`;
+        const target = `/api/v2/events/${hiddenEventId}`;
         const hidden = await fixture.app.request(target, {
           headers: apiHeaders("GET", target, Buffer.alloc(0)),
         });
@@ -76,7 +83,7 @@ describe("notification HTTP contract", () => {
         assert.equal(await responseErrorCode(hidden), "event_not_found");
       }
 
-      const malformedTarget = "/api/v1/events/not-a-canonical-event";
+      const malformedTarget = "/api/v2/events/not-a-canonical-event";
       const malformed = await fixture.app.request(malformedTarget, {
         headers: apiHeaders("GET", malformedTarget, Buffer.alloc(0)),
       });
@@ -87,7 +94,7 @@ describe("notification HTTP contract", () => {
 
   it("rejects a target that exceeds the limit after URL normalization", async () => {
     await withNotificationFixture(async (fixture) => {
-      const target = "/api/v1/orders";
+      const target = "/api/v2/orders";
       const body = Buffer.from(JSON.stringify({
         idempotency_key: "notifications-http-normalized-url-limit",
         merchant_order_no: "notifications-http-normalized-url-limit",
@@ -440,11 +447,6 @@ describe("notification HTTP contract", () => {
   });
 });
 
-interface SessionAuth {
-  cookie: string;
-  csrfToken: string;
-}
-
 interface FixtureOrder {
   readonly order: OrderProjection;
   readonly notifyUrl: string;
@@ -528,26 +530,7 @@ async function withNotificationFixture(
       },
       startedAt: new Date(0),
       clock: () => orderClock,
-      ledgerHealth: () => ({
-        enabled: true,
-        state: "healthy" as const,
-        inFlight: false,
-        lastAttemptAt: orderClock,
-        lastSuccessAt: orderClock,
-        lastErrorCode: null,
-        consecutiveFailures: 0,
-      }),
-      reconciliationHealth: () => ({
-        enabled: true,
-        state: "healthy" as const,
-        inFlight: false,
-        lastAttemptAt: orderClock,
-        lastSuccessAt: orderClock,
-        lastErrorCode: null,
-        consecutiveFailures: 0,
-        pendingOrders: 0,
-        continuationPending: false,
-      }),
+      ...readyPaymentRuntime(orderClock),
     });
 
     const orders: FixtureOrder[] = [];
@@ -576,7 +559,6 @@ async function withNotificationFixture(
       orders.push({ order, notifyUrl, event, httpProjection });
     }
 
-    assert.equal(webhooks.materialize(10, Date.now()), 2);
     const deliveries: FixtureDelivery[] = [];
     while (true) {
       const claimed = webhooks.claimNext({ clientId: "default", siteRevision: settingsStore.siteStore()!.get("default")!.revision,
@@ -638,7 +620,7 @@ async function createHttpOrder(
   readonly order_id: string;
   readonly notification: { readonly notify_url: string | null };
 }> {
-  const target = "/api/v1/orders";
+  const target = "/api/v2/orders";
   const body = Buffer.from(JSON.stringify({
     idempotency_key: `notifications-http-idempotency-${suffix}`,
     merchant_order_no: `notifications-http-order-${suffix}`,
@@ -713,28 +695,6 @@ function saveWebhookStoreSettings(
   });
 }
 
-async function login(app: ReturnType<typeof createApp>): Promise<SessionAuth> {
-  const response = await app.request("/api/admin/v1/session/login", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      origin: PUBLIC_ORIGIN,
-    },
-    body: JSON.stringify({ password: ADMIN_PASSWORD }),
-  });
-  assert.equal(response.status, 200);
-  const cookies = response.headers.getSetCookie();
-  const sessionCookie = cookies.find((value) => value.startsWith("perpay_session="));
-  const csrfCookie = cookies.find((value) => value.startsWith("perpay_csrf="));
-  assert.ok(sessionCookie);
-  assert.ok(csrfCookie);
-  const body = await responseData<{ csrf_token: string }>(response);
-  return {
-    cookie: [sessionCookie, csrfCookie].map((value) => value.split(";", 1)[0]).join("; "),
-    csrfToken: body.csrf_token,
-  };
-}
-
 async function postAdmin(
   app: ReturnType<typeof createApp>,
   path: string,
@@ -752,22 +712,13 @@ async function postAdmin(
   });
 }
 
-function adminHeaders(auth: SessionAuth): Record<string, string> {
-  return {
-    "content-type": "application/json",
-    cookie: auth.cookie,
-    origin: PUBLIC_ORIGIN,
-    "x-csrf-token": auth.csrfToken,
-  };
-}
-
 function apiHeaders(
   method: string,
   target: string,
   body: Uint8Array,
 ): Record<string, string> {
-  const signed = signApiRequest({
-    secret: Buffer.from(API_SECRET, "base64url"),
+  const signed = signFixtureRequest({
+    secret: API_SECRET,
     method,
     target,
     body,
@@ -776,20 +727,12 @@ function apiHeaders(
     nonce: randomBytes(32).toString("base64url"),
   });
   return {
-    "x-perpay-signature-version": signed.version,
+    "x-perpay-key-id": signed.keyId,
     "x-perpay-client-id": signed.clientId,
     "x-perpay-timestamp": signed.timestamp,
     "x-perpay-nonce": signed.nonce,
     "x-perpay-signature": signed.signature,
   };
-}
-
-async function responseData<T>(response: Response): Promise<T> {
-  return ((await response.json()) as { data: T }).data;
-}
-
-async function responseErrorCode(response: Response): Promise<string> {
-  return ((await response.json()) as { error: { code: string } }).error.code;
 }
 
 function recordLedgerEntry(
@@ -800,59 +743,10 @@ function recordLedgerEntry(
   startedAt: number,
   providerAccountKey: string,
 ): LedgerEntry {
-  const run = store.startIngestRun({
+  const record = ledgerPage(store, {
     providerAccountKey,
     start: formatProviderTimestamp(occurredAt - 60_000),
     end: formatProviderTimestamp(occurredAt + 60 * 60 * 1_000),
-    pageSize: 1,
-    now: startedAt,
-  });
-  const occurredAtText = formatProviderTimestamp(occurredAt);
-  const amount = (amountCents / 100).toFixed(2);
-  const detail: AccountLogDetail = {
-    raw: {
-      account_log_id: externalEventId,
-      amount,
-      direction: "CREDIT",
-      occurred_at: occurredAtText,
-    },
-    accountLogId: externalEventId,
-    occurredAt: occurredAtText,
-    amount,
-    direction: "CREDIT",
-    alipayOrderNo: `platform-${externalEventId}`,
-    merchantOrderNo: null,
-    transMemo: null,
-    otherAccount: null,
-  };
-  const recorded = store.recordPage({
-    ingestRunId: run.ingestRunId,
-    page: {
-      pageNo: 1,
-      pageSize: 1,
-      totalSize: 1,
-      hasMore: false,
-      details: [detail],
-    },
-    evidence: {
-      httpStatus: 200,
-      headers: { "alipay-request-id": `trace-${externalEventId}` },
-      body: JSON.stringify({ external_event_id: externalEventId, amount }),
-      traceId: `trace-${externalEventId}`,
-      signatureVerified: true,
-    },
-    now: startedAt + 1_000,
-  });
-  const normalized = recorded.normalized[0];
-  if (!normalized || normalized.kind !== "created") {
-    throw new Error(`expected a created ledger entry, received ${normalized?.kind ?? "missing"}`);
-  }
-  return normalized.entry;
-}
-
-function formatProviderTimestamp(milliseconds: number): string {
-  const local = new Date(milliseconds + 8 * 60 * 60 * 1_000);
-  const pad = (value: number): string => String(value).padStart(2, "0");
-  return `${local.getUTCFullYear()}-${pad(local.getUTCMonth() + 1)}-${pad(local.getUTCDate())} ` +
-    `${pad(local.getUTCHours())}:${pad(local.getUTCMinutes())}:${pad(local.getUTCSeconds())}`;
+  }, { externalEventId, amountCents, occurredAt, direction: "CREDIT" });
+  return createdEntry(record(startedAt, startedAt + 1_000));
 }

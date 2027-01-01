@@ -178,6 +178,42 @@ function fakeOperations(
 }
 
 describe("local backup state and scheduling", () => {
+  it("leaves the last probe receipt alone if stopped during background verification", async () => {
+    const config = configuration();
+    seedActiveSource(config);
+    const policy = new DatabaseSync(join(config.dataDirectory, "perpay.sqlite3"));
+    policy.exec(`CREATE TABLE runtime_configuration (
+      singleton_key INTEGER PRIMARY KEY, backup_interval_seconds INTEGER, backup_keep_count INTEGER
+    ); INSERT INTO runtime_configuration VALUES (1, 86400, 7)`);
+    policy.close();
+    const fake = fakeOperations(config);
+    await runTrackedCycle(config, fake.operations);
+    const receipt = join(config.backupDirectory, "perpay-backup-probe.json");
+    writeFileSync(receipt, "previous receipt", { mode: 0o600 });
+    const original = fs.createReadStream;
+    let interrupted = false;
+    const timeout = setTimeout(() => process.emit("SIGTERM"), 5_000);
+    try {
+      fs.createReadStream = (path, options) => {
+        if (path === join(config.backupDirectory, backupName) && !interrupted) {
+          interrupted = true;
+          process.emit("SIGTERM");
+        }
+        return original(path, options);
+      };
+      syncBuiltinESMExports();
+      assert.equal(await runBackupCommand(["schedule"], {
+        PERPAY_DATA_DIR: config.dataDirectory, PERPAY_BACKUP_DIR: config.backupDirectory,
+      }, fake.operations), 0);
+      assert.equal(interrupted, true);
+      assert.equal(readFileSync(receipt, "utf8"), "previous receipt");
+    } finally {
+      clearTimeout(timeout);
+      fs.createReadStream = original;
+      syncBuiltinESMExports();
+    }
+  });
+
   for (const change of [
     { name: "shortens", initialSeconds: 86_400, nextSeconds: 3_600, beforeChange: 7_200_000, beforeDue: 0, untilDue: 30_000 },
     { name: "extends", initialSeconds: 3_600, nextSeconds: 86_400, beforeChange: 1_800_000, beforeDue: 1_800_000, untilDue: 82_800_000 },
@@ -467,6 +503,17 @@ describe("local backup state and scheduling", () => {
       "schema_version",
       "instance_id",
     ]);
+  });
+
+  it("releases the backup lock if setting up the cycle timeout fails", async (t) => {
+    const config = configuration();
+    const fake = fakeOperations(config);
+    const timeout = t.mock.method(AbortSignal, "timeout", () => { throw new Error("no timer"); });
+    await assert.rejects(runTrackedCycle(config, fake.operations), /no timer/);
+    timeout.mock.restore();
+    assert.equal(existsSync(backupLockPath(config)), false);
+    assert.deepEqual(fake.calls, []);
+    await runTrackedCycle(config, fake.operations);
   });
 
   it("tracks one verified cycle and reports healthy persisted state", async () => {
@@ -970,7 +1017,7 @@ describe("local backup state and scheduling", () => {
       const config = configuration();
       const path = join(config.dataDirectory, "perpay.sqlite3");
       const backupPath = join(config.backupDirectory, backupName);
-      const legacy = createV1Database(path, { schemaVersion: 51 });
+      const legacy = createV1Database(path, { schemaVersion: 54 });
       let backup: LocalBackup;
       try {
         new RuntimeSettingsStore(legacy.owner, RESTORE_MASTER_KEY).initialize();
@@ -980,7 +1027,7 @@ describe("local backup state and scheduling", () => {
       } finally {
         legacy.owner.close();
       }
-      assert.equal(backup.schemaVersion, 51);
+      assert.equal(backup.schemaVersion, 54);
       assert.ok(backup.schemaVersion >= DATABASE_COMPATIBILITY.minimum);
       assert.ok(backup.schemaVersion < DATABASE_COMPATIBILITY.maximum);
 
@@ -1386,6 +1433,33 @@ describe("local backup lock", () => {
     assert.equal(readBackupLock(config).token, lock.record.token);
   });
 
+  for (const kind of ["backup", "maintenance"] as const) {
+    it(`preserves a replacement ${kind} lock when publishing the original file fails`, (context) => {
+      const config = configuration();
+      const directory = kind === "backup" ? config.backupDirectory : config.dataDirectory;
+      let replacement = "";
+      context.mock.method(fs, "fsyncSync", () => {
+        if (!replacement) {
+          replacement = join(directory, readdirSync(directory)[0]!);
+          fs.renameSync(replacement, join(directory, "interrupted"));
+          writeFileSync(replacement, "other owner", { mode: 0o600 });
+        }
+        throw new Error("failed lock sync");
+      });
+      syncBuiltinESMExports();
+      try {
+        assert.throws(() => {
+          if (kind === "backup") acquireBackupLock(config, "backup", Date.now());
+          else acquireDatabaseMaintenanceLock(join(directory, "db"), "restore", Date.now());
+        }, /failed lock sync/u);
+        assert.equal(readFileSync(replacement, "utf8"), "other owner");
+      } finally {
+        context.mock.restoreAll();
+        syncBuiltinESMExports();
+      }
+    });
+  }
+
   it("does not remove a live one-link creation artifact before publication", () => {
     const config = configuration();
     const originalFsyncSync = fs.fsyncSync;
@@ -1491,6 +1565,73 @@ describe("local backup lock", () => {
     assert.equal(cleared.token, first.record.token);
     const second = acquireBackupLock(config, "second", staleNow);
     second.release();
+  });
+
+  it("requires the exact token even if a readable backup lock has an old file timestamp", () => {
+    const config = configuration();
+    const now = Date.parse("2026-08-17T00:00:00Z");
+    const lock = acquireBackupLock(config, "backup", now);
+    const old = (now - BACKUP_LOCK_STALE_MILLISECONDS - 5_000) / 1_000;
+    utimesSync(lock.path, old, old);
+    for (const when of [now, now + BACKUP_LOCK_STALE_MILLISECONDS + 1]) {
+      assert.throws(() => clearStaleBackupLock(config, {
+        confirmNoBackupProcess: true,
+        forceUnreadableLock: true,
+        now: when,
+      }), /readable.*exact token/u);
+      assert.deepEqual(readBackupLock(config), lock.record);
+    }
+    lock.release();
+  });
+
+  it("retains a lock refreshed under the same token during reclamation", context => {
+    const config = configuration();
+    const lock = acquireBackupLock(config, "backup", Date.now());
+    const now = Date.now() + BACKUP_LOCK_STALE_MILLISECONDS + 5_000;
+    const fresh = { ...lock.record, createdAt: new Date(now).toISOString() };
+    const originalLink = fs.linkSync;
+    context.mock.method(fs, "linkSync", (path: string, link: string) => {
+      originalLink(path, link);
+      if (path === lock.path) writeFileSync(path, JSON.stringify(fresh));
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.throws(() => clearStaleBackupLock(config, {
+        confirmNoBackupProcess: true, expectedToken: lock.record.token, now,
+      }), /changed/u);
+      assert.equal(lstatSync(lock.path).nlink, 1);
+      assert.throws(() => lock.release(), /changed/u);
+      assert.deepEqual(readBackupLock(config), fresh);
+    } finally {
+      context.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it("retains the public lock if an unreadable record is repaired during reclamation", (context) => {
+    const config = configuration();
+    const lock = acquireBackupLock(config, "backup", Date.now());
+    const originalLink = fs.linkSync;
+    const now = Date.now() + BACKUP_LOCK_STALE_MILLISECONDS + 5_000;
+    writeFileSync(lock.path, "{");
+    context.mock.method(fs, "linkSync", (path: string, link: string) => {
+      originalLink(path, link);
+      if (path === lock.path) writeFileSync(path, JSON.stringify(lock.record));
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.throws(() => clearStaleBackupLock(config, {
+        confirmNoBackupProcess: true,
+        forceUnreadableLock: true,
+        now,
+      }), /readable.*exact token|changed/u);
+      assert.equal(lstatSync(lock.path).nlink, 1);
+      assert.deepEqual(readBackupLock(config), lock.record);
+    } finally {
+      context.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    lock.release();
   });
 
   it("requires force and the seven-hour interval for an unreadable lock", () => {

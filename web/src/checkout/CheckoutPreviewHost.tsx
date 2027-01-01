@@ -1,13 +1,14 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
 import { buildCheckoutCustomThemeCss } from "../../../src/shared/checkout-theme-color";
 import { renderQrCodeSvg } from "../../../src/shared/qr-svg";
-import type { CheckoutInitial, CheckoutViewOrder } from "../../../src/shared/checkout-view";
+import { DEFAULT_SYSTEM_NAME } from "../../../src/shared/branding";
 import { CheckoutApp } from "./CheckoutApp";
 import {
+  buildStudioPreview,
   CHECKOUT_STUDIO_SAMPLE_ORDERS,
   type CheckoutStudioParentToIframeMessage,
   type CheckoutStudioPreviewPayload,
-  type CheckoutStudioTarget,
+  type CheckoutStudioIframeToParentMessage,
 } from "./studio-preview-protocol";
 
 const PREVIEW_QR_PAYLOAD = "https://qr.alipay.com/perpay-checkout-studio-preview";
@@ -26,57 +27,49 @@ function base64ToPngBlobUrl(base64: string | null): string | null {
   }
 }
 
-function buildPreviewOrder(payload: CheckoutStudioPreviewPayload, now: number): CheckoutViewOrder {
-  const { sample, orderState, display } = payload;
-  const isUnpaid = orderState === "UNPAID";
-  const isConfirmed = orderState === "CONFIRMED";
-  const isDisputed = orderState === "DISPUTED";
-  const isClosed = orderState === "CLOSED";
-  const isExpired = orderState === "EXPIRED";
+// Give in-flight image decodes 600ms after replacement. On unmount all pending
+// URLs, including the last one retired by the layout cleanup, can go at once.
+function usePreviewUrl(create: () => string | null) {
+  const [url, setUrl] = useState<string | null>(null);
+  const [retired] = useState(() => new Map<string, number>());
 
-  return {
-    display,
-    merchant_order_no: sample.merchantOrderNo,
-    requested_amount_cents: sample.requestedAmountCents,
-    currency: "CNY",
-    product_name: sample.productName,
-    return_url: sample.hasReturnUrl ? "https://merchant.example/return" : null,
-    payment_instructions: isUnpaid
-      ? {
-          payable_amount_cents: sample.payableAmountCents,
-          currency: "CNY",
-        }
-      : null,
-    checkout: {
-      status: isClosed ? "CLOSED" : isExpired ? "EXPIRED" : "OPEN",
-      expires_at: new Date(now + (isExpired ? -60_000 : 298_000)).toISOString(),
-      closed_at: isClosed ? new Date(now - 30_000).toISOString() : null,
-    },
-    payment: {
-      status: isConfirmed ? "CONFIRMED" : isDisputed ? "DISPUTED" : "UNPAID",
-      basis: isConfirmed ? "INFERRED" : "NONE",
-      received_amount_cents: isConfirmed || isDisputed ? sample.payableAmountCents : null,
-    },
-    refund: { status: "NONE" },
-  };
+  useLayoutEffect(() => {
+    const next = create();
+    setUrl(next);
+    if (!next) return;
+    return () => {
+      retired.set(next, window.setTimeout(() => {
+        retired.delete(next);
+        URL.revokeObjectURL(next);
+      }, 600));
+    };
+  }, [create, retired]);
+
+  useEffect(() => () => {
+    for (const [url, timer] of retired) {
+      window.clearTimeout(timer);
+      URL.revokeObjectURL(url);
+    }
+    retired.clear();
+  }, [retired]);
+
+  return url;
 }
 
 function isEmbeddedPreview(): boolean {
   return typeof window !== "undefined" && window.parent !== window;
 }
 
-function createDefaultPreviewPayload(
-  initial: CheckoutInitial,
-): CheckoutStudioPreviewPayload {
+function createDefaultPreviewPayload(): CheckoutStudioPreviewPayload {
   return {
-    display: initial.checkout?.display ?? {
-      name: initial.systemName ?? "PerPay",
+    display: {
+      name: DEFAULT_SYSTEM_NAME,
       help_url: null,
       show_product_name: true,
     },
     orderState: "UNPAID",
     theme: "light",
-    locale: initial.resolvedLocale ?? "zh-CN",
+    locale: "zh-CN",
     sample: CHECKOUT_STUDIO_SAMPLE_ORDERS[0]!,
     logoPngBase64: null,
     assetUrls: {
@@ -89,10 +82,24 @@ function createDefaultPreviewPayload(
   };
 }
 
-export function CheckoutPreviewHost({ initial }: { readonly initial: CheckoutInitial }) {
-  const baseTime = useRef(initial.serverTime || Date.now());
+function notifyStudio(message: CheckoutStudioIframeToParentMessage) {
+  window.parent.postMessage(message, window.location.origin);
+}
+
+function handleShortcut(event: KeyboardEvent) {
+  if (!(event.metaKey || event.ctrlKey) || event.altKey || event.isComposing) return;
+  const key = event.key.toLowerCase();
+  const shortcut = key === "z" ? (event.shiftKey ? "redo" : "undo")
+    : key === "y" && !event.shiftKey ? "redo"
+    : key === "s" && !event.shiftKey ? "save" : null;
+  if (!shortcut) return;
+  event.preventDefault();
+  notifyStudio({ type: "perpay:studio-shortcut", shortcut });
+}
+
+export function CheckoutPreviewHost({ serverTime }: { readonly serverTime: number }) {
   const [payload, setPayload] = useState<CheckoutStudioPreviewPayload | null>(() =>
-    isEmbeddedPreview() ? null : createDefaultPreviewPayload(initial),
+    isEmbeddedPreview() ? null : createDefaultPreviewPayload(),
   );
 
   useEffect(() => {
@@ -104,11 +111,11 @@ export function CheckoutPreviewHost({ initial }: { readonly initial: CheckoutIni
       if (!data.payload || typeof data.payload !== "object") return;
       setPayload(data.payload);
     };
-    window.addEventListener("message", onMessage);
-    window.parent?.postMessage({ type: "perpay:studio-ready" }, window.location.origin);
-    return () => {
-      window.removeEventListener("message", onMessage);
-    };
+    const events = new AbortController();
+    window.addEventListener("message", onMessage, events);
+    window.addEventListener("keydown", handleShortcut, events);
+    notifyStudio({ type: "perpay:studio-ready" });
+    return () => events.abort();
   }, []);
 
   const hasPayload = payload !== null;
@@ -157,172 +164,22 @@ export function CheckoutPreviewHost({ initial }: { readonly initial: CheckoutIni
     customCss,
   ]);
 
-  // Manage Blob URLs cleanly with deferred replacement revocation to avoid racing in-flight <img> decodes during 60fps drags.
-  const activeBlobUrlsRef = useRef<Set<string>>(new Set());
-  const revokeTimersRef = useRef<Set<number>>(new Set());
+  const logo = payload?.logoPngBase64 ?? null;
+  const logoBlobUrl = usePreviewUrl(useCallback(() => base64ToPngBlobUrl(logo), [logo]));
 
-  useEffect(() => {
-    const active = activeBlobUrlsRef.current;
-    const timers = revokeTimersRef.current;
-    return () => {
-      for (const id of timers) window.clearTimeout(id);
-      timers.clear();
-      for (const url of active) URL.revokeObjectURL(url);
-      active.clear();
-    };
-  }, []);
+  const dotStyle = payload?.display.qr_dot_style ?? "square";
+  const centerBadge = payload?.display.qr_center_badge ?? "none";
+  const fgColor = payload?.display.qr_fg_color ?? null;
+  const qrBlobUrl = usePreviewUrl(useCallback(() => {
+    if (!hasPayload) return null;
+    const svg = renderQrCodeSvg(PREVIEW_QR_PAYLOAD, { dotStyle, centerBadge, fgColor });
+    return URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
+  }, [hasPayload, dotStyle, centerBadge, fgColor]));
 
-  const scheduleRevoke = (url: string | null) => {
-    if (!url) return;
-    const timer = window.setTimeout(() => {
-      revokeTimersRef.current.delete(timer);
-      if (activeBlobUrlsRef.current.delete(url)) {
-        URL.revokeObjectURL(url);
-      }
-    }, 600);
-    revokeTimersRef.current.add(timer);
-  };
-
-  const logoPngBase64 = payload?.logoPngBase64 ?? null;
-  const [logoBlobUrl, setLogoBlobUrl] = useState<string | null>(null);
-  useLayoutEffect(() => {
-    if (!hasPayload) return;
-    const next = base64ToPngBlobUrl(logoPngBase64);
-    if (next) activeBlobUrlsRef.current.add(next);
-    setLogoBlobUrl(next);
-    return () => {
-      scheduleRevoke(next);
-    };
-  }, [hasPayload, logoPngBase64]);
-
-  const qrDotStyle = payload?.display.qr_dot_style ?? "square";
-  const qrCenterBadge = payload?.display.qr_center_badge ?? "none";
-  const qrFgColor = payload?.display.qr_fg_color ?? null;
-  const [qrBlobUrl, setQrBlobUrl] = useState<string>("");
-  useLayoutEffect(() => {
-    if (!hasPayload) return;
-    const svg = renderQrCodeSvg(PREVIEW_QR_PAYLOAD, {
-      dotStyle: qrDotStyle,
-      centerBadge: qrCenterBadge,
-      fgColor: qrFgColor,
-    });
-    const next = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
-    activeBlobUrlsRef.current.add(next);
-    setQrBlobUrl(next);
-    return () => {
-      scheduleRevoke(next);
-    };
-  }, [hasPayload, qrDotStyle, qrCenterBadge, qrFgColor]);
-
-  const liveInitial = useMemo<CheckoutInitial | null>(() => {
-    if (!payload) return null;
-    const now = baseTime.current;
-    return {
-      ...initial,
-      previewMode: true,
-      resolvedLocale: payload.locale,
-      systemName: payload.display.name,
-      helpUrl: payload.display.help_url,
-      showProductName: payload.display.show_product_name,
-      serverTime: now,
-      apiUrl: "",
-      qrUrl: qrBlobUrl,
-      qrAvailable: payload.orderState === "UNPAID" && Boolean(qrBlobUrl),
-      alipayLaunchAvailable: payload.orderState === "UNPAID",
-      initialError: null,
-      previewAssetUrls: {
-        logo: logoBlobUrl,
-        banner: payload.assetUrls.banner,
-        background: payload.assetUrls.background,
-        support_qr: payload.assetUrls.support_qr,
-      },
-      checkout: buildPreviewOrder(payload, now),
-    };
-  }, [initial, payload, qrBlobUrl, logoBlobUrl]);
-
-  const interactiveRef = useRef(payload?.interactiveHotspots ?? true);
-  interactiveRef.current = payload?.interactiveHotspots ?? true;
-
-  // Document-level capture listeners guarantee click/double-click hotspot selection works
-  // reliably across nested buttons, disabled preview controls, and scaled iframes.
-  useEffect(() => {
-    const resolveTarget = (event: Event): CheckoutStudioTarget | null => {
-      if (!interactiveRef.current) return null;
-      const el = event.target instanceof Element ? event.target : null;
-      const hit = el?.closest?.("[data-studio-target]") as HTMLElement | null;
-      const target = hit?.dataset.studioTarget as CheckoutStudioTarget | undefined;
-      return target ?? null;
-    };
-
-    const onDocClick = (event: MouseEvent) => {
-      const target = resolveTarget(event);
-      if (!target) return;
-      event.preventDefault();
-      event.stopPropagation();
-      window.parent?.postMessage(
-        { type: "perpay:studio-select", target },
-        window.location.origin,
-      );
-    };
-
-    const onDocDblClick = (event: MouseEvent) => {
-      const target = resolveTarget(event);
-      if (!target) return;
-      event.preventDefault();
-      event.stopPropagation();
-      window.parent?.postMessage(
-        { type: "perpay:studio-edit", target },
-        window.location.origin,
-      );
-    };
-
-    const onDocKeyDown = (event: KeyboardEvent) => {
-      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.isComposing) return;
-      const key = event.key.toLowerCase();
-      if (key === "z") {
-        event.preventDefault();
-        window.parent?.postMessage(
-          { type: "perpay:studio-shortcut", shortcut: event.shiftKey ? "redo" : "undo" },
-          window.location.origin,
-        );
-      } else if (key === "y" && !event.shiftKey) {
-        event.preventDefault();
-        window.parent?.postMessage(
-          { type: "perpay:studio-shortcut", shortcut: "redo" },
-          window.location.origin,
-        );
-      } else if (key === "s" && !event.shiftKey) {
-        event.preventDefault();
-        window.parent?.postMessage(
-          { type: "perpay:studio-shortcut", shortcut: "save" },
-          window.location.origin,
-        );
-      }
-    };
-
-    document.addEventListener("click", onDocClick, true);
-    document.addEventListener("dblclick", onDocDblClick, true);
-    window.addEventListener("keydown", onDocKeyDown);
-    return () => {
-      document.removeEventListener("click", onDocClick, true);
-      document.removeEventListener("dblclick", onDocDblClick, true);
-      window.removeEventListener("keydown", onDocKeyDown);
-    };
-  }, []);
-
-  const handleStudioSelect = (target: CheckoutStudioTarget) => {
-    window.parent?.postMessage(
-      { type: "perpay:studio-select", target },
-      window.location.origin,
-    );
-  };
-
-  const handleStudioEdit = (target: CheckoutStudioTarget) => {
-    window.parent?.postMessage(
-      { type: "perpay:studio-edit", target },
-      window.location.origin,
-    );
-  };
+  const liveInitial = useMemo(
+    () => payload && buildStudioPreview(payload, serverTime, qrBlobUrl ?? "", logoBlobUrl),
+    [payload, serverTime, qrBlobUrl, logoBlobUrl],
+  );
 
   if (!payload || !liveInitial || (payload.orderState === "UNPAID" && !qrBlobUrl)) {
     return null;
@@ -333,8 +190,8 @@ export function CheckoutPreviewHost({ initial }: { readonly initial: CheckoutIni
       initial={liveInitial}
       previewActiveTarget={payload.activeTarget ?? null}
       previewInteractive={payload.interactiveHotspots ?? true}
-      onPreviewSelect={handleStudioSelect}
-      onPreviewEdit={handleStudioEdit}
+      onPreviewSelect={target => notifyStudio({ type: "perpay:studio-select", target })}
+      onPreviewEdit={target => notifyStudio({ type: "perpay:studio-edit", target })}
     />
   );
 }

@@ -7,10 +7,11 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
 
-/**
- * Calm progressive-disclosure wrapper keeping rarely needed backend details
- * (UUIDs, hashes, raw payloads, backoff knobs, reversed matches) out of sight until asked.
- */
+// Let the panel mount its content and keep it alive through the close animation.
+function DeferredContent({ render }: { render: () => ReactNode }) {
+  return render();
+}
+
 export function Disclosure({
   label,
   hint,
@@ -23,7 +24,7 @@ export function Disclosure({
   hint?: ReactNode;
   defaultOpen?: boolean;
   variant?: "quiet" | "bordered";
-  children: ReactNode;
+  children: ReactNode | (() => ReactNode);
   className?: string;
 }) {
   const [open, setOpen] = useState(defaultOpen);
@@ -53,7 +54,7 @@ export function Disclosure({
           <span className="min-w-0 sm:truncate">{label}</span>
         </span>
         {hint && (
-          <span className="shrink-0 pl-5 text-xs font-normal text-muted-foreground tabular-nums sm:pl-0">
+          <span className="min-w-0 max-w-full pl-5 text-xs font-normal text-muted-foreground tabular-nums sm:pl-0">
             {hint}
           </span>
         )}
@@ -66,7 +67,7 @@ export function Disclosure({
               : "border-t px-4 py-3.5",
           )}
         >
-          {children}
+          {typeof children === "function" ? <DeferredContent render={children} /> : children}
         </div>
       </CollapsibleContent>
     </Collapsible>

@@ -76,6 +76,35 @@ describe("offline administrator recovery", () => {
     } finally { reopened.close(); }
   });
 
+  it("rolls back offline password and allowlist recovery if a required write is skipped", async t => {
+    const app = await fixture(t);
+    await app.identity.login(HTTP_TEST_ADMIN_PASSWORD);
+    app.database.close();
+    const request = { dataDirectory: app.config.dataDir, confirmed: true };
+    const state = () => {
+      const db = new DatabaseSync(app.config.databasePath, { readOnly: true });
+      try {
+        return ["admin_identity", "admin_sessions", "runtime_configuration", "audit_events"]
+          .map(table => db.prepare("SELECT * FROM " + table).all());
+      } finally { db.close(); }
+    };
+    const before = state();
+    const execute = DatabaseSync.prototype.exec;
+    let table = "admin_sessions";
+    t.mock.method(DatabaseSync.prototype, "exec", function (this: DatabaseSync, sql: string) {
+      execute.call(this, sql);
+      if (sql.includes("BEGIN IMMEDIATE")) {
+        execute.call(this, `CREATE TEMP TRIGGER skip BEFORE UPDATE ON ${table} BEGIN SELECT RAISE(IGNORE); END`);
+      }
+    });
+    await assert.rejects(recoverAdministratorPassword({ ...request, password: "new-password-for-test" }), /session revocation/);
+    assert.deepEqual(state(), before);
+    table = "runtime_configuration";
+    await assert.rejects(disableAdministratorAllowlist(request), /allowlist/);
+    assert.deepEqual(state(), before);
+    assert.equal(hasDatabaseMaintenanceLock(app.config.databasePath), false);
+  });
+
   it("refuses a live instance and does not invalidate its session or lease", async (context) => {
     const app = await fixture(context); const login = await app.identity.login(HTTP_TEST_ADMIN_PASSWORD);
     await assert.rejects(recoverAdministratorPassword({ dataDirectory: app.config.dataDir, password: "abcdef", confirmed: true }), /占用数据库/);
@@ -190,14 +219,14 @@ describe("offline administrator recovery", () => {
   it("refuses pre-latest databases cleanly before attempting offline recovery audit writes", async (context) => {
     const directory = temp(context);
     const dbPath = join(directory, "perpay.sqlite3");
-    const legacy = createV1Database(dbPath, { schemaVersion: 52 });
+    const legacy = createV1Database(dbPath, { schemaVersion: 54 });
     legacy.owner.close();
     await assert.rejects(
       recoverAdministratorPassword({ dataDirectory: directory, password: "new-password-123", confirmed: true }),
       (error: unknown) => {
         assert.ok(error instanceof AdminRecoveryError);
-        assert.match(error.message, /v52/);
-        assert.match(error.message, /v56/);
+        assert.match(error.message, /v54/);
+        assert.match(error.message, /v55/);
         return true;
       },
     );

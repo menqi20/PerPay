@@ -1,4 +1,4 @@
-import { api, ApiError, getSessionRequestGeneration, result, type IntegrationExportRequest, type SiteEpayConfiguration } from "./client";
+import { api, checkedDownload, getSessionRequestGeneration, result, type IntegrationExportRequest, type SiteEpayConfiguration } from "./client";
 export type { SiteEpayConfiguration } from "./client";
 
 export type IntegrationProtocol = "native" | "epay_v1" | "epay_v2";
@@ -30,8 +30,8 @@ export async function getSiteEpay(clientId: string, signal: AbortSignal): Promis
   return requireSiteEpay(response.data, clientId);
 }
 
-export async function saveSiteEpay(clientId: string, body: Pick<SiteEpayConfiguration, "revision" | "v1_enabled" | "v2_enabled">, signal: AbortSignal) {
-  const response = await result(api.updateSiteEpay({ path: { clientId }, body, signal }));
+export async function saveSiteEpay(clientId: string, body: Pick<SiteEpayConfiguration, "revision" | "v1_enabled" | "v2_enabled">, signal?: AbortSignal) {
+  const response = await result(api.updateSiteEpay({ path: { clientId }, body, ...(signal && { signal }) }));
   return requireSiteEpay(response.data, clientId);
 }
 
@@ -45,8 +45,8 @@ export async function viewEpaySecret(clientId: string, purpose: EpaySecret, sign
   return response.data;
 }
 
-export async function rotateEpaySecret(clientId: string, purpose: EpaySecret, revision: number, signal: AbortSignal) {
-  const response = await result(secretRotators[purpose]({ path: { clientId }, body: { revision }, signal }));
+export async function rotateEpaySecret(clientId: string, purpose: EpaySecret, revision: number, signal?: AbortSignal) {
+  const response = await result(secretRotators[purpose]({ path: { clientId }, body: { revision }, ...(signal && { signal }) }));
   // Return configuration separately from one-time secret so only the public snapshot enters the query cache.
   return {
     configuration: requireSiteEpay(response.data.configuration, clientId),
@@ -57,16 +57,11 @@ export async function rotateEpaySecret(clientId: string, purpose: EpaySecret, re
 
 export async function exportSiteIntegration(clientId: string, body: IntegrationExport, signal: AbortSignal): Promise<Blob> {
   const generation = getSessionRequestGeneration();
-  const response = await api.exportSiteIntegration({ path: { clientId }, body, signal, parseAs: "text" });
+  const reply = await api.exportSiteIntegration({ path: { clientId }, body, signal, parseAs: "text" });
   signal.throwIfAborted();
-  if (generation !== getSessionRequestGeneration()) {
-    throw new DOMException("管理员会话已变化，已忽略旧请求结果。", "AbortError");
-  }
-  if (response.error instanceof Error && response.error.name === "AbortError") throw response.error;
-  if (!response.response?.ok) throw new ApiError(response.response, response.error);
-  if (response.error !== undefined || typeof response.data !== "string" ||
-      !response.response.headers.get("content-type")?.startsWith("text/plain")) {
+  const { data, type } = checkedDownload(reply, generation);
+  if (type !== "text/plain" || typeof data !== "string" || !data.length) {
     throw new Error("未收到完整的配置文件，请重新下载。");
   }
-  return new Blob([response.data], { type: "text/plain;charset=utf-8" });
+  return new Blob([data], { type: "text/plain;charset=utf-8" });
 }

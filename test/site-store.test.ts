@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import crypto, { createHash, randomUUID } from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
+import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { createSiteFixture } from "./site-fixture.ts";
-import { SiteError } from "../src/sites/store.ts";
+import { readSite, SiteError } from "../src/sites/store.ts";
+import { BASELINE_V54_SQL } from "../src/database/baseline-v54.ts";
+import { V55_SQL } from "../src/database/baseline-v55.ts";
 import { IdentityTransaction } from "../src/database/identity-store.ts";
 
 const audit = { actorId: "admin" };
@@ -13,6 +16,57 @@ function prepared() {
   return { ...f, store, input };
 }
 describe("website transactional store", () => {
+  it("isolates nested drafts returned from the same validated website configuration", () => {
+    const f = prepared();
+    try {
+      const input = f.input();
+      input.configuration.policy.display.checkout_faq = [{ q: "如何付款？", a: "请按页面金额付款。" }];
+      input.configuration.policy.display.checkout_confirmed_guide = {
+        title: "付款成功", body: null, cta_label: null, cta_url: null,
+      };
+      const created = f.store.create(input, audit);
+      const expected = structuredClone(created.configuration);
+      const { policy, collection } = created.configuration;
+      policy.display.checkout_faq[0]!.q = "改动";
+      policy.display.checkout_confirmed_guide!.title = "改动";
+      policy.orders.order_ttl_seconds = 60;
+      collection!.accounts[0]!.weight = 99;
+      const listed = f.store.list()[0]!;
+      assert.deepEqual(listed.configuration, expected);
+      listed.configuration.policy.display.checkout_faq.length = 0;
+      listed.configuration.collection!.accounts.length = 0;
+      assert.deepEqual(f.store.get(created.clientId)!.configuration, expected);
+    } finally { f.close(); }
+  });
+
+  it("forgets the uncommitted grace table after a v55 upgrade rolls back", () => {
+    const db = new DatabaseSync(":memory:");
+    try {
+      db.exec(BASELINE_V54_SQL);
+      assert.equal(readSite(db, "missing"), null);
+      db.exec("BEGIN IMMEDIATE");
+      db.exec(V55_SQL);
+      assert.equal(readSite(db, "missing"), null);
+      db.exec("ROLLBACK");
+      assert.equal(readSite(db, "missing"), null);
+      db.exec(V55_SQL);
+      assert.equal(readSite(db, "missing"), null);
+    } finally { db.close(); }
+  });
+
+  it("does not mistake a reused schema version for a committed grace table", () => {
+    const db = new DatabaseSync(":memory:");
+    try {
+      db.exec(BASELINE_V54_SQL);
+      db.exec("BEGIN; CREATE TABLE site_secret_grace(client_id TEXT, secret_name TEXT, expires_at INTEGER)");
+      assert.equal(readSite(db, "missing"), null);
+      db.exec("ROLLBACK; CREATE TABLE unrelated(id INTEGER)");
+      assert.equal(readSite(db, "missing"), null);
+      db.exec(V55_SQL);
+      assert.equal(readSite(db, "missing"), null);
+    } finally { db.close(); }
+  });
+
   it("retains legacy creation fingerprints and binds custom identities to their request", () => {
     const f = prepared();
     try {
@@ -148,6 +202,29 @@ describe("website transactional store", () => {
       assert.equal(f.store.credential(a.clientId)?.secret, rotated.secret);
     } finally { f.close(); }
   });
+  it("rolls back rotation when the required history or grace change is skipped", () => {
+    const f = prepared();
+    try {
+      const { clientId } = f.store.create(f.input(), audit, 10);
+      const first = f.store.rotateSecret(clientId, "api_secret", 0, audit, 20);
+      const second = f.store.rotateSecret(clientId, "api_secret", 1, audit, 30);
+      const before = f.store.get(clientId);
+      const rotate = () => f.store.rotateSecret(clientId, "api_secret", 2, audit, 40, 0);
+      for (const operation of ["DELETE ON site_secret_grace", "UPDATE ON api_client_config"]) {
+        f.connection.exec(`CREATE TEMP TRIGGER skip_key BEFORE ${operation} BEGIN SELECT RAISE(IGNORE); END`);
+        assert.throws(rotate, /changed 0 rows/);
+        f.connection.exec("DROP TRIGGER skip_key");
+        assert.deepEqual(f.store.get(clientId), before);
+        assert.equal(f.store.credential(clientId, first.keyId!, 40)?.secret, first.secret);
+        assert.equal(f.store.credential(clientId)?.secret, second.secret);
+      }
+      const latest = rotate();
+      assert.equal(f.store.credential(clientId)?.secret, latest.secret);
+      assert.equal(f.store.credential(clientId, first.keyId!, 41), null);
+      assert.equal(f.store.credential(clientId, second.keyId!, 41), null);
+    } finally { f.close(); }
+  });
+
   it("keeps global key references and independent website notification versions", () => {
     const f = prepared();
     try {

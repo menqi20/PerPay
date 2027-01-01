@@ -1,12 +1,12 @@
 import {
-  useEffect,
   useImperativeHandle,
-  useMemo,
+  useLayoutEffect,
   useRef,
   useState,
   type ReactNode,
   type Ref,
 } from "react";
+import { isFieldTarget, shortcutBlocked, useWindowShortcut } from "@/hooks/use-window-shortcut";
 import { RotateCcwIcon, SearchIcon, XIcon } from "lucide-react";
 import { cn } from "cn";
 import { Button } from "@/components/ui/button";
@@ -16,14 +16,7 @@ import {
   InputGroupButton,
   InputGroupInput,
 } from "@/components/ui/input-group";
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
+import { OptionSelect, type SelectOption } from "@/components/ui/select";
 
 // Keep filters, search fields and joined buttons aligned at the default input height.
 export const TOOLBAR_HEIGHT_CLS = "h-8!";
@@ -32,24 +25,17 @@ export const TOOLBAR_CONTROL_CLS = "h-8! rounded-lg!";
 export function PageToolbar({
   children,
   end,
-  className,
 }: {
   children: ReactNode;
   end?: ReactNode;
-  className?: string;
 }) {
   return (
-    <div
-      className={cn(
-        "flex flex-col gap-2 md:flex-row md:flex-wrap md:items-center md:justify-between",
-        className,
-      )}
-    >
-      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+    <div className="flex flex-col gap-2 md:flex-row md:flex-wrap md:items-center md:justify-between">
+      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 md:basis-44">
         {children}
       </div>
       {end && (
-        <div className="flex shrink-0 flex-wrap items-center gap-2">{end}</div>
+        <div className="flex max-w-full flex-wrap items-center gap-2">{end}</div>
       )}
     </div>
   );
@@ -60,13 +46,6 @@ export interface ToolbarSearchHandle {
   flush: () => void;
   /** Cancel pending debounce and restore draft to the active value. */
   cancel: () => void;
-}
-
-function clearSearchTimer(ref: { current: number | null }) {
-  if (ref.current !== null) {
-    window.clearTimeout(ref.current);
-    ref.current = null;
-  }
 }
 
 export function ToolbarSearch({
@@ -88,88 +67,72 @@ export function ToolbarSearch({
 }) {
   const [draft, setDraft] = useState(value);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const timerRef = useRef<number | null>(null);
+  const timer = useRef<number | undefined>(undefined);
+  const published = useRef(value);
   const onChangeRef = useRef(onChange);
-  onChangeRef.current = onChange;
+  useLayoutEffect(() => {
+    onChangeRef.current = onChange;
+  }, [onChange]);
 
-  useImperativeHandle(
-    searchRef,
-    () => ({
-      flush() {
-        clearSearchTimer(timerRef);
-        if (draft !== value) {
-          onChangeRef.current(draft);
-        }
-      },
-      cancel() {
-        clearSearchTimer(timerRef);
-        setDraft(value);
-      },
-    }),
-    [draft, value],
-  );
+  function cancelTimer() {
+    window.clearTimeout(timer.current);
+    timer.current = undefined;
+  }
 
-  useEffect(() => {
-    clearSearchTimer(timerRef);
+  function reset() {
+    cancelTimer();
+    published.current = value;
     setDraft(value);
-  }, [value]);
+  }
 
-  useEffect(() => {
-    if (draft === value) return;
-    timerRef.current = window.setTimeout(() => {
-      timerRef.current = null;
-      onChangeRef.current(draft);
+  function publish(next: string) {
+    published.current = next;
+    onChangeRef.current(next);
+  }
+
+  function update(next: string, debounce = false) {
+    cancelTimer();
+    setDraft(next);
+    if (next === published.current) return;
+    if (!debounce) return publish(next);
+    // Browser history may switch sites before React commits the next route.
+    const path = window.location.pathname;
+    timer.current = window.setTimeout(() => {
+      timer.current = undefined;
+      if (window.location.pathname === path) publish(next);
     }, 260);
-    return () => clearSearchTimer(timerRef);
-  }, [draft, value]);
+  }
+
+  useImperativeHandle(searchRef, () => ({
+    flush: () => update(draft),
+    cancel: reset,
+  }), [draft, value]);
+
+  // The URL can catch up after the next keystroke. Only an external change
+  // should replace the draft or cancel its debounce.
+  useLayoutEffect(() => {
+    if (published.current !== value) reset();
+  }, [value]);
+  useLayoutEffect(() => cancelTimer, []);
 
   // Press `/` outside inputs/overlays to jump directly into the primary list search box.
-  useEffect(() => {
-    if (!enableSlashShortcut) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (
-        event.key !== "/" ||
-        event.metaKey ||
-        event.ctrlKey ||
-        event.altKey ||
-        event.isComposing
-      ) {
-        return;
-      }
-      const target = event.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-      if (
-        document.querySelector(
-          '[data-slot="dialog-content"], [data-slot="alert-dialog-content"], [data-slot="sheet-content"], [data-slot="popover-content"], [data-slot="dropdown-menu-content"], [data-slot="select-content"]',
-        )
-      ) {
-        return;
-      }
-      const input = inputRef.current;
-      if (!input || input.offsetParent === null) return;
-      const first = document.querySelector<HTMLInputElement>("main [data-toolbar-search]");
-      if (first && first !== input) return;
-      event.preventDefault();
-      input.focus();
-      input.select();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [enableSlashShortcut]);
+  useWindowShortcut(enableSlashShortcut, (event) => {
+    if (event.key !== "/" || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (isFieldTarget(event.target) || shortcutBlocked("search")) return;
+    const input = inputRef.current;
+    if (!input || input.offsetParent === null) return;
+    const first = document.querySelector<HTMLInputElement>("main [data-toolbar-search]");
+    if (first && first !== input) return;
+    event.preventDefault();
+    input.focus();
+    input.select();
+  });
 
   return (
     <InputGroup
       className={cn(
         TOOLBAR_CONTROL_CLS,
-        "w-full min-w-0 bg-background sm:w-56 xl:w-64",
+        "w-full max-w-full min-w-0 bg-background sm:w-56 xl:w-64",
         className,
       )}
     >
@@ -180,24 +143,15 @@ export function ToolbarSearch({
         ref={inputRef}
         data-toolbar-search=""
         value={draft}
-        onChange={(event) => setDraft(event.target.value)}
+        onChange={(event) => update(event.target.value, true)}
         onKeyDown={(event) => {
-          if (event.key === "Enter" && !event.nativeEvent.isComposing) {
-            clearSearchTimer(timerRef);
-            if (draft !== value) {
-              onChangeRef.current(draft);
-            }
-          } else if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+          if (event.nativeEvent.isComposing) return;
+          if (event.key === "Enter") {
+            update(draft);
+          } else if (event.key === "Escape") {
             event.preventDefault();
-            if (draft) {
-              clearSearchTimer(timerRef);
-              setDraft("");
-              if (value !== "") {
-                onChangeRef.current("");
-              }
-            } else {
-              inputRef.current?.blur();
-            }
+            if (draft) update("");
+            else inputRef.current?.blur();
           }
         }}
         placeholder={placeholder}
@@ -211,11 +165,7 @@ export function ToolbarSearch({
             aria-label="清空搜索"
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => {
-              clearSearchTimer(timerRef);
-              setDraft("");
-              if (value !== "") {
-                onChangeRef.current("");
-              }
+              update("");
               inputRef.current?.focus();
             }}
           >
@@ -227,10 +177,7 @@ export function ToolbarSearch({
   );
 }
 
-export interface SelectOption<T extends string = string> {
-  readonly value: T;
-  readonly label: string;
-}
+export type { SelectOption } from "@/components/ui/select";
 
 export function ToolbarSelect<T extends string>({
   value,
@@ -249,34 +196,16 @@ export function ToolbarSelect<T extends string>({
   className?: string;
   contentClassName?: string;
 }) {
-  const selectItems = useMemo(
-    () => items.map((item) => ({ value: item.value as string, label: item.label })),
-    [items],
-  );
   return (
-    <Select
-      items={selectItems}
+    <OptionSelect
+      items={items}
       value={value}
-      onValueChange={(next) => {
-        if (typeof next === "string") onChange(next as T);
-      }}
-    >
-      <SelectTrigger
-        aria-label={ariaLabel}
-        className={cn(TOOLBAR_CONTROL_CLS, "bg-background px-2.5 text-sm", className)}
-      >
-        <SelectValue />
-      </SelectTrigger>
-      <SelectContent align={align} alignItemWithTrigger={false} className={cn("min-w-36", contentClassName)}>
-        <SelectGroup>
-          {items.map((item) => (
-            <SelectItem key={item.value} value={item.value}>
-              {item.label}
-            </SelectItem>
-          ))}
-        </SelectGroup>
-      </SelectContent>
-    </Select>
+      onValueChange={onChange}
+      aria-label={ariaLabel}
+      align={align}
+      className={cn(TOOLBAR_CONTROL_CLS, "bg-background px-2.5 text-sm", className)}
+      contentClassName={cn("min-w-36", contentClassName)}
+    />
   );
 }
 

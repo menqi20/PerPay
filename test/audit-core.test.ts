@@ -7,7 +7,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { describe, it } from "node:test";
 import { AlipayAccountStore } from "../src/alipay-accounts/store.ts";
-import { createV1Database } from "./v1-schema-fixture.ts";
+import { advanceV1Fixture, createV1Database } from "./v1-schema-fixture.ts";
 import { auditChanges, createAuditContext, inspectAuditContexts, MAX_AUDIT_CONTEXT_BYTES, runWithAuditContext, type StoredAuditContext } from "../src/audit/context.ts";
 import { AppDatabase } from "../src/database/database.ts";
 import { appendAuditEvent } from "../src/database/identity-store.ts";
@@ -44,7 +44,7 @@ function latestContext(database: AppDatabase, action: string): StoredAuditContex
 }
 
 describe("permanent audit context and transaction integrity", () => {
-  it("upgrades a real v1.1.0 (schema 52) database without changing historical audit payload bytes", async () => {
+  it("upgrades a v1.1.0 database through v54 without changing historical audit payload bytes", async () => {
     const directory = mkdtempSync(join(tmpdir(), "perpay-audit-core-upgrade-"));
     const path = join(directory, "perpay.sqlite3");
     const legacy = createV1Database(path, { schemaVersion: 52 });
@@ -60,16 +60,17 @@ describe("permanent audit context and transaction integrity", () => {
         subject_type, subject_id, request_id, remote_address_hash, details_json FROM audit_events ORDER BY sequence`).all();
       assert.equal(inspectAuditContexts(legacy.connection), 0);
       assert.ok(before.every(row => !String(row.details_json).includes("context_fingerprint")));
+      advanceV1Fixture(legacy.connection);
       legacy.owner.close();
       upgraded = await AppDatabase.open(path, { masterKey: MASTER_KEY });
       assert.deepEqual(upgraded.read(db => db.prepare("SELECT * FROM audit_events ORDER BY sequence").all()), before);
       assert.equal(Number(upgraded.read(db => db.prepare("SELECT COUNT(*) AS n FROM audit_event_context").get()!.n)), 0);
       assert.equal(upgraded.read(db => inspectAuditContexts(db)), 0);
-      const backupPath = `${path}.pre-migration-v52-to-v${DATABASE_COMPATIBILITY.maximum}.sqlite3`;
+      const backupPath = `${path}.pre-migration-v54-to-v${DATABASE_COMPATIBILITY.maximum}.sqlite3`;
       assert.equal(existsSync(backupPath), true);
       const backup = new DatabaseSync(backupPath, { readOnly: true, readBigInts: true });
       try {
-        assert.equal(backup.prepare("SELECT max(version) AS version FROM schema_migrations").get()!.version, 52n);
+        assert.equal(backup.prepare("SELECT max(version) AS version FROM schema_migrations").get()!.version, 54n);
         assert.deepEqual(backup.prepare(`SELECT sequence, event_id, occurred_at, actor_type, actor_id, action, outcome,
           subject_type, subject_id, request_id, remote_address_hash, details_json FROM audit_events ORDER BY sequence`).all(), before);
       }
@@ -205,6 +206,24 @@ describe("permanent audit context and transaction integrity", () => {
       assert.deepEqual(scope.coreEventIds, []);
       database.write(db => db.exec("DROP TRIGGER reject_core_context"));
       assert.equal(database.integrityCheck().ok, true);
+    });
+  });
+
+  it("rejects a missing or silently skipped context without committing a partial audit event", async () => {
+    await withDatabase(database => {
+      const scope = createAuditContext();
+      const append = () => runWithAuditContext(scope, () => database.write(db => appendAuditEvent(db, {
+        occurredAt: Date.now(), actorType: "SYSTEM", action: "test.context", outcome: "SUCCESS",
+      })));
+      const count = () => database.read(db => db.prepare("SELECT COUNT(*) AS n FROM audit_events").get()!.n);
+      const before = count();
+      database.write(db => db.exec("CREATE TEMP TRIGGER skip_context BEFORE INSERT ON audit_event_context BEGIN SELECT RAISE(IGNORE); END"));
+      assert.throws(append, /audit context was not appended/);
+      assert.equal(count(), before);
+      database.write(db => db.exec("DROP TRIGGER skip_context; DROP TABLE audit_event_context"));
+      assert.throws(append, /audit_event_context/);
+      assert.equal(count(), before);
+      assert.deepEqual(scope.coreEventIds, []);
     });
   });
 

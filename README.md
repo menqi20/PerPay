@@ -24,11 +24,13 @@
 
 ---
 
+> 当前源码为 **2.0.0-alpha.1 内部版本**，仅供隔离联调，不对外发布。正式部署请使用 [1.2.1 的说明和接入文档](https://github.com/Mashiro0619/PerPay/tree/v1.2.1)。下方的稳定版部署命令不会安装未发布的功能。
+
 ## 工作方式
 
 PerPay 在服务器上查账，手机无需运行监听程序。
 
-1. 业务网站创建订单，PerPay 默认在原价上加几分钱来区分订单。例如商品原价 `10.00` 元，收银台显示 `10.03` 元，买家就付 **`10.03` 元**。
+1. 业务网站创建订单。每站可选加价、减价或双向调价，也可优先按原价收款。比如一件 80 元的商品，收银台显示 **79.99 元**，买家就付 79.99 元。
 2. 买家扫描静态收款码付款。PerPay 定时读取支付宝流水，根据收款账号、实际到账金额和付款时间推断对应的订单。
 3. 配置通知后，PerPay 会向订单指定的地址发送签名通知。业务网站也可以主动查单。发货前核对收款状态、订单号和金额，人工确认的实收可能与应付不同。
 
@@ -38,7 +40,7 @@ PerPay 在服务器上查账，手机无需运行监听程序。
 
 | 类别 | 说明 |
 | --- | --- |
-| 支付协议与收银台 | 支持原生 HMAC 签名 API 和易支付 V1 / V2，可在收银台工坊预览外观、保存主题并跨网站复用 |
+| 支付协议与收银台 | 支持 Native v2、Webhook v2 和易支付 V1 / V2，可在收银台工坊预览外观、保存主题并跨网站复用 |
 | 多网站与多账号 | 单实例支持多个业务网站与多个支付宝收款账号，支持固定、随机及按权重分配 |
 | 查账与回调通知 | 服务端定时查账，自动发送签名通知并支持退避重试与后台手动重发 |
 | 对账与异常处理 | 自动关联流水与订单；异常、冲突和通知失败集中处理，支持人工关联与争议撤销 |
@@ -135,6 +137,8 @@ docker compose ps
 
 ## 更新
 
+2.0 只接受从 1.2.0 或 1.2.1 的 v54 直接升级。原生商户须同时切换下单端、通知接收端和密钥。确认没有待付订单和待投递通知后再停机，具体见[切换说明](docs/releases/v2.0.0-alpha.1.md)。易支付 V1/V2 保留。
+
 升级到 1.2.1 前，请先读[升级提示和旧版注意事项](docs/releases/v1.2.1.md#升级前必读)。启用过一键更新的实例须先[停用旧更新服务](docs/maintenance.md#停用旧版一键更新)。
 
 在 **系统运维 → 版本与更新** 查看当前版本。升级前先暂停新订单，备份数据库并单独保存原主密钥。按[更新与回滚](docs/maintenance.md#固定版本与回滚)核对目标镜像、切换版本并检查查账和通知。
@@ -162,12 +166,16 @@ docker compose ps
 | 主题 | 文档 |
 | --- | --- |
 | 支付宝与反代配置 | [支付宝配置指南](docs/alipay-setup.md) · [反向代理部署](docs/reverse-proxy.md) |
-| 业务对接 | [易支付 V1/V2 接入](docs/epay-integration.md) · [原生 API 快速接入](docs/integration-quickstart.md) · [Node.js 示例](examples/node-client/README.md) |
+| 业务对接 | [易支付 V1/V2 接入](docs/epay-integration.md) · [原生 API 快速接入](docs/integration-quickstart.md) · [Node.js 示例](examples/node-client/README.md) · [管理令牌与 MCP](docs/agent-integration.md) |
 | 接口与错误参考 | [使用与接口参考](USAGE.md) · [业务错误码与重试](docs/integration-errors.md) · [OpenAPI 规范](openapi.yaml) |
 | 多网站与运维 | [多网站与多账号管理](docs/multi-site.md) · [维护、升级与恢复](docs/maintenance.md) · [数据与隐私](docs/privacy.md) |
 | 二次开发 | [开发导航](docs/development/README.md) · [前端开发](web/README.md) · [开发验证](docs/development/ui-verification.md#本地预览) |
 
 完整目录见 [docs/README.md](docs/README.md)，版本变更见 [CHANGELOG.md](CHANGELOG.md)。技术栈：Node.js 24 · TypeScript · Hono · SQLite · React · Vite · shadcn/ui。
+
+## 反馈与贡献
+
+欢迎在 [Issues](https://github.com/Mashiro0619/PerPay/issues) 提问、反馈问题或提出功能建议。外部 PR 仅接受小范围的缺陷修复、兼容性修复和文档纠错。新功能由维护者评估和开发，详见[贡献指南](CONTRIBUTING.md)。
 
 ## 许可证与友链
 

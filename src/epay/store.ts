@@ -3,16 +3,15 @@ import { createHash, createPublicKey, generateKeyPairSync, randomBytes, randomUU
 import type { DatabaseSync } from "node:sqlite";
 import type { AppDatabase } from "../database/database.ts";
 import { appendAuditEvent } from "../database/identity-store.ts";
+import { assertChangedOnce, readByKey, statementFor } from "../database/statement.ts";
 import { auditSiteContext, redactedAuditChange } from "../audit/context.ts";
 import { RuntimeSecretCipher } from "../settings/crypto.ts";
 import { ensureRuntimeMasterKeyGuard } from "../settings/master-key-guard.ts";
-import { fingerprintSecret, isCanonicalSecret } from "../settings/model.ts";
-import { fingerprintApiSecret } from "../identity/service.ts";
 import type { SettingsAuditContext } from "../settings/store.ts";
 import { SettingsFieldError } from "../settings/validation.ts";
 import { SiteSecretCipher } from "../sites/crypto.ts";
 import { siteClientIdSchema, type SiteSnapshot } from "../sites/model.ts";
-import { readSite, SiteError } from "../sites/store.ts";
+import { exportSiteSecret, readSite, requiredSite, SiteError } from "../sites/records.ts";
 import {
   epayConfigurationInputSchema,
   epayPidInputSchema,
@@ -44,11 +43,75 @@ interface OrderRow {
   protocol: EpayProtocol; param: string | null; request_fingerprint: string;
   return_url: string | null; created_at: number | bigint;
 }
-interface NativeSecretRow {
-  secret_version: number | bigint; cipher_version: number | bigint;
-  secret_fingerprint: string;
-  nonce: Uint8Array; ciphertext: Uint8Array; authentication_tag: Uint8Array;
+
+const purposes = ["v1_key", "v2_merchant", "v2_platform"] as const;
+const byPid = statementFor("SELECT * FROM epay_sites WHERE pid = ?");
+const bySite = statementFor("SELECT * FROM epay_sites WHERE site_id = ?");
+const activeKeys = statementFor("SELECT * FROM epay_credentials WHERE site_id = ? AND retired_at IS NULL");
+const activeKey = statementFor(`
+  SELECT * FROM epay_credentials WHERE site_id = ? AND purpose = ? AND retired_at IS NULL
+`);
+const currentSigningKey = statementFor(`
+  SELECT 1 FROM epay_credentials WHERE credential_id = ? AND site_id = ? AND purpose = ? AND retired_at IS NULL
+`);
+// A status with few candidates is cheaper to sort than to find by walking
+// a long history. Bound the probe and the sort even if all timestamps tie.
+const MAX_SORTED_ORDERS = 256;
+function orderPage(status?: 0 | 1) {
+  const condition = status === undefined ? "" : status === 1
+    ? "AND orders.payment_status = 'CONFIRMED'"
+    : "AND orders.payment_status IN ('UNPAID', 'DISPUTED')";
+  const sort = "ORDER BY epay.created_at DESC, epay.trade_no DESC LIMIT ? OFFSET ?";
+  const recent = statementFor(`
+    SELECT epay.* FROM epay_orders AS epay
+    JOIN payment_orders AS orders ON orders.order_id = epay.order_id
+    WHERE epay.site_id = ? ${condition} ${sort}
+  `);
+  if (status === undefined) return recent;
+  const sparse = statementFor(`
+    SELECT 1 WHERE NOT EXISTS (
+      SELECT 1 FROM payment_orders AS orders WHERE orders.api_client_id = ? ${condition}
+      LIMIT 1 OFFSET ${MAX_SORTED_ORDERS}
+    ) AND EXISTS (SELECT 1 FROM epay_orders WHERE site_id = ? LIMIT 1 OFFSET ${2 * MAX_SORTED_ORDERS})
+  `);
+  const byStatus = statementFor(`
+    SELECT epay.* FROM payment_orders AS orders
+    CROSS JOIN epay_orders AS epay ON epay.order_id = orders.order_id AND epay.site_id = orders.api_client_id
+    WHERE orders.api_client_id = ? ${condition} ${sort}
+  `);
+  return (db: DatabaseSync, siteId: string) =>
+    sparse(db).get(siteId, siteId) ? byStatus(db) : recent(db);
 }
+
+const allOrders = orderPage();
+const filteredPages = [orderPage(0), orderPage(1)] as const;
+
+const siteTotals = statementFor(`
+  WITH history AS (
+    SELECT epay.created_at >= :today AND epay.created_at < :tomorrow AS today,
+           epay.created_at >= :yesterday AND epay.created_at < :today AS yesterday,
+           orders.payment_status = 'CONFIRMED' AS paid, orders.requested_amount_cents AS amount
+      FROM epay_orders AS epay JOIN payment_orders AS orders ON orders.order_id = epay.order_id
+     WHERE epay.site_id = :site
+  )
+  SELECT count(*) AS total, count(*) FILTER (WHERE today) AS today,
+         count(*) FILTER (WHERE yesterday) AS yesterday, count(*) FILTER (WHERE paid) AS paid,
+         coalesce(sum(amount) FILTER (WHERE paid AND today), 0) AS today_amount,
+         coalesce(sum(amount) FILTER (WHERE paid AND yesterday), 0) AS yesterday_amount,
+         coalesce(sum(amount) FILTER (WHERE paid), 0) AS amount
+    FROM history
+`);
+const settlementTimes = statementFor(`
+  SELECT match.order_id, operation.created_at
+    FROM json_each(?) AS requested
+    CROSS JOIN payment_matches AS match INDEXED BY payment_matches_one_active_primary_order
+    JOIN financial_operations AS operation ON operation.financial_operation_id = match.created_by_operation_id
+    JOIN payment_orders AS orders ON orders.order_id = match.order_id
+   WHERE match.order_id = requested.value
+     AND match.match_role = 'PRIMARY_SETTLEMENT' AND match.status = 'SETTLED'
+     AND orders.payment_status = 'CONFIRMED'
+     AND operation.operation_type IN ('AUTO_SETTLEMENT', 'MANUAL_SETTLEMENT')
+`);
 
 export type EpayErrorCode = "epay_revision_conflict" | "epay_secret_missing" | "epay_not_configured" | "epay_pid_change_blocked";
 export class EpayError extends Error {
@@ -67,14 +130,12 @@ export class EpayStore {
 
   constructor(database: DatabaseOwner, masterKey: Uint8Array) {
     this.#database = database;
-    this.#cipher = new RuntimeSecretCipher(masterKey, database.instanceId());
-    this.#siteCipher = new SiteSecretCipher(masterKey, database.instanceId());
+    const instanceId = database.instanceId();
+    this.#cipher = new RuntimeSecretCipher(masterKey, instanceId);
+    this.#siteCipher = new SiteSecretCipher(masterKey, instanceId);
   }
 
-  available(): boolean { return this.#database.read(hasEpaySchema); }
-
   initializeDefaults(connection: DatabaseSync, now = Date.now()): void {
-    if (!hasEpaySchema(connection)) return;
     const sites = connection.prepare(`SELECT epay.site_id FROM epay_sites AS epay
       JOIN sites AS site ON site.client_id = epay.site_id
       WHERE site.deleted_at IS NULL AND epay.revision = 0
@@ -85,18 +146,14 @@ export class EpayStore {
 
   initializeSite(connection: DatabaseSync, siteId: string, audit?: SettingsAuditContext, now = Date.now()): boolean {
     if (!connection.isTransaction) throw new Error("epay defaults require the website transaction");
-    if (!hasEpaySchema(connection)) return false;
     const site = readSite(connection, siteId);
     if (!site) return false;
     const current = requiredConfiguration(connection, siteId);
     if (safeInteger(current.revision) !== 0 || connection.prepare("SELECT 1 FROM epay_credentials WHERE site_id = ? LIMIT 1").get(siteId)) return false;
-    const writtenAt = Math.max(safeInteger(current.updated_at), validTime(now));
+    const writtenAt = Math.max(safeInteger(current.updated_at), safeInteger(now));
     ensureRuntimeMasterKeyGuard(connection, this.#cipher, writtenAt);
-    for (const purpose of ["v1_key", "v2_merchant", "v2_platform"] as const) {
-      this.#rotateCredential(connection, siteId, purpose, audit, writtenAt);
-    }
-    connection.prepare(`UPDATE epay_sites SET v1_enabled = 1, v2_enabled = 1,
-      revision = revision + 1, updated_at = ? WHERE site_id = ?`).run(writtenAt, siteId);
+    for (const purpose of purposes) this.#issueCredential(connection, siteId, purpose, audit, writtenAt);
+    updateConfiguration(connection, current, writtenAt, true, true);
     recordAudit(connection, audit, siteId, "epay.configuration_updated", writtenAt,
       { revision: 1, v1_enabled: true, v2_enabled: true, defaults_initialized: true });
     return true;
@@ -104,7 +161,7 @@ export class EpayStore {
 
   get(siteId: string): EpaySiteSnapshot {
     siteClientIdSchema.parse(siteId);
-    return this.#database.read(connection => snapshot(connection, requiredSite(connection, siteId)));
+    return this.#database.read(connection => snapshot(connection, requiredSite(connection, siteId)).configuration);
   }
 
   update(siteId: string, input: unknown, audit: SettingsAuditContext, now = Date.now()): EpaySiteSnapshot {
@@ -114,20 +171,16 @@ export class EpayStore {
       const site = requiredSite(connection, siteId);
       const current = requiredConfiguration(connection, siteId);
       checkRevision(current, parsed.revision);
-      const writtenAt = Math.max(safeInteger(current.updated_at), validTime(now));
-      if (parsed.v1_enabled && !readCredential(connection, siteId, "v1_key")) {
-        this.#rotateCredential(connection, siteId, "v1_key", audit, writtenAt);
+      const writtenAt = Math.max(safeInteger(current.updated_at), safeInteger(now));
+      const keys = readKeys(connection, siteId);
+      for (const purpose of purposes) {
+        const enabled = purpose === "v1_key" ? parsed.v1_enabled : parsed.v2_enabled;
+        if (enabled && !keys.has(purpose)) this.#issueCredential(connection, siteId, purpose, audit, writtenAt);
       }
-      if (parsed.v2_enabled) {
-        for (const purpose of ["v2_merchant", "v2_platform"] as const) {
-          if (!readCredential(connection, siteId, purpose)) this.#rotateCredential(connection, siteId, purpose, audit, writtenAt);
-        }
-      }
-      connection.prepare("UPDATE epay_sites SET v1_enabled = ?, v2_enabled = ?, revision = revision + 1, updated_at = ? WHERE site_id = ? AND revision = ?")
-        .run(Number(parsed.v1_enabled), Number(parsed.v2_enabled), writtenAt, siteId, parsed.revision);
+      updateConfiguration(connection, current, writtenAt, parsed.v1_enabled, parsed.v2_enabled);
       recordAudit(connection, audit, siteId, "epay.configuration_updated", writtenAt,
         { revision: parsed.revision + 1, v1_enabled: parsed.v1_enabled, v2_enabled: parsed.v2_enabled });
-      return snapshot(connection, site);
+      return snapshot(connection, site).configuration;
     });
   }
 
@@ -152,13 +205,13 @@ export class EpayStore {
       ) {
         throw new EpayError("epay_pid_change_blocked", "该业务网站已有订单数据，无法修改商户 PID。");
       }
-      const writtenAt = Math.max(safeInteger(current.updated_at), validTime(now));
+      const writtenAt = Math.max(safeInteger(current.updated_at), safeInteger(now));
       const updated = connection.prepare("UPDATE epay_sites SET pid = ?, revision = revision + 1, updated_at = ? WHERE site_id = ? AND revision = ?")
         .run(parsed.pid, writtenAt, siteId, parsed.revision).changes;
       if (Number(updated) !== 1) throw new EpayError("epay_revision_conflict", "易支付配置已变更，请刷新后重试。");
       recordAudit(connection, audit, siteId, "epay.pid_changed", writtenAt,
         { revision: parsed.revision + 1, previous_pid: previousPid, pid: parsed.pid });
-      return snapshot(connection, site);
+      return snapshot(connection, site).configuration;
     });
   }
 
@@ -171,10 +224,12 @@ export class EpayStore {
       const site = requiredSite(connection, siteId);
       const current = requiredConfiguration(connection, siteId);
       checkRevision(current, revision);
-      const writtenAt = Math.max(safeInteger(current.updated_at), validTime(now));
-      this.#rotateCredential(connection, siteId, purpose, audit, writtenAt);
-      connection.prepare("UPDATE epay_sites SET revision = revision + 1, updated_at = ? WHERE site_id = ?").run(writtenAt, siteId);
-      return { configuration: snapshot(connection, site), credentials: this.#credentials(connection, site) };
+      const writtenAt = Math.max(safeInteger(current.updated_at), safeInteger(now));
+      const previous = activeKey(connection).get(siteId, purpose) as CredentialRow | undefined;
+      this.#issueCredential(connection, siteId, purpose, audit, writtenAt, previous);
+      updateConfiguration(connection, current, writtenAt);
+      const state = snapshot(connection, site);
+      return { configuration: state.configuration, credentials: this.#credentials(state) };
     });
   }
 
@@ -185,10 +240,10 @@ export class EpayStore {
     requirePurpose(purpose);
     return this.#database.write(connection => {
       requiredSite(connection, siteId);
-      const row = readCredential(connection, siteId, purpose);
+      const row = activeKey(connection).get(siteId, purpose) as CredentialRow | undefined;
       if (!row) throw new EpayError("epay_secret_missing", "尚未生成该易支付密钥。");
       const secret = this.#decrypt(row);
-      recordAudit(connection, audit, siteId, "epay.secret_viewed", validTime(now), { purpose, key_version: safeInteger(row.key_version) });
+      recordAudit(connection, audit, siteId, "epay.secret_viewed", safeInteger(now), { purpose, key_version: safeInteger(row.key_version) });
       return { purpose, keyId: row.credential_id, keyVersion: safeInteger(row.key_version), fingerprint: row.fingerprint, secret, publicKey: row.public_key };
     });
   }
@@ -196,15 +251,17 @@ export class EpayStore {
   credential(pid: string, options: { protocol?: EpayProtocol; forCreation?: boolean } = {}): EpayCredentials | null {
     if (!canonicalNumber(pid)) return null;
     return this.#database.read(connection => {
-      const row = connection.prepare("SELECT site_id FROM epay_sites WHERE pid = ?").get(pid) as { site_id: string } | undefined;
-      const site = row ? readSite(connection, row.site_id) : null;
+      const row = byPid(connection).get(pid) as EpaySiteRow | undefined;
+      if (!row) return null;
+      const site = readSite(connection, row.site_id);
       if (!site) return null;
-      const configuration = snapshot(connection, site);
+      const state = snapshot(connection, site, row);
+      const { configuration } = state;
       if (options.forCreation && options.protocol === "epay_v1" && !configuration.v1Enabled) return null;
       if (options.forCreation && options.protocol === "epay_v2" && !configuration.v2Enabled) return null;
       if (options.protocol === "epay_v1" && configuration.v1KeyVersion === 0) return null;
       if (options.protocol === "epay_v2" && (configuration.merchantKeyVersion === 0 || configuration.platformKeyVersion === 0)) return null;
-      return this.#credentials(connection, site);
+      return this.#credentials(state);
     });
   }
 
@@ -212,8 +269,13 @@ export class EpayStore {
     siteClientIdSchema.parse(siteId);
     return this.#database.read(connection => {
       const site = readSite(connection, siteId);
-      return site ? this.#credentials(connection, site) : null;
+      return site ? this.#credentials(snapshot(connection, site)) : null;
     });
+  }
+
+  isCurrentSigningKey(siteId: string, protocol: EpayProtocol, keyId: string): boolean {
+    const purpose = protocol === "epay_v1" ? "v1_key" : "v2_platform";
+    return this.#database.read(db => currentSigningKey(db).get(keyId, siteId, purpose) !== undefined);
   }
 
   exportConfiguration(siteId: string, input: EpayExportInput, audit: SettingsAuditContext, now = Date.now()): EpayExportSnapshot {
@@ -223,24 +285,23 @@ export class EpayStore {
       const site = requiredSite(connection, siteId);
       if (site.revision !== input.siteRevision) throw new SiteError("site_revision_conflict", "网站配置已变更，请刷新后重新下载。");
       const current = requiredConfiguration(connection, siteId);
-      if (input.protocol !== "native") {
-        checkRevision(current, input.epayRevision);
-      }
-      const configuration = snapshot(connection, site);
+      if (input.protocol !== "native") checkRevision(current, input.epayRevision);
+      const state = snapshot(connection, site, current);
+      const { configuration } = state;
       let apiSecret: string | null = null;
       let webhookSecret: string | null = null;
       let credentials: EpayCredentials | null = null;
       if (input.protocol === "native") {
-        apiSecret = this.#nativeSecret(connection, siteId, "api_secret");
-        webhookSecret = this.#nativeSecret(connection, siteId, "webhook_secret");
+        apiSecret = exportSiteSecret(connection, this.#siteCipher, siteId, "api_secret");
+        webhookSecret = exportSiteSecret(connection, this.#siteCipher, siteId, "webhook_secret");
       } else {
-        credentials = this.#credentials(connection, site);
+        credentials = this.#credentials(state);
         if (input.protocol === "epay_v1" && !credentials.v1Key ||
             input.protocol === "epay_v2" && (!credentials.merchantPrivateKey || !credentials.platformPublicKey)) {
           throw new EpayError("epay_secret_missing", "请先生成所选易支付协议的密钥。");
         }
       }
-      recordAudit(connection, audit, siteId, "epay.configuration_exported", validTime(now),
+      recordAudit(connection, audit, siteId, "epay.configuration_exported", safeInteger(now),
         { protocol: input.protocol, site_revision: site.revision, epay_revision: configuration.revision });
       return { site, configuration, credentials, apiSecret, webhookSecret };
     });
@@ -252,16 +313,17 @@ export class EpayStore {
 
   /** The active settlement time stays fixed when checkout or refund state changes. */
   paymentConfirmedAt(orderId: string): number | null {
+    return this.confirmationTimes([orderId]).get(orderId) ?? null;
+  }
+
+  confirmationTimes(orderIds: readonly string[]): ReadonlyMap<string, number> {
+    if (!orderIds.length) return new Map();
     return this.#database.read(connection => {
-      const row = connection.prepare(`SELECT operation.created_at
-        FROM payment_matches AS match
-        JOIN financial_operations AS operation ON operation.financial_operation_id = match.created_by_operation_id
-        JOIN payment_orders AS orders ON orders.order_id = match.order_id
-        WHERE match.order_id = ? AND match.match_role = 'PRIMARY_SETTLEMENT' AND match.status = 'SETTLED'
-          AND orders.payment_status = 'CONFIRMED'
-          AND operation.operation_type IN ('AUTO_SETTLEMENT', 'MANUAL_SETTLEMENT')`)
-        .get(orderId) as { created_at: number | bigint } | undefined;
-      return row ? safeInteger(row.created_at) : null;
+      const rows = settlementTimes(connection).all(JSON.stringify(orderIds)) as Array<{
+        order_id: string;
+        created_at: number | bigint;
+      }>;
+      return new Map(rows.map(row => [row.order_id, safeInteger(row.created_at)]));
     });
   }
 
@@ -275,36 +337,28 @@ export class EpayStore {
     const offset = options.offset ?? 0;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50 || !Number.isSafeInteger(offset) || offset < 0) throw new RangeError("invalid epay pagination");
     if (options.status !== undefined && options.status !== 0 && options.status !== 1) throw new RangeError("invalid epay status");
-    return this.#database.read(connection => (connection.prepare(`SELECT epay.* FROM epay_orders AS epay
-      JOIN payment_orders AS orders ON orders.order_id = epay.order_id
-      WHERE epay.site_id = ? AND (? IS NULL OR (orders.payment_status = 'CONFIRMED') = ?)
-      ORDER BY epay.created_at DESC, epay.trade_no DESC LIMIT ? OFFSET ?`)
-      .all(siteId, options.status ?? null, options.status ?? null, limit, offset) as unknown as OrderRow[]).map(mapOrder));
+    const page = options.status === undefined ? allOrders : filteredPages[options.status];
+    return this.#database.read(db => {
+      const rows = page(db, siteId).all(siteId, limit, offset) as unknown as OrderRow[];
+      return rows.map(mapOrder);
+    });
   }
 
   stats(siteId: string, now = Date.now()): { total: number; today: number; yesterday: number; paid: number; amountCents: number; todayAmountCents: number; yesterdayAmountCents: number } {
     siteClientIdSchema.parse(siteId);
-    const day = Math.floor((validTime(now) + 28_800_000) / 86_400_000) * 86_400_000 - 28_800_000;
+    const day = Math.floor((safeInteger(now) + 28_800_000) / 86_400_000) * 86_400_000 - 28_800_000;
     return this.#database.read(connection => {
-      const row = connection.prepare(`SELECT count(*) AS total,
-        coalesce(sum(epay.created_at >= ? AND epay.created_at < ?), 0) AS today,
-        coalesce(sum(epay.created_at >= ? AND epay.created_at < ?), 0) AS yesterday,
-        coalesce(sum(orders.payment_status = 'CONFIRMED'), 0) AS paid,
-        coalesce(sum(CASE WHEN orders.payment_status = 'CONFIRMED' AND epay.created_at >= ? AND epay.created_at < ? THEN orders.requested_amount_cents ELSE 0 END), 0) AS today_amount,
-        coalesce(sum(CASE WHEN orders.payment_status = 'CONFIRMED' AND epay.created_at >= ? AND epay.created_at < ? THEN orders.requested_amount_cents ELSE 0 END), 0) AS yesterday_amount,
-        coalesce(sum(CASE WHEN orders.payment_status = 'CONFIRMED' THEN orders.requested_amount_cents ELSE 0 END), 0) AS amount
-        FROM epay_orders AS epay JOIN payment_orders AS orders ON orders.order_id = epay.order_id WHERE epay.site_id = ?`)
-        .get(day, day + 86_400_000, day - 86_400_000, day, day, day + 86_400_000, day - 86_400_000, day, siteId) as Record<string, number | bigint>;
+      const row = siteTotals(connection).get({
+        site: siteId, today: day, yesterday: day - 86_400_000, tomorrow: day + 86_400_000,
+      }) as Record<string, number | bigint>;
       return { total: safeInteger(row.total!), today: safeInteger(row.today!), yesterday: safeInteger(row.yesterday!), paid: safeInteger(row.paid!),
         amountCents: safeInteger(row.amount!), todayAmountCents: safeInteger(row.today_amount!), yesterdayAmountCents: safeInteger(row.yesterday_amount!) };
     });
   }
 
-  #credentials(connection: DatabaseSync, site: SiteSnapshot): EpayCredentials {
-    const v1 = readCredential(connection, site.clientId, "v1_key");
-    const merchant = readCredential(connection, site.clientId, "v2_merchant");
-    const platform = readCredential(connection, site.clientId, "v2_platform");
-    return { ...snapshot(connection, site), site,
+  #credentials(state: ReturnType<typeof snapshot>): EpayCredentials {
+    const { site, configuration, v1, merchant, platform } = state;
+    return { ...configuration, site,
       v1Key: v1 ? this.#decrypt(v1) : null,
       merchantPrivateKey: merchant ? this.#decrypt(merchant) : null,
       platformPrivateKey: platform ? this.#decrypt(platform) : null,
@@ -312,8 +366,10 @@ export class EpayStore {
       v1Fingerprint: v1?.fingerprint ?? null, merchantFingerprint: merchant?.fingerprint ?? null, platformFingerprint: platform?.fingerprint ?? null };
   }
 
-  #rotateCredential(connection: DatabaseSync, siteId: string, purpose: EpayCredentialPurpose, audit: SettingsAuditContext | undefined, now: number): void {
-    const previous = readCredential(connection, siteId, purpose);
+  #issueCredential(
+    connection: DatabaseSync, siteId: string, purpose: EpayCredentialPurpose,
+    audit: SettingsAuditContext | undefined, now: number, previous?: CredentialRow,
+  ): void {
     const version = previous ? safeInteger(previous.key_version) + 1 : 1;
     const createdAt = Math.max(now, previous ? safeInteger(previous.created_at) : 0);
     let secret: string;
@@ -326,12 +382,19 @@ export class EpayStore {
       publicKey = pair.publicKey;
     }
     const encrypted = this.#cipher.encrypt(`epay:${siteId}:${purpose}`, version, secret);
-    if (previous) connection.prepare("UPDATE epay_credentials SET retired_at = ? WHERE credential_id = ?").run(createdAt, previous.credential_id);
-    connection.prepare(`INSERT INTO epay_credentials(credential_id, site_id, purpose, key_version, fingerprint,
+    if (previous) {
+      const result = connection.prepare(`
+        UPDATE epay_credentials SET retired_at = ?
+        WHERE credential_id = ? AND site_id = ? AND purpose = ? AND retired_at IS NULL
+      `).run(createdAt, previous.credential_id, siteId, purpose);
+      assertChangedOnce(result.changes, "epay credential retirement");
+    }
+    const inserted = connection.prepare(`INSERT INTO epay_credentials(credential_id, site_id, purpose, key_version, fingerprint,
       public_key, public_fingerprint, cipher_version, nonce, ciphertext, authentication_tag, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(randomUUID(), siteId, purpose, version, credentialFingerprint(purpose, secret), publicKey,
         publicKey ? publicKeyFingerprint(publicKey) : null, encrypted.cipherVersion, encrypted.nonce, encrypted.ciphertext, encrypted.authenticationTag, createdAt);
+    assertChangedOnce(inserted.changes, "epay credential creation");
     recordAudit(connection, audit, siteId, "epay.secret_rotated", createdAt, { purpose, key_version: version }, purpose, previous !== undefined);
   }
 
@@ -346,58 +409,60 @@ export class EpayStore {
       return secret;
     } finally { plaintext.fill(0); }
   }
-
-  #nativeSecret(connection: DatabaseSync, siteId: string, purpose: "api_secret" | "webhook_secret"): string {
-    const row = connection.prepare("SELECT * FROM site_secrets WHERE client_id = ? AND secret_name = ?").get(siteId, purpose) as unknown as NativeSecretRow | undefined;
-    if (!row) throw new SiteError("site_secret_missing", "请先生成网站 API 和通知密钥。");
-    const plaintext = this.#siteCipher.decrypt(siteId, purpose, safeInteger(row.secret_version), encryptedSecret(row));
-    try {
-      const secret = plaintext.toString("utf8");
-      const fingerprint = purpose === "api_secret" ? fingerprintApiSecret(secret) : fingerprintSecret(secret, "webhook-signing-key");
-      if (!isCanonicalSecret(secret) || fingerprint !== row.secret_fingerprint) throw new Error("website export secret fingerprint mismatch");
-      const active = purpose === "api_secret"
-        ? connection.prepare(`SELECT key.key_version FROM api_client_keys AS key JOIN api_client_config AS config ON config.client_id = key.client_id
-            AND config.key_version = key.key_version AND config.secret_fingerprint = key.secret_fingerprint
-            WHERE key.client_id = ? AND key.secret_fingerprint = ? AND key.retired_at IS NULL AND config.enabled = 1`).get(siteId, fingerprint)
-        : connection.prepare("SELECT key_version FROM webhook_signing_keys WHERE client_id = ? AND secret_fingerprint = ? AND retired_at IS NULL").get(siteId, fingerprint);
-      if (!active) throw new Error("website export secret does not match the active signing key");
-      return secret;
-    } finally { plaintext.fill(0); }
-  }
 }
+
+function updateConfiguration(
+  connection: DatabaseSync,
+  current: EpaySiteRow,
+  writtenAt: number,
+  v1Enabled = Number(current.v1_enabled) === 1,
+  v2Enabled = Number(current.v2_enabled) === 1,
+): void {
+  const result = connection.prepare(`
+    UPDATE epay_sites SET v1_enabled = ?, v2_enabled = ?, revision = revision + 1, updated_at = ?
+    WHERE site_id = ? AND revision = ?
+  `).run(Number(v1Enabled), Number(v2Enabled), writtenAt, current.site_id, current.revision);
+  assertChangedOnce(result.changes, "epay configuration update");
+}
+
+const insertMetadata = statementFor(`
+  INSERT INTO epay_orders(order_id, site_id, pid, protocol, param, request_fingerprint, return_url, created_at)
+  SELECT ?, site_id, pid, ?, ?, ?, ?, ? FROM epay_sites WHERE site_id = ?
+  RETURNING *
+`);
 
 export function insertEpayOrder(connection: DatabaseSync, input: InsertEpayOrderInput): EpayOrderMetadata {
   if (!connection.isTransaction) throw new Error("epay order metadata requires the order creation transaction");
   siteClientIdSchema.parse(input.siteId);
   if (input.protocol !== "epay_v1" && input.protocol !== "epay_v2") throw new RangeError("invalid epay protocol");
   if (!/^[0-9a-f]{64}$/.test(input.requestFingerprint)) throw new RangeError("invalid epay request fingerprint");
-  const config = requiredConfiguration(connection, input.siteId);
-  connection.prepare(`INSERT INTO epay_orders(order_id, site_id, pid, protocol, param, request_fingerprint, return_url, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`)
-    .run(input.orderId, input.siteId, config.pid, input.protocol, input.param, input.requestFingerprint, input.returnUrl, validTime(input.createdAt));
-  return readEpayOrder(connection, input.orderId)!;
+  const row = insertMetadata(connection).get(
+    input.orderId, input.protocol, input.param, input.requestFingerprint, input.returnUrl, safeInteger(input.createdAt), input.siteId,
+  ) as OrderRow | undefined;
+  if (!row) {
+    requiredConfiguration(connection, input.siteId);
+    throw new Error("epay order metadata was not written");
+  }
+  return mapOrder(row);
 }
 
-export function readEpayOrder(connection: DatabaseSync, orderId: string): EpayOrderMetadata | null {
-  const row = connection.prepare("SELECT * FROM epay_orders WHERE order_id = ?").get(orderId) as unknown as OrderRow | undefined;
-  return row ? mapOrder(row) : null;
-}
+export const readEpayOrder = readByKey("SELECT * FROM epay_orders WHERE order_id = ?", mapOrder);
+const byTradeNo = statementFor("SELECT * FROM epay_orders WHERE site_id = ? AND trade_no = ?");
+const byMerchantNo = statementFor(`
+  SELECT epay.* FROM payment_orders AS orders
+  JOIN epay_orders AS epay ON epay.order_id = orders.order_id AND epay.site_id = orders.api_client_id
+  WHERE orders.api_client_id = ? AND orders.merchant_order_no = ?
+`);
 
 export function findEpayOrder(connection: DatabaseSync, siteId: string, query: { tradeNo?: string; outTradeNo?: string }): EpayOrderMetadata | null {
   siteClientIdSchema.parse(siteId);
-  let row: OrderRow | undefined;
-  if (query.tradeNo !== undefined) {
-    if (!canonicalNumber(query.tradeNo)) return null;
-    row = connection.prepare("SELECT * FROM epay_orders WHERE site_id = ? AND trade_no = ?").get(siteId, query.tradeNo) as unknown as OrderRow | undefined;
-  } else if (query.outTradeNo !== undefined) {
-    row = connection.prepare(`SELECT epay.* FROM epay_orders AS epay JOIN payment_orders AS orders ON orders.order_id = epay.order_id
-      WHERE epay.site_id = ? AND orders.merchant_order_no = ?`).get(siteId, query.outTradeNo) as unknown as OrderRow | undefined;
-  }
+  const { tradeNo, outTradeNo } = query;
+  if (tradeNo !== undefined && !canonicalNumber(tradeNo)) return null;
+  const identifier = tradeNo ?? outTradeNo;
+  if (identifier === undefined) return null;
+  const lookup = tradeNo === undefined ? byMerchantNo : byTradeNo;
+  const row = lookup(connection).get(siteId, identifier) as OrderRow | undefined;
   return row ? mapOrder(row) : null;
-}
-
-export function hasEpaySchema(connection: DatabaseSync): boolean {
-  return !!connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'epay_sites'").get();
 }
 
 export function credentialFingerprint(purpose: EpayCredentialPurpose, secret: string): string {
@@ -406,33 +471,38 @@ export function credentialFingerprint(purpose: EpayCredentialPurpose, secret: st
 
 export function publicKeyFingerprint(key: string): string { return createHash("sha256").update(key).digest("hex"); }
 
-function requiredSite(connection: DatabaseSync, siteId: string): SiteSnapshot {
-  const site = readSite(connection, siteId);
-  if (!site) throw new SiteError("site_not_found", "业务网站不存在。");
-  return site;
-}
-
 function requiredConfiguration(connection: DatabaseSync, siteId: string): EpaySiteRow {
-  const row = connection.prepare("SELECT * FROM epay_sites WHERE site_id = ?").get(siteId) as unknown as EpaySiteRow | undefined;
+  const row = bySite(connection).get(siteId) as EpaySiteRow | undefined;
   if (!row) throw new EpayError("epay_not_configured", "易支付网站配置尚未初始化。");
   return row;
 }
 
-function readCredential(connection: DatabaseSync, siteId: string, purpose: EpayCredentialPurpose): CredentialRow | undefined {
-  return connection.prepare("SELECT * FROM epay_credentials WHERE site_id = ? AND purpose = ? AND retired_at IS NULL")
-    .get(siteId, purpose) as unknown as CredentialRow | undefined;
+function readKeys(connection: DatabaseSync, siteId: string) {
+  const rows = activeKeys(connection).all(siteId) as unknown as CredentialRow[];
+  return new Map(rows.map(row => [row.purpose, row]));
 }
 
-function snapshot(connection: DatabaseSync, site: SiteSnapshot): EpaySiteSnapshot {
-  const row = requiredConfiguration(connection, site.clientId);
-  const v1 = readCredential(connection, site.clientId, "v1_key");
-  const merchant = readCredential(connection, site.clientId, "v2_merchant");
-  const platform = readCredential(connection, site.clientId, "v2_platform");
-  return { siteId: site.clientId, clientId: site.apiClientId, pid: String(row.pid), revision: safeInteger(row.revision),
-    v1Enabled: Number(row.v1_enabled) === 1, v2Enabled: Number(row.v2_enabled) === 1,
-    v1KeyVersion: v1 ? safeInteger(v1.key_version) : 0, merchantKeyVersion: merchant ? safeInteger(merchant.key_version) : 0,
+// Keep encrypted rows private to the operation. Only the public projection
+// may be serialized or returned by settings reads.
+function snapshot(connection: DatabaseSync, site: SiteSnapshot, row = requiredConfiguration(connection, site.clientId)) {
+  const keys = readKeys(connection, site.clientId);
+  const v1 = keys.get("v1_key");
+  const merchant = keys.get("v2_merchant");
+  const platform = keys.get("v2_platform");
+  const configuration: EpaySiteSnapshot = {
+    siteId: site.clientId,
+    clientId: site.apiClientId,
+    pid: String(row.pid),
+    revision: safeInteger(row.revision),
+    v1Enabled: Number(row.v1_enabled) === 1,
+    v2Enabled: Number(row.v2_enabled) === 1,
+    v1KeyVersion: v1 ? safeInteger(v1.key_version) : 0,
+    merchantKeyVersion: merchant ? safeInteger(merchant.key_version) : 0,
     platformKeyVersion: platform ? safeInteger(platform.key_version) : 0,
-    merchantPublicKey: merchant?.public_key ?? null, platformPublicKey: platform?.public_key ?? null };
+    merchantPublicKey: merchant?.public_key ?? null,
+    platformPublicKey: platform?.public_key ?? null,
+  };
+  return { site, configuration, v1, merchant, platform };
 }
 
 function mapOrder(row: OrderRow): EpayOrderMetadata {
@@ -440,13 +510,13 @@ function mapOrder(row: OrderRow): EpayOrderMetadata {
     param: row.param, requestFingerprint: row.request_fingerprint, returnUrl: row.return_url, createdAt: safeInteger(row.created_at) };
 }
 
-function encryptedSecret(row: NativeSecretRow | CredentialRow) {
+function encryptedSecret(row: CredentialRow) {
   return { cipherVersion: safeInteger(row.cipher_version) as 1, nonce: Buffer.from(row.nonce),
     ciphertext: Buffer.from(row.ciphertext), authenticationTag: Buffer.from(row.authentication_tag) };
 }
 
 function requirePurpose(purpose: EpayCredentialPurpose): void {
-  if (!["v1_key", "v2_merchant", "v2_platform"].includes(purpose)) throw new RangeError("invalid epay credential purpose");
+  if (!purposes.includes(purpose)) throw new RangeError("invalid epay credential purpose");
 }
 
 function safeInteger(value: number | bigint): number {
@@ -455,7 +525,6 @@ function safeInteger(value: number | bigint): number {
   return number;
 }
 
-function validTime(now: number): number { return safeInteger(now); }
 function canonicalNumber(value: string): boolean { return /^[1-9]\d*$/.test(value) && Number.isSafeInteger(Number(value)); }
 function checkRevision(current: EpaySiteRow, expected: number): void {
   if (!Number.isSafeInteger(expected) || expected < 0 || safeInteger(current.revision) !== expected) {

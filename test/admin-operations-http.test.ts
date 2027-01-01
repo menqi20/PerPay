@@ -4,7 +4,7 @@ import { describe, it } from "node:test";
 
 import { adminRefundMarkHistory, adminRefundMarks, setAdminRefundMark } from "../src/database/admin-refund-mark-store.ts";
 import { adminWorkItemPage, ignoreAllAdminWorkItems } from "../src/http/admin-work-items.ts";
-import { signApiRequest } from "../src/security/api-signature.ts";
+import { signFixtureRequest } from "./native-requests.ts";
 import { API_SECRET, withHttpFixture, login, financialHeaders, postFinancial, responseData, responseErrorCode, readCount, type ReconciliationHttpFixture, type SessionAuth } from "./reconciliation-http-fixture.ts";
 import { seedLegacyDebitException } from "./legacy-debit-exception-fixture.ts";
 
@@ -20,8 +20,8 @@ async function okData<T>(response: Response): Promise<T> {
   assert.equal(response.status, 200, await response.clone().text()); return responseData<T>(response);
 }
 function signedHeaders(target: string) {
-  const signed = signApiRequest({ secret: Buffer.from(API_SECRET, "base64url"), method: "GET", target, body: Buffer.alloc(0), clientId: "default", timestamp: String(Math.floor(Date.now() / 1000)), nonce: randomBytes(32).toString("base64url") });
-  return { "x-perpay-signature-version": signed.version, "x-perpay-client-id": signed.clientId, "x-perpay-timestamp": signed.timestamp, "x-perpay-nonce": signed.nonce, "x-perpay-signature": signed.signature };
+  const signed = signFixtureRequest({ secret: API_SECRET, method: "GET", target, body: Buffer.alloc(0), clientId: "default", timestamp: String(Math.floor(Date.now() / 1000)), nonce: randomBytes(32).toString("base64url") });
+  return { "x-perpay-key-id": signed.keyId, "x-perpay-client-id": signed.clientId, "x-perpay-timestamp": signed.timestamp, "x-perpay-nonce": signed.nonce, "x-perpay-signature": signed.signature };
 }
 
 describe("administrator operation HTTP contracts", () => {
@@ -44,7 +44,7 @@ describe("administrator operation HTTP contracts", () => {
       const list = await okData<Array<Record<string, any>>>(await fixture.app.request("/api/admin/v1/orders", { headers: { cookie: auth.cookie } }));
       assert.deepEqual(list[0]?.refund_mark, first.refund_mark);
       const event = fixture.database.read((connection) => connection.prepare("SELECT outbox_event_id FROM outbox_events WHERE aggregate_id = ?").get(order.orderId)) as { outbox_event_id: string };
-      for (const path of ["/api/v1/orders/" + order.orderId, "/api/v1/orders/by-merchant-no/" + order.merchantOrderNo, "/api/v1/events/" + event.outbox_event_id]) {
+      for (const path of ["/api/v2/orders/" + order.orderId, "/api/v2/orders/by-merchant-no/" + order.merchantOrderNo, "/api/v2/events/" + event.outbox_event_id]) {
         const response = await fixture.app.request(path, { headers: signedHeaders(path) });
         assert.equal(response.status, 200, await response.clone().text());
         const text = await response.text(); assert.equal(text.includes("refund_mark"), false); assert.equal(text.includes("私有退款说明"), false);
@@ -149,7 +149,7 @@ describe("administrator operation HTTP contracts", () => {
       const claim = fixture.createOrder("resolve-ignored", 9999);
       fixture.reconciliation.settleManually({ financialOperationId: randomUUID(), orderId: claim.orderId, ledgerEntryId: resources[1]!.ledgerId, actorId: "admin", reason: "resolve an ignored financial exception" });
       const history = adminWorkItemPage(fixture.database, { type: "FINANCIAL_EXCEPTION", visibility: "IGNORED", cursor: null, limit: 200 });
-      assert.equal(history.items.find((item) => item.itemId === resources[1]!.id)?.ended, true);
+      assert.equal(history.items.find((item) => item.resource_id === resources[1]!.id)?.ended, true);
       const ended = await postFinancial(fixture.app, "/api/admin/v1/work-items/FINANCIAL_EXCEPTION/" + resources[1]!.id + "/actions/restore", auth, { operation_id: randomUUID() });
       assert.equal(ended.status, 409); assert.equal(await responseErrorCode(ended), "work_item_ended");
       assert.equal(fixture.database.integrityCheck().ok, true);

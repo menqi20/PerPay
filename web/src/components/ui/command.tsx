@@ -3,6 +3,7 @@
 import * as React from "react"
 import { Command as CommandPrimitive } from "cmdk"
 import { cn } from "cn"
+import { primitiveSlot, styledSlot } from "./styled-slot"
 
 import {
   Dialog,
@@ -17,21 +18,11 @@ import {
 } from "@/components/ui/input-group"
 import { SearchIcon, CheckIcon, Loader2Icon, XIcon } from "lucide-react"
 
-function Command({
-  className,
-  ...props
-}: React.ComponentProps<typeof CommandPrimitive>) {
-  return (
-    <CommandPrimitive
-      data-slot="command"
-      className={cn(
-        "flex size-full flex-col overflow-hidden rounded-xl! bg-popover p-1 text-popover-foreground",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const Command = primitiveSlot(
+  () => CommandPrimitive,
+  "command",
+  "flex size-full flex-col overflow-hidden rounded-xl! bg-popover p-1 text-popover-foreground"
+)
 
 function CommandDialog({
   title = "Command Palette",
@@ -162,7 +153,7 @@ function CommandList({
   return (
     <CommandPrimitive.List
       data-slot="command-list"
-      aria-label={ariaLabel}
+      label={ariaLabel}
       className={cn(
         "no-scrollbar max-h-72 scroll-py-2 overflow-x-hidden overflow-y-auto overscroll-contain pb-1.5 outline-none",
         className
@@ -172,34 +163,17 @@ function CommandList({
   )
 }
 
-function CommandEmpty({
-  className,
-  ...props
-}: React.ComponentProps<typeof CommandPrimitive.Empty>) {
-  return (
-    <CommandPrimitive.Empty
-      data-slot="command-empty"
-      className={cn("py-6 text-center text-sm", className)}
-      {...props}
-    />
-  )
-}
+const CommandEmpty = primitiveSlot(
+  () => CommandPrimitive.Empty,
+  "command-empty",
+  "py-6 text-center text-sm"
+)
 
-function CommandGroup({
-  className,
-  ...props
-}: React.ComponentProps<typeof CommandPrimitive.Group>) {
-  return (
-    <CommandPrimitive.Group
-      data-slot="command-group"
-      className={cn(
-        "overflow-hidden p-1 text-foreground **:[[cmdk-group-heading]]:px-2 **:[[cmdk-group-heading]]:py-1.5 **:[[cmdk-group-heading]]:text-xs **:[[cmdk-group-heading]]:font-medium **:[[cmdk-group-heading]]:text-muted-foreground",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const CommandGroup = primitiveSlot(
+  () => CommandPrimitive.Group,
+  "command-group",
+  "overflow-hidden p-1 text-foreground **:[[cmdk-group-heading]]:px-2 **:[[cmdk-group-heading]]:py-1.5 **:[[cmdk-group-heading]]:text-xs **:[[cmdk-group-heading]]:font-medium **:[[cmdk-group-heading]]:text-muted-foreground"
+)
 
 function CommandSeparator({
   className,
@@ -236,21 +210,11 @@ function CommandItem({
   )
 }
 
-function CommandShortcut({
-  className,
-  ...props
-}: React.ComponentProps<"span">) {
-  return (
-    <span
-      data-slot="command-shortcut"
-      className={cn(
-        "ml-auto text-xs tracking-widest text-muted-foreground group-data-selected/command-item:text-foreground",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const CommandShortcut = styledSlot(
+  "span",
+  "command-shortcut",
+  "ml-auto text-xs tracking-widest text-muted-foreground group-data-selected/command-item:text-foreground"
+)
 
 export {
   Command,

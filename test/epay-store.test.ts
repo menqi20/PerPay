@@ -149,6 +149,32 @@ test("failed epay credential rotation preserves configuration and existing secre
   } finally { f.close(); }
 });
 
+test("ignored EasyPay key and revision writes cannot leave a partial site or a success audit", async () => {
+  const f = await createSitePaymentFixture();
+  try {
+    const store = f.settings.epayStore()!;
+    const site = f.createSite("易支付事务");
+    const before = store.credentialsForSite(site.clientId)!;
+    const counts = () => f.database.read(db => db.prepare(`
+      SELECT (SELECT count(*) FROM sites) AS sites,
+             (SELECT count(*) FROM epay_credentials) AS credentials,
+             (SELECT count(*) FROM audit_events) AS audits
+    `).get());
+    const initial = counts();
+    for (const action of ["INSERT ON epay_credentials", "UPDATE ON epay_sites"]) {
+      f.database.write(db => db.exec(`CREATE TEMP TRIGGER skip_epay BEFORE ${action} BEGIN SELECT RAISE(IGNORE); END`));
+      assert.throws(() => store.rotate(site.clientId, "v1_key", before.revision, audit), /epay/i);
+      assert.throws(() => f.createSite("中断初始化"), /epay/i);
+      assert.deepEqual(store.credentialsForSite(site.clientId), before);
+      assert.deepEqual(counts(), initial);
+      f.database.write(db => db.exec("DROP TRIGGER temp.skip_epay"));
+    }
+    const rotated = store.rotate(site.clientId, "v1_key", before.revision, audit);
+    assert.equal(rotated.configuration.revision, before.revision + 1);
+    assert.equal(rotated.configuration.v1KeyVersion, before.v1KeyVersion + 1);
+  } finally { f.close(); }
+});
+
 test("compatibility metadata commits with the core order and is preserved in verified backups", async () => {
   const f = await createSitePaymentFixture();
   try {
@@ -166,6 +192,13 @@ test("compatibility metadata commits with the core order and is preserved in ver
     assert.equal(store.findOrder(site.clientId, { outTradeNo: request.merchant_order_no })!.orderId, created.order.orderId);
     assert.equal(store.findOrder(site.clientId, { tradeNo: stored.tradeNo, outTradeNo: "ignored" })!.orderId, created.order.orderId);
     assert.equal(store.findOrder("default", { tradeNo: stored.tradeNo }), null);
+    const sameNumber = f.orders.forSite("default").create({ ...request, amount_cents: 2400 }, undefined, {
+      ...metadata, siteId: "default", configurationRevision: store.get("default").revision,
+    });
+    const lookup = { outTradeNo: request.merchant_order_no };
+    assert.equal(store.findOrder("default", lookup)?.orderId, sameNumber.order.orderId);
+    assert.equal(store.findOrder(site.clientId, lookup)?.orderId, created.order.orderId);
+    assert.equal(store.findOrder(site.clientId, { ...lookup, tradeNo: "00" }), null);
     assert.equal(store.stats(site.clientId).total, 1);
     assert.equal(store.orders(site.clientId).length, 1);
     assert.equal(f.orders.forSite(site.clientId).create(request, undefined, metadata).created, false);
@@ -176,6 +209,16 @@ test("compatibility metadata commits with the core order and is preserved in ver
     assert.throws(() => f.orders.forSite(site.clientId).create({ ...request, idempotency_key: "second", merchant_order_no: "USR2NOabc123" }, undefined, metadata), /metadata failed/);
     assert.equal(f.database.read(db => db.prepare("SELECT count(*) AS count FROM payment_orders").get()!.count), before);
     f.database.read(db => db.exec("DROP TRIGGER fail_epay_order"));
+    f.database.write(db => db.exec("CREATE TEMP TRIGGER ignore_epay BEFORE INSERT ON epay_orders BEGIN SELECT RAISE(IGNORE); END"));
+    const retry = { ...request, idempotency_key: "retry", merchant_order_no: "retry", amount_cents: 1234 };
+    const create = () => f.orders.forSite(site.clientId).create(retry, undefined, metadata);
+    assert.throws(create, /epay/i);
+    assert.equal(f.database.read(db => db.prepare("SELECT count(*) AS count FROM payment_orders").get()!.count), before);
+    f.database.write(db => db.exec("DROP TRIGGER temp.ignore_epay"));
+    const recovered = create();
+    assert.ok(recovered.created);
+    assert.equal(store.order(recovered.order.orderId)?.pid, config.pid);
+    assert.equal(create().created, false);
     assert.equal(f.database.integrityCheck().ok, true);
     const path = join(f.config.backupDir, "epay-verified.sqlite3");
     await f.database.backup(path);
@@ -186,6 +229,34 @@ test("compatibility metadata commits with the core order and is preserved in ver
       assert.equal(backup.prepare("SELECT count(*) AS count FROM epay_credentials WHERE site_id = ?").get(site.clientId)!.count, 3n);
     } finally { backup.close(); }
   } finally { f.close(); }
+});
+
+test("paginates sparse EasyPay statuses by trade number on tied dates and excludes native payments", () => {
+  const db = new DatabaseSync(":memory:", { readBigInts: true });
+  try {
+    db.exec(`
+      CREATE TABLE payment_orders (order_id TEXT PRIMARY KEY, api_client_id TEXT, payment_status TEXT);
+      WITH RECURSIVE ids(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM ids WHERE n < 601)
+      INSERT INTO payment_orders
+        SELECT 'order-' || n, 'default', CASE WHEN n IN (5, 28, 601) THEN 'CONFIRMED' ELSE 'UNPAID' END FROM ids;
+      CREATE TABLE epay_orders AS
+        SELECT rowid trade_no, order_id, api_client_id site_id, 1 pid, 'epay_v1' protocol,
+               NULL param, '' request_fingerprint, NULL return_url, 1234 created_at
+        FROM payment_orders WHERE rowid <= 600;
+    `);
+    const store = new EpayStore({
+      read: fn => fn(db), write: () => assert.fail("read only"), instanceId: () => randomUUID(),
+    }, new Uint8Array(32));
+    const page = (status: 0 | 1, offset: number) =>
+      store.orders("default", { status, offset, limit: 1 }).map(order => order.tradeNo);
+    assert.deepEqual(page(1, 0), ["28"]);
+    assert.deepEqual(page(1, 1), ["5"]);
+    assert.deepEqual(page(1, 2), []);
+    db.exec("UPDATE payment_orders SET payment_status = CASE rowid WHEN 1 THEN 'DISPUTED' WHEN 3 THEN 'UNPAID' ELSE 'CONFIRMED' END");
+    assert.deepEqual(page(0, 0), ["3"]);
+    assert.deepEqual(page(0, 1), ["1"]);
+    assert.deepEqual(page(0, 2), []);
+  } finally { db.close(); }
 });
 
 test("payment confirmation time follows the active settlement through checkout closure and reassignment", async () => {

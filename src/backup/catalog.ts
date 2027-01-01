@@ -1,14 +1,17 @@
 import { createHash } from "node:crypto";
-import { constants as fsConstants, createReadStream } from "node:fs";
+import { constants as fsConstants, type BigIntStats } from "node:fs";
 import { lstat, open, opendir, type FileHandle } from "node:fs/promises";
-import { basename, dirname, resolve } from "node:path";
-import { isFileSystemError } from "../infrastructure/storage/fs.ts";
+import { resolve } from "node:path";
+import { isFileSystemError, sha256FileStream } from "../infrastructure/storage/fs.ts";
 import { describeSnapshot } from "./metadata.ts";
 import {
   LOCAL_BACKUP_NAME_PATTERN,
   RESTORE_SAFETY_BACKUP_SUFFIX,
+  fileIdentity,
+  findSqliteSidecar,
   parseBackupFilenameTimestamp,
-} from "./repository.ts";
+  safeBackupPath,
+} from "./files.ts";
 
 const MAXIMUM_BACKUP_FILES = 4_096;
 const MAXIMUM_DIRECTORY_ENTRIES = 16_384;
@@ -89,54 +92,16 @@ async function readCatalog(directory: string, fingerprints: Map<string, FileFing
   }
 
   const entries = await opendir(directory);
-  const items: BackupCatalogItem[] = [];
-  const names = new Set<string>();
+  const files = new Map<string, string>();
   let inspectedEntries = 0;
   try {
     await assertDirectoryIdentity(directory, identity);
     for await (const entry of entries) {
       if (++inspectedEntries > MAXIMUM_DIRECTORY_ENTRIES) throw new Error("too many backup directory entries");
-      const match = LOCAL_BACKUP_NAME_PATTERN.exec(entry.name);
-      if (match?.[1] === undefined || names.has(entry.name)) continue;
-      names.add(entry.name);
-      if (names.size > MAXIMUM_BACKUP_FILES) throw new Error("too many backup files");
-      const createdAt = parseBackupFilenameTimestamp(match[1]);
-      if (createdAt === null) continue;
-      const path = resolve(directory, entry.name);
-      if (basename(entry.name) !== entry.name || dirname(path) !== directory) {
-        throw new Error("backup path is outside the catalog directory");
-      }
-      let size: number | null = null;
-      let sha256: string | null = null;
-      let safetyBackup = false;
-      try {
-        const stat = await lstat(path, { bigint: true });
-        if (stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1n &&
-          stat.size > 0n && stat.size <= BigInt(Number.MAX_SAFE_INTEGER)) {
-          size = Number(stat.size);
-          const identity = fileIdentity(stat);
-          const cached = fingerprints.get(entry.name);
-          sha256 = await hasSqliteSidecars(path) ? null : cached?.identity === identity ? cached.sha256 : await hashBackup(path, identity);
-          if (sha256 !== null) fingerprints.set(entry.name, {
-            identity, sha256,
-            metadata: cached?.identity === identity ? cached.metadata : describeSnapshot(path, instanceId),
-          });
-          else fingerprints.delete(entry.name);
-          try {
-            const marker = await lstat(`${path}${RESTORE_SAFETY_BACKUP_SUFFIX}`);
-            safetyBackup = marker.isFile() && !marker.isSymbolicLink();
-          } catch (error) { if (!isFileSystemError(error, "ENOENT")) throw error; }
-        } else {
-          fingerprints.delete(entry.name);
-        }
-      } catch (error) {
-        fingerprints.delete(entry.name);
-        sha256 = null;
-        // Retention can remove a published file between enumeration and lstat.
-        if (isFileSystemError(error, "ENOENT")) continue;
-      }
-      const metadata = fingerprints.get(entry.name)?.metadata ?? { schema_version: null, restore_status: "unreadable" as const };
-      items.push(Object.freeze({ name: entry.name, created_at: createdAt, size_bytes: size, sha256, safety_backup: safetyBackup, ...metadata }));
+      const timestamp = LOCAL_BACKUP_NAME_PATTERN.exec(entry.name)?.[1];
+      if (timestamp === undefined) continue;
+      files.set(entry.name, timestamp);
+      if (files.size > MAXIMUM_BACKUP_FILES) throw new Error("too many backup files");
     }
   } finally {
     // Iteration closes the handle; an error before iteration must also close it.
@@ -145,30 +110,76 @@ async function readCatalog(directory: string, fingerprints: Map<string, FileFing
     });
   }
   await assertDirectoryIdentity(directory, identity);
-  for (const name of fingerprints.keys()) if (!names.has(name)) fingerprints.delete(name);
+  const items: BackupCatalogItem[] = [];
+  // The directory limits are checked before opening any files. Two readers
+  // share the iterator, bounding both file handles and hash buffers.
+  const pending = files.entries();
+  async function readFiles() {
+    for (const [name, stamp] of pending) {
+      const createdAt = parseBackupFilenameTimestamp(stamp);
+      if (createdAt === null) continue;
+      const path = safeBackupPath(directory, name);
+      if (!path) throw new Error("backup path is outside the catalog directory");
+      const previous = fingerprints.get(name);
+      fingerprints.delete(name);
+      let size: number | null = null;
+      let safetyBackup = false;
+      let file: FileFingerprint | undefined;
+      try {
+        const stat = await lstat(path, { bigint: true });
+        if (isBackupFile(stat)) {
+          size = Number(stat.size);
+          if (!await findSqliteSidecar(path)) {
+            const identity = fileIdentity(stat);
+            if (identity === previous?.identity) file = previous;
+            else {
+              const sha256 = await hashBackup(path, identity);
+              if (sha256 !== null) file = { identity, sha256, metadata: describeSnapshot(path, instanceId) };
+            }
+          }
+          safetyBackup = await hasSafetyMarker(path);
+        }
+      } catch (error) {
+        // Retention can remove a file during the scan.
+        if (isFileSystemError(error, "ENOENT")) continue;
+        file = undefined;
+      }
+      if (file) fingerprints.set(name, file);
+      items.push(Object.freeze({
+        name, created_at: createdAt, size_bytes: size, sha256: file?.sha256 ?? null,
+        safety_backup: safetyBackup, schema_version: file?.metadata.schema_version ?? null,
+        restore_status: file?.metadata.restore_status ?? "unreadable",
+      }));
+    }
+  }
+  await Promise.all([readFiles(), readFiles()]);
+  await assertDirectoryIdentity(directory, identity);
+  for (const name of fingerprints.keys()) if (!files.has(name)) fingerprints.delete(name);
   items.sort((left, right) => Date.parse(right.created_at) - Date.parse(left.created_at) ||
     (left.name < right.name ? 1 : left.name > right.name ? -1 : 0));
   return Object.freeze({ items: Object.freeze(items) });
 }
 
-export function fileIdentity(stat: { dev: bigint; ino: bigint; size: bigint; mtimeNs: bigint; ctimeNs: bigint }): string {
-  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+function isBackupFile(stat: BigIntStats): boolean {
+  return stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1n &&
+    stat.size > 0n && stat.size <= BigInt(Number.MAX_SAFE_INTEGER);
+}
+
+async function hasSafetyMarker(path: string): Promise<boolean> {
+  try {
+    const marker = await lstat(`${path}${RESTORE_SAFETY_BACKUP_SUFFIX}`);
+    return marker.isFile() && !marker.isSymbolicLink();
+  } catch (error) {
+    if (isFileSystemError(error, "ENOENT")) return false;
+    throw error;
+  }
 }
 
 async function hashBackup(path: string, identity: string): Promise<string | null> {
-  const hash = createHash("sha256");
-  for await (const chunk of createReadStream(path)) hash.update(chunk as Buffer);
+  const digest = await sha256FileStream(path);
   const after = await lstat(path, { bigint: true });
-  return after.isFile() && !after.isSymbolicLink() && after.nlink === 1n && fileIdentity(after) === identity && !await hasSqliteSidecars(path)
-    ? hash.digest("hex") : null;
-}
-
-async function hasSqliteSidecars(path: string): Promise<boolean> {
-  for (const suffix of ["-wal", "-shm", "-journal"]) {
-    try { await lstat(`${path}${suffix}`); return true; }
-    catch (error) { if (!isFileSystemError(error, "ENOENT")) throw error; }
-  }
-  return false;
+  return isBackupFile(after) && fileIdentity(after) === identity && !await findSqliteSidecar(path)
+    ? digest : null;
 }
 
 async function inspectDirectory(directory: string): Promise<DirectoryIdentity> {
@@ -190,12 +201,9 @@ export async function openBackupDownload(
   expectedSha256?: string,
 ): Promise<OpenedBackupDownload> {
   const match = LOCAL_BACKUP_NAME_PATTERN.exec(name);
-  if (match?.[1] === undefined || parseBackupFilenameTimestamp(match[1]) === null || basename(name) !== name) {
-    throw new BackupDownloadError(404, "backup_not_found", "备份文件不存在。");
-  }
   const directory = resolve(backupDirectory);
-  const path = resolve(directory, name);
-  if (dirname(path) !== directory) {
+  const path = match?.[1] && parseBackupFilenameTimestamp(match[1]) ? safeBackupPath(directory, name) : null;
+  if (!path) {
     throw new BackupDownloadError(404, "backup_not_found", "备份文件不存在。");
   }
   let dirIdentity: DirectoryIdentity;
@@ -216,16 +224,10 @@ export async function openBackupDownload(
     }
     throw new BackupDownloadError(503, "backup_unavailable", "备份文件暂时无法读取，请检查权限后重试。");
   }
-  if (
-    !preStat.isFile() ||
-    preStat.isSymbolicLink() ||
-    preStat.nlink !== 1n ||
-    preStat.size <= 0n ||
-    preStat.size > BigInt(Number.MAX_SAFE_INTEGER)
-  ) {
+  if (!isBackupFile(preStat)) {
     throw new BackupDownloadError(409, "backup_changed", "该备份文件当前不可稳定下载，请刷新后重试。");
   }
-  if (await hasSqliteSidecars(path)) {
+  if (await findSqliteSidecar(path)) {
     throw new BackupDownloadError(409, "backup_changed", "备份文件正在写入或存在未合并临时文件，请稍后重试。");
   }
   const openFlags =
@@ -248,23 +250,12 @@ export async function openBackupDownload(
   try {
     const openedStat = await handle.stat({ bigint: true });
     const expectedIdentity = fileIdentity(preStat);
-    if (
-      !openedStat.isFile() ||
-      openedStat.nlink !== 1n ||
-      openedStat.size <= 0n ||
-      openedStat.size > BigInt(Number.MAX_SAFE_INTEGER) ||
-      fileIdentity(openedStat) !== expectedIdentity
-    ) {
+    if (!isBackupFile(openedStat) || fileIdentity(openedStat) !== expectedIdentity) {
       throw new BackupDownloadError(409, "backup_changed", "备份文件已变化，请刷新备份列表后重试。");
     }
     const sha256 = await hashFileHandle(handle);
     const afterStat = await handle.stat({ bigint: true });
-    if (
-      !afterStat.isFile() ||
-      afterStat.nlink !== 1n ||
-      fileIdentity(afterStat) !== expectedIdentity ||
-      (await hasSqliteSidecars(path))
-    ) {
+    if (!isBackupFile(afterStat) || fileIdentity(afterStat) !== expectedIdentity || await findSqliteSidecar(path)) {
       throw new BackupDownloadError(409, "backup_changed", "备份文件在校验期间发生变化，请刷新后重试。");
     }
     try {
@@ -275,15 +266,9 @@ export async function openBackupDownload(
     if (expectedSha256 !== undefined && sha256 !== expectedSha256) {
       throw new BackupDownloadError(409, "backup_changed", "备份文件已变化，请刷新备份列表后重试。");
     }
-    let safetyBackup = false;
-    try {
-      const marker = await lstat(`${path}${RESTORE_SAFETY_BACKUP_SUFFIX}`);
-      safetyBackup = marker.isFile() && !marker.isSymbolicLink();
-    } catch (error) {
-      if (!isFileSystemError(error, "ENOENT")) {
-        throw new BackupDownloadError(503, "backup_unavailable", "备份文件状态暂时无法读取，请稍后重试。");
-      }
-    }
+    const safetyBackup = await hasSafetyMarker(path).catch(() => {
+      throw new BackupDownloadError(503, "backup_unavailable", "备份文件状态暂时无法读取，请稍后重试。");
+    });
     return Object.freeze({
       fileName: name,
       sizeBytes: Number(afterStat.size),

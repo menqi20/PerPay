@@ -125,7 +125,6 @@ const recordedSchemaMaximum = [
   ["1.1.1", 52],
   ["1.2.0", 54],
   ["1.2.1", 54],
-  ["1.3.0", 56],
 ];
 
 for (const [version, schemaMaximum] of recordedSchemaMaximum) {
@@ -142,6 +141,16 @@ for (const [version, schemaMaximum] of recordedSchemaMaximum) {
     }, schemaMaximum);
   });
 }
+
+test("internal builds pass development checks but cannot enter the tagged release workflow", () => {
+  const version = "2.0.0-alpha.1";
+  withVersionFiles(version, root => {
+    mkdirSync(join(root, "docs/releases"), { recursive: true });
+    writeFileSync(join(root, "docs/releases/v" + version + ".md"), "<!-- perpay:internal-only -->");
+    assert.deepEqual(inspectVersionFiles(root).errors, []);
+    assert.match(inspectVersionFiles(root, "v" + version).errors.join(), /internal-only/);
+  }, 55);
+});
 
 test("blocks draft release notes only for a stable tag", () => {
   for (const version of ["1.2.0", "1.2.0-rc.1"]) {

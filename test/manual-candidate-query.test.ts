@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { describe, it } from "node:test";
 import { readManualCandidates, type ManualCandidateKind, type ManualCandidateQuery } from "../src/reconciliation/manual-candidates.ts";
+import { ReconciliationStore } from "../src/reconciliation/store.ts";
 
 const id = (value: number) => `00000000-0000-4000-8000-${value.toString(16).padStart(12, "0")}`;
 
@@ -46,6 +47,26 @@ describe("manual candidate window query", () => {
     });
   }
 
+  it("reads manual orders from an order projection without events, sites or accounts", () => {
+    withProjection((db) => {
+      order(db, 1);
+      db.exec(`
+        ALTER TABLE payment_orders ADD COLUMN note TEXT;
+        ALTER TABLE payment_orders ADD COLUMN requested_amount_cents INTEGER DEFAULT 10001;
+        ALTER TABLE payment_orders ADD COLUMN received_amount_cents INTEGER;
+        ALTER TABLE payment_orders ADD COLUMN checkout_status TEXT DEFAULT 'OPEN';
+        ALTER TABLE payment_orders ADD COLUMN closed_at INTEGER;
+        ALTER TABLE payment_orders ADD COLUMN updated_at INTEGER DEFAULT 900;
+      `);
+      const store = new ReconciliationStore({ read: run => run(db), write: () => assert.fail("unexpected write") });
+      const query = { contextId: null, q: "", view: "all", limit: 10, position: null } as const;
+      const page = store.manualOrderPage(query, 1500);
+      assert.deepEqual(page?.items.map(({ record }) => [record.order_id, record.api_client_id, record.site_name]), [
+        [id(1), "site_a", null],
+      ]);
+    });
+  });
+
   it("keeps equal sort values stable across both views and directions", () => {
     withProjection((db) => {
       for (const value of [1, 2, 3]) { order(db, value); slot(db, value, 1100, 1800); }
@@ -61,6 +82,19 @@ describe("manual candidate window query", () => {
     });
   });
 
+  it("keeps dense same-price recommendations ordered even when a page needs older matches", () => {
+    withProjection((db) => {
+      for (let value = 1; value <= 100; value++) {
+        order(db, value);
+        if (value >= 98 || value <= 2) slot(db, value, 1100, 1800);
+      }
+      ledger(db, 101, 1500, 100);
+      const query = { contextId: id(101), q: "", view: "recommended", limit: 2, position: null } as const;
+      assert.deepEqual(pageIds(db, "orders", query), [100, 99, 98, 2, 1].map(id));
+      assert.deepEqual(pageIds(db, "orders", { ...query, q: id(1) }), [id(1)]);
+    });
+  });
+
   it("filters foreign-site and conflicting ledger evidence before pagination", () => {
     withProjection((db) => {
       order(db, 1, "site_a"); order(db, 2, "site_b"); slot(db, 1, 1100, 1800);
@@ -70,6 +104,60 @@ describe("manual candidate window query", () => {
       for (const view of ["recommended", "all"] as const) {
         const query = { contextId: id(1), q: "", view, limit: 1, position: null, siteClientId: "site_a" };
         assert.deepEqual(pageIds(db, "ledger-entries", query), [104, 101].map(id));
+      }
+    });
+  });
+
+  it("rebinds site evidence and current payment history on the same candidate page", () => {
+    withProjection((db) => {
+      order(db, 1, "site_a");
+      order(db, 2, "site_b");
+      ledger(db, 101, 1500, 100);
+      const read = (context: number, siteClientId: string) =>
+        readManualCandidates(db, "ledger-entries", {
+          contextId: id(context), siteClientId, q: "", view: "all", limit: 1, position: null,
+        })!.selections;
+
+      assert.equal(read(1, "site_a")[0]?.id, id(101));
+      db.prepare("INSERT INTO match_candidates VALUES (?, ?)").run(id(101), id(2));
+      assert.deepEqual(read(1, "site_a"), []);
+      assert.equal(read(2, "site_b")[0]?.id, id(101));
+
+      db.exec("BEGIN");
+      db.prepare("INSERT INTO payment_matches VALUES (?, ?, 'SETTLED', 'PRIMARY_SETTLEMENT')").run(id(101), id(2));
+      assert.deepEqual(read(2, "site_b"), []);
+      db.exec("UPDATE payment_matches SET status = 'REVERSED'");
+      assert.equal(read(2, "site_b")[0]?.recommendation?.ledgerMatchCount, 1);
+      db.exec("ROLLBACK");
+      assert.equal(read(2, "site_b")[0]?.recommendation?.ledgerMatchCount, 0);
+      assert.deepEqual(read(1, "site_a"), []);
+    });
+  });
+
+  it("pages by the selected copy even when copies straddle the read boundary", () => {
+    withProjection((db) => {
+      db.exec(`
+        CREATE TABLE alipay_account_generations (provider_account_key TEXT, account_id TEXT);
+        CREATE TABLE provider_account_bindings (provider_account_key TEXT, provider_endpoint TEXT, external_account_id TEXT);
+        CREATE TABLE collection_profiles (profile_id TEXT, code_payload TEXT);
+        INSERT INTO alipay_account_generations VALUES ('provider', 'a'), ('other', 'a');
+        INSERT INTO provider_account_bindings VALUES ('provider', 'prod', 'first'), ('other', 'prod', 'second');
+      `);
+      order(db, 1);
+      slot(db, 1, 1100, 1800);
+      for (let n = 101; n <= 421; n++) ledger(db, n, 1300 + n, 1);
+      const copy = db.prepare(`UPDATE ledger_entries
+        SET provider_account_key = 'other', external_event_id = ? WHERE ledger_entry_id = ?`);
+      ledger(db, 900, 1799, 1);
+      copy.run(id(101), id(900));
+      ledger(db, 901, 1420, 1);
+      copy.run(id(421), id(901));
+
+      for (const view of ["all", "recommended"] as const) {
+        const query = { contextId: id(1), view, limit: 6, q: "", position: null };
+        const expected = Array.from({ length: 321 }, (_, i) => id(421 - i));
+        assert.deepEqual(pageIds(db, "ledger-entries", query, expected.length), expected);
+        assert.deepEqual(pageIds(db, "ledger-entries", { ...query, q: id(900) }), [id(900)]);
       }
     });
   });
@@ -108,14 +196,19 @@ describe("manual candidate window query", () => {
   });
 });
 
-function pageIds(db: DatabaseSync, kind: ManualCandidateKind, query: ManualCandidateQuery): string[] {
+function pageIds(
+  db: DatabaseSync,
+  kind: ManualCandidateKind,
+  query: ManualCandidateQuery,
+  maximum = 10,
+): string[] {
   const ids: string[] = [];
   let position: ManualCandidateQuery["position"] = null;
   do {
     const page = readManualCandidates(db, kind, { ...query, position });
     assert.ok(page);
     ids.push(...page.selections.map((item) => item.id));
-    assert.ok(ids.length <= 10, "cursor did not advance");
+    assert.ok(ids.length <= maximum, "cursor did not advance");
     position = page.nextPosition;
   } while (position);
   return ids;
@@ -137,7 +230,10 @@ function withProjection(operation: (db: DatabaseSync) => void): void {
         external_event_id TEXT, alipay_order_no TEXT, merchant_order_no TEXT, other_account TEXT, trans_memo TEXT);
       CREATE TABLE collection_profile_provider_accounts (profile_id TEXT, provider_account_key TEXT);
       INSERT INTO collection_profile_provider_accounts VALUES ('profile', 'provider');
-      CREATE TABLE payment_matches (ledger_entry_id TEXT, order_id TEXT, status TEXT);
+      CREATE TABLE payment_matches (ledger_entry_id TEXT, order_id TEXT, status TEXT,
+        match_role TEXT NOT NULL DEFAULT 'PRIMARY_SETTLEMENT');
+      CREATE UNIQUE INDEX payment_matches_one_active_primary_order ON payment_matches(order_id)
+        WHERE match_role = 'PRIMARY_SETTLEMENT' AND status = 'SETTLED';
       CREATE TABLE admin_refund_marks (order_id TEXT, version INTEGER);
       CREATE TABLE admin_refund_mark_events (order_id TEXT, version INTEGER, marked INTEGER);
       CREATE TABLE match_candidates (ledger_entry_id TEXT, order_id TEXT);

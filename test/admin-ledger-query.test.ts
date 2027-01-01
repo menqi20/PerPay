@@ -395,6 +395,36 @@ describe("administrator grouped ledger queries", () => {
     } finally { f.close(); }
   });
 
+  it("pages the original source before later copies and uses encoded identity order on timestamp ties", () => {
+    const f = fixture();
+    try {
+      const ids = ["t", "t x", 't"', "t#", "t\\", "t0", "流水", "z"];
+      f.activate();
+      for (const id of ids) f.entry({ id });
+      f.activate();
+      for (const id of ids) f.record({ id, at: BASE + 1000 });
+      f.entry({ id: "later-only", at: BASE + 500 });
+      migrateAccountQueries(f);
+
+      const byKey = ids.toSorted((a, b) =>
+        Buffer.compare(Buffer.from(JSON.stringify(a)), Buffer.from(JSON.stringify(b))));
+      for (const sortOrder of ["asc", "desc"] as const) {
+        const seen: string[] = [];
+        let cursor: AdminLedgerQuery["cursor"] = null;
+        do {
+          const page = readAdminLedgerPage(f.owner, { environment: null, sortOrder, limit: 1, cursor });
+          const item = page.items[0]!;
+          seen.push(item.external_event_id);
+          assert.equal(item.source_record_count, item.external_event_id === "later-only" ? 1 : 2);
+          assert.ok(seen.length <= ids.length + 1);
+          cursor = page.next_cursor;
+        } while (cursor);
+        const chronological = [...byKey, "later-only"];
+        assert.deepEqual(seen, sortOrder === "asc" ? chronological : chronological.reverse());
+      }
+    } finally { f.close(); }
+  });
+
   it("keeps descending pagination stable when a later source disputes an already seen event's time", () => {
     const f = fixture();
     try {
@@ -855,6 +885,32 @@ describe("administrator grouped ledger queries", () => {
         if (query.sortBy === "amount_cents") assert.ok(explanation.includes("ledger_conflicts_entry_history_idx"), explanation);
       }
       assert.deepEqual(financialSnapshot(f.connection), before);
+    } finally { f.close(); }
+  });
+
+  it("seeks filtered groups by provider ID without mixing unrelated accounts that share it", async t => {
+    const f = fixture();
+    try {
+      f.activate();
+      const original = f.entry({ id: "shared-number" });
+      migrateAccountQueries(f);
+      const store = new AlipayAccountStore(f.owner as AppDatabase, f.masterKey);
+      const other = await new AlipayAccountService({ store }).create({
+        name: "另一收款账号", enabled: false, environment: "PRODUCTION", app_id: "independent-app",
+        code_payload: "https://qr.alipay.com/other-test-account",
+      }, { actorId: "admin" });
+      assert.ok(other.provider_account_key);
+      const record = recorder(f.ledger, () => other.provider_account_key!, f.tick);
+      assert.equal(record({ id: "shared-number", amount: 7777 }).kind, "created");
+
+      const prepared = t.mock.method(f.connection, "prepare");
+      const page = readAdminLedgerPage(f.owner, { environment: null, alipayAccountId: "default" });
+      assert.deepEqual(page.items.map(row => row.ledger_entry_id), [original.ledgerEntryId]);
+      assert.equal(page.items[0]!.source_record_count, 1);
+      assert.equal(page.items[0]!.amount_cents, 1234);
+      const sql = prepared.mock.calls.at(-1)!.arguments[0];
+      const plan = f.connection.prepare("EXPLAIN QUERY PLAN " + sql).all("default", 21);
+      assert.ok(plan.some(row => String(row.detail).includes("ledger_entries_external_group_idx")));
     } finally { f.close(); }
   });
 

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { Worker } from "node:worker_threads";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -133,6 +134,39 @@ describe("administrator audit HTTP", () => {
     } finally { test.close(); }
   });
 
+  it("withholds queued audit reads and their export receipt after logout", async t => {
+    const test = await fixture();
+    const stop = test.database.retainReader();
+    try {
+      const post = Worker.prototype.postMessage;
+      let revoke: () => void;
+      t.mock.method(Worker.prototype, "postMessage", function (this: Worker, job: unknown) {
+        post.call(this, job);
+        if (job && typeof job === "object" && "kind" in job && String(job.kind).startsWith("audit-")) revoke();
+      });
+      for (const exportCsv of [false, true]) {
+        const { headers, cookie } = await test.login();
+        const session = test.identity.authenticate(cookie.match(/perpay_session=([^;]+)/)![1]!)!;
+        revoke = () => test.identity.logout(session);
+        const response = exportCsv
+          ? await test.app.request("/api/admin/v1/audit-events/export", {
+            headers, method: "POST", body: JSON.stringify(test.exportBody),
+          }, test.network)
+          : await test.app.request("/api/admin/v1/audit-events", { headers }, test.network);
+        assert.equal(response.status, 401);
+        assert.equal(response.headers.get("cache-control"), "no-store");
+        const body = await response.json() as { error: { code: string } };
+        assert.equal(body.error.code, "session_invalid");
+      }
+      const receipt = test.database.read(db =>
+        db.prepare("SELECT 1 FROM audit_events WHERE action = 'audit.export_generated'").get());
+      assert.equal(receipt, undefined);
+    } finally {
+      await stop();
+      test.close();
+    }
+  });
+
   it("allows generated CSV reads in the isolated demo while keeping the export audit hook", async () => {
     const test = await fixture(true);
     try {
@@ -152,18 +186,23 @@ describe("administrator audit HTTP", () => {
       const headers = { "x-forwarded-for": "198.51.100.15", "user-agent": "Audit route observer", authorization: "Bearer DO_NOT_LOG_AUTHORIZATION" };
       const checkout = await app.request("/api/public/v1/checkouts/pct1_DO_NOT_LOG_CHECKOUT?secret=DO_NOT_LOG_QUERY", { headers }, test.network);
       assert.equal(checkout.status, 404);
-      const login = await app.request("/api/admin/v1/session/login", { method: "POST", headers: { ...headers, origin: test.config.publicOrigin, "content-type": "application/json", cookie: "unrelated=DO_NOT_LOG_COOKIE" },
+      const invalidToken = await app.request("/api/admin/v1/sites", { headers }, test.network);
+      assert.equal(invalidToken.status, 401);
+      const login = await app.request("/api/admin/v1/session/login", { method: "POST", headers: {
+        "x-forwarded-for": headers["x-forwarded-for"], origin: test.config.publicOrigin,
+        "content-type": "application/json", cookie: "unrelated=DO_NOT_LOG_COOKIE" },
         body: JSON.stringify({ password: "DO_NOT_LOG_PASSWORD_BODY" }) }, test.network);
       assert.equal(login.status, 401);
       recorder.flush();
       const rows = test.database.read(db => db.prepare("SELECT route,source_address,user_agent,http_status,details_json FROM activity_events ORDER BY sequence").all());
-      assert.equal(rows.length, 2);
+      assert.equal(rows.length, 3);
       assert.equal(rows[0]?.route, "/api/public/v1/checkouts/:token");
       assert.equal(rows[0]?.source_address, "198.51.100.15");
       assert.equal(rows[0]?.user_agent, "Audit route observer");
       assert.equal(Number(rows[0]?.http_status), 404);
       assert.equal(JSON.parse(String(rows[0]?.details_json)).error_code, "checkout_not_found");
-      assert.equal(JSON.parse(String(rows[1]?.details_json)).error_code, "invalid_credentials");
+      assert.equal(JSON.parse(String(rows[1]?.details_json)).error_code, "admin_token_invalid");
+      assert.equal(JSON.parse(String(rows[2]?.details_json)).error_code, "invalid_credentials");
       assert.equal(rows.some(row => Object.values(row).some(value => String(value).includes("DO_NOT_LOG"))), false);
     } finally { recorder.stop(); test.close(); }
   });

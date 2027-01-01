@@ -97,6 +97,15 @@ describe("multi-account collection", () => {
       const uniform = { ...rule, mode: "RANDOM" as const };
       assert.equal(collectionCandidates(uniform, [a!, b!], () => true, () => 0.49)[0]!.id, a!.id);
       assert.equal(collectionCandidates(uniform, [a!, b!], () => true, () => 0.5)[0]!.id, b!.id);
+
+      const c = { ...a!, id: "third" };
+      const values = [0.2, 0.5, 0];
+      let draws = 0;
+      const ordered = collectionCandidates({
+        ...rule, accounts: [...rule.accounts, { account_id: c.id, weight: 1 }],
+      }, [a!, b!, c], () => true, () => values[draws++]!);
+      assert.deepEqual(ordered.map(account => account.id), [b!.id, c.id, a!.id]);
+      assert.equal(draws, values.length);
     } finally { f.close(); }
   });
 
@@ -205,6 +214,8 @@ describe("multi-account collection", () => {
       assert.equal(runtime.accountHealth(f.second.id).collectionReady, true);
       assert.ok(runtime.status().maximumSuccessAgeMilliseconds);
       await runtime.beginAccountTransition(f.first.id);
+      assert.equal(runtime.ledgerManualScan(f.first.id).unavailable_reason, "transitioning");
+      assert.equal(runtime.ledgerManualScan().available, false, "a paused account must not redirect an unscoped request");
       assert.equal(runtime.accountHealth(f.second.id).collectionReady, true);
       await f.accounts.update(f.first.id, edit(f.first, { enabled: false }), keyAudit());
       await runtime.applyAccounts(f.first.id);

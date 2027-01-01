@@ -1,5 +1,8 @@
 import type { DatabaseSync } from "node:sqlite";
-import { assertSiteResource } from "../sites/admin-scope.ts";
+import { LEDGER_CONFLICT_STATUSES } from "../ledger/model.ts";
+import { WEBHOOK_DELIVERY_STATUSES } from "../notifications/model.ts";
+import { FINANCIAL_EXCEPTION_STATUSES } from "../reconciliation/model.ts";
+import { prepareSiteResourceCheck } from "../sites/admin-scope.ts";
 import {
   buildSiteInClause,
   normalizeSiteClientIds,
@@ -17,12 +20,14 @@ import {
 } from "../shared/list-query.ts";
 import { searchRows } from "../database/search.ts";
 import { deliverySearch, listKeyset, listSearch } from "../database/list-query.ts";
+import { deliveryColumns, deliveryPriority, deliveryTime, issueColumns, issueSources } from "../database/work-item-source.ts";
 import type { AppDatabase } from "../database/database.ts";
 import {
   ACTIVE_WORK_ITEMS_RUNTIME_CTES,
   activeWorkItemLivePredicate,
   ensureWorkItemsIndex,
   ensureWorkItemsSortIndex,
+  targetOriginRequirement,
   warmWorkItemsIndex,
 } from "../database/work-items-index.ts";
 import {
@@ -41,12 +46,16 @@ import {
   type AdminOperationContext,
 } from "../database/admin-operation-store.ts";
 
-export const ADMIN_WORK_ITEM_TYPES = [
-  "ALL",
-  "FINANCIAL_EXCEPTION",
-  "LEDGER_CONFLICT",
-  "NOTIFICATION_FAILURE",
-] as const;
+const workSources = {
+  FINANCIAL_EXCEPTION: issueSources.fe,
+  LEDGER_CONFLICT: issueSources.lc,
+  NOTIFICATION_FAILURE: {
+    kind: "NOTIFICATION_FAILURE", table: "webhook_deliveries", alias: "delivery", id: "delivery_id",
+  },
+} as const;
+const allSources = Object.values(workSources);
+const kindSchema = z.enum(allSources.map(source => source.kind));
+export const ADMIN_WORK_ITEM_TYPES = ["ALL", ...kindSchema.options] as const;
 export const ADMIN_WORK_ITEM_VISIBILITIES = ["ACTIVE", "IGNORED"] as const;
 export type AdminWorkItemType = (typeof ADMIN_WORK_ITEM_TYPES)[number];
 export type AdminWorkItemKind = Exclude<AdminWorkItemType, "ALL">;
@@ -70,11 +79,6 @@ export const ignoreAllWorkItemsSchema = z
 export const restoreWorkItemSchema = z
   .object({ operation_id: adminOperationIdSchema })
   .strict();
-const kindSchema = z.enum([
-  "FINANCIAL_EXCEPTION",
-  "LEDGER_CONFLICT",
-  "NOTIFICATION_FAILURE",
-]);
 export const workItemTargetSchema = z
   .object({
     type: kindSchema,
@@ -105,45 +109,13 @@ export interface AdminWorkItemCursor {
   readonly kind: AdminWorkItemKind;
   readonly itemId: string;
 }
-interface AdminWorkItemBase {
-  readonly kind: AdminWorkItemKind;
-  readonly itemId: string;
-  readonly providerAccountKey: string;
-  readonly createdAt: number;
-  readonly actionableAt: number;
-  readonly orderId: string | null;
-  readonly ledgerEntryId: string | null;
-  readonly ignoredAt: number | null;
-  readonly ignoredBy: string | null;
-  readonly ended: boolean;
-}
-export interface AdminFinancialExceptionWorkItem extends AdminWorkItemBase {
-  readonly kind: "FINANCIAL_EXCEPTION";
-  readonly status: "OPEN" | "RESOLVED";
-  readonly exceptionType: string;
-  readonly candidateId: string | null;
-}
-export interface AdminLedgerConflictWorkItem extends AdminWorkItemBase {
-  readonly kind: "LEDGER_CONFLICT";
-  readonly status: "OPEN" | "RESOLVED" | "IGNORED";
-  readonly conflictType: string;
-  readonly externalEventId: string | null;
-}
-export interface AdminNotificationFailureWorkItem extends AdminWorkItemBase {
-  readonly kind: "NOTIFICATION_FAILURE";
-  readonly status:
-    "PENDING" | "LEASED" | "RETRY_WAIT" | "ACKNOWLEDGED" | "DEAD_LETTER";
-  readonly eventType: string;
-  readonly attemptCount: number;
-  readonly nextAttemptAt: number;
-  readonly lastErrorCode: string | null;
-  readonly deadLetteredAt: number | null;
-  readonly updatedAt: number;
-}
-export type AdminWorkItem =
-  | AdminFinancialExceptionWorkItem
-  | AdminLedgerConflictWorkItem
-  | AdminNotificationFailureWorkItem;
+
+// The row decoder is the boundary between nullable SQL columns and typed work items.
+export type AdminWorkItem = ReturnType<typeof mapWorkItem>;
+export type AdminFinancialExceptionWorkItem = Extract<AdminWorkItem, { type: "FINANCIAL_EXCEPTION" }>;
+export type AdminLedgerConflictWorkItem = Extract<AdminWorkItem, { type: "LEDGER_CONFLICT" }>;
+export type AdminNotificationFailureWorkItem = Extract<AdminWorkItem, { type: "NOTIFICATION_FAILURE" }>;
+
 export interface AdminWorkItemPageInput {
   readonly apiClientId?: string;
   readonly apiClientIds?: readonly string[];
@@ -183,94 +155,92 @@ interface WorkItemRow {
   readonly sort_at: number | bigint;
 }
 
-// One projection drives tabs, home-page reminders, status counts, bulk selection and restore checks.
-const targetOriginSchemaCache = new WeakMap<DatabaseSync, boolean>();
+const deliveryJoins = `
+    JOIN webhook_targets AS target ON target.target_id = delivery.target_id
+    JOIN outbox_events AS outbox ON outbox.outbox_event_id = delivery.outbox_event_id
+    JOIN payment_orders AS orders ON orders.order_id = outbox.aggregate_id
+    JOIN collection_profiles AS profile ON profile.profile_id = orders.collection_profile_id
+    LEFT JOIN collection_profile_provider_accounts AS account ON account.profile_id = profile.profile_id`;
 
-function hasTargetOriginSchema(connection: DatabaseSync): boolean {
-  if (targetOriginSchemaCache.get(connection) === true) return true;
-  const row = connection
-    .prepare(
-      `SELECT (
-         EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sites')
-         AND EXISTS(SELECT 1 FROM pragma_table_info('webhook_targets') WHERE name = 'allowed_origin')
-         AND EXISTS(SELECT 1 FROM pragma_table_info('webhook_targets') WHERE name = 'api_client_id')
-       ) AS present`,
-    )
-    .get() as { present?: number | bigint } | undefined;
-  const present = Number(row?.present ?? 0) === 1;
-  if (present) targetOriginSchemaCache.set(connection, true);
-  return present;
-}
-
-// It includes ended records so ignored history survives the underlying resolution.
+// Direct reads share one projection. For ignored history the driving row is
+// already the state, including the time and operation that hid the reminder.
 export function workItemsCte(
   includeInactiveOrigin = false,
   activeOnly = false,
   ignoredOnly = false,
   deliveryKeyword = "",
+  prefix?: ReturnType<typeof listKeyset>,
+  type: AdminWorkItemType = "ALL",
 ): string {
-  const notificationActionable = actionableNotificationFailureSql(includeInactiveOrigin);
-  const matching = deliverySearch(deliveryKeyword, true);
-  const notificationWhere = ignoredOnly
-    ? "WHERE ig.kind = 'NOTIFICATION_FAILURE' AND ig.ignored = 1"
-    : activeOnly
-      ? "WHERE " + [matching.where, notificationActionable].filter(Boolean).join(" AND ")
-      : "";
-  return `
-  WITH resources AS (
-    SELECT 'FINANCIAL_EXCEPTION' AS kind, exception.exception_id AS item_id,
-      exception.provider_account_key, exception.status, exception.exception_type AS category,
-      exception.order_id, exception.ledger_entry_id, exception.candidate_id,
-      NULL AS external_event_id, NULL AS attempt_count, NULL AS next_attempt_at,
-      NULL AS last_error_code, NULL AS dead_lettered_at,
-      exception.created_at, exception.created_at AS actionable_at, NULL AS updated_at,
-      ${activeOnly ? "1" : "CASE WHEN exception.status = 'OPEN' AND exception.exception_type NOT IN ('UNMATCHED_DEBIT', 'UNLINKED_REFUND') THEN 1 ELSE 0 END"} AS actionable,
-      ${activeOnly ? "0" : "CASE WHEN exception.status = 'OPEN' AND exception.exception_type NOT IN ('UNMATCHED_DEBIT', 'UNLINKED_REFUND') THEN 0 ELSE 1 END"} AS ended
-    FROM ${ignoredOnly ? "admin_work_item_states AS ig CROSS JOIN financial_exceptions AS exception ON exception.exception_id = ig.item_id WHERE ig.kind = 'FINANCIAL_EXCEPTION' AND ig.ignored = 1" : `financial_exceptions AS exception${activeOnly ? "\n    WHERE exception.status = 'OPEN' AND exception.exception_type NOT IN ('UNMATCHED_DEBIT', 'UNLINKED_REFUND')" : ""}`}
-    UNION ALL
-    SELECT 'LEDGER_CONFLICT', conflict.conflict_id, conflict.provider_account_key,
-      conflict.status, conflict.conflict_type, NULL, conflict.existing_ledger_entry_id,
-      NULL, conflict.external_event_id, NULL, NULL, NULL, NULL,
-      conflict.created_at, conflict.created_at, NULL,
-      ${activeOnly ? "1" : "CASE WHEN conflict.status = 'OPEN' THEN 1 ELSE 0 END"},
-      ${activeOnly ? "0" : "CASE WHEN conflict.status = 'OPEN' THEN 0 ELSE 1 END"}
-    FROM ${ignoredOnly ? "admin_work_item_states AS ig CROSS JOIN ledger_conflicts AS conflict ON conflict.conflict_id = ig.item_id WHERE ig.kind = 'LEDGER_CONFLICT' AND ig.ignored = 1" : `ledger_conflicts AS conflict${activeOnly ? "\n    WHERE conflict.status = 'OPEN'" : ""}`}
-    UNION ALL
-    SELECT 'NOTIFICATION_FAILURE', delivery.delivery_id,
-      COALESCE(account.provider_account_key, profile.provider_account_key),
-      delivery.status, outbox.event_type, outbox.aggregate_id, NULL, NULL, NULL,
-      delivery.attempt_count, delivery.next_attempt_at, delivery.last_error_code, delivery.dead_lettered_at,
-      delivery.created_at,
-      CASE WHEN delivery.status = 'DEAD_LETTER' THEN COALESCE(delivery.dead_lettered_at, delivery.updated_at) ELSE delivery.updated_at END,
-      delivery.updated_at,
-      ${activeOnly ? "1" : `CASE WHEN ${notificationActionable} THEN 1 ELSE 0 END`},
-      ${activeOnly ? "0" : `CASE WHEN ${endedNotificationFailureSql(includeInactiveOrigin)} THEN 1 ELSE 0 END`}
-    FROM ${ignoredOnly ? "admin_work_item_states AS ig CROSS JOIN webhook_deliveries AS delivery ON delivery.delivery_id = ig.item_id" : "webhook_deliveries AS delivery"}
-    JOIN webhook_targets AS target ON target.target_id = delivery.target_id
-    JOIN outbox_events AS outbox ON outbox.outbox_event_id = delivery.outbox_event_id
-    JOIN payment_orders AS orders ON orders.order_id = outbox.aggregate_id
-    JOIN collection_profiles AS profile ON profile.profile_id = orders.collection_profile_id
-    LEFT JOIN collection_profile_provider_accounts AS account ON account.profile_id = profile.profile_id
-    ${notificationWhere}
-  ), work_items AS (
+  const sources = type === "ALL" ? allSources : [workSources[type]];
+  const ignoredBy = "(SELECT actor_id FROM admin_operation_log WHERE operation_id = state.operation_id)";
+  // A single source can use the driving state directly. Across a union,
+  // project the actor only after search has narrowed the candidate rows.
+  const directHistory = ignoredOnly && sources.length === 1;
+  const leading: string[] = [];
+  const rows = sources.map(source => {
+    const { table, alias, kind, id } = source;
+    const delivery = kind === "NOTIFICATION_FAILURE";
+    const priority = delivery ? deliveryPriority : "1";
+    const active = delivery ? actionableNotificationFailureSql(includeInactiveOrigin) : source.active;
+    const ended = delivery ? endedNotificationFailureSql(includeInactiveOrigin) : `(${active}) IS NOT TRUE`;
+    const flags = activeOnly
+      ? "1 AS actionable, 0 AS ended"
+      : `CASE WHEN ${active} THEN 1 ELSE 0 END AS actionable,
+         CASE WHEN ${ended} THEN 1 ELSE 0 END AS ended`;
+
+    if (prefix) {
+      leading.push(`SELECT '${kind}' AS kind, ${id} AS item_id, created_at,
+          ${delivery ? deliveryTime : "created_at"} AS actionable_at, ${priority} AS priority
+        FROM ${table} AS ${alias}`);
+    }
+    const data = prefix
+      ? `(SELECT * FROM ${table} WHERE ${id} IN (SELECT item_id FROM leading WHERE kind = '${kind}'))`
+      : table;
+    const from = ignoredOnly
+      ? `admin_work_item_states AS state CROSS JOIN ${table} AS ${alias} ON ${alias}.${id} = state.item_id`
+      : `${data} AS ${alias}`;
+    const keyword = delivery && deliveryKeyword ? deliverySearch(deliveryKeyword, true).where : "";
+    const where = ignoredOnly ? `state.kind = '${kind}' AND state.ignored = 1`
+      : activeOnly ? [keyword, active].filter(Boolean).join(" AND ") : "";
+    const history = directHistory ? `,
+        1 AS ignored, ${priority} AS priority, state.updated_at AS ignored_at,
+        ${ignoredBy} AS ignored_by` : "";
+    return `SELECT ${delivery ? deliveryColumns : issueColumns(source)}, ${flags}${history}
+      FROM ${from} ${delivery ? deliveryJoins : ""}
+      ${where ? "WHERE " + where : ""}`;
+  });
+
+  // The prefix must be ordered across all requested kinds before applying a limit.
+  const leadingCte = prefix ? `leading AS MATERIALIZED (
+    SELECT kind, item_id FROM (${leading.join(" UNION ALL ")})
+    ${prefix.where ? "WHERE " + prefix.where : ""} ORDER BY ${prefix.orderBy} LIMIT ?
+  ),` : "";
+  const resources = rows.join(" UNION ALL ");
+  if (directHistory) return `WITH ${leadingCte} work_items AS (${resources})`;
+  return `WITH ${leadingCte} resources AS (${resources}), work_items AS (
     SELECT resources.*, COALESCE(state.ignored, 0) AS ignored,
       CASE WHEN resources.kind != 'NOTIFICATION_FAILURE' OR resources.status = 'DEAD_LETTER' THEN 1 ELSE 0 END AS priority,
-      CASE WHEN state.ignored = 1 THEN state.updated_at ELSE NULL END AS ignored_at,
-      CASE WHEN state.ignored = 1 THEN operation.actor_id ELSE NULL END AS ignored_by
+      CASE WHEN state.ignored = 1 THEN state.updated_at END AS ignored_at,
+      CASE WHEN state.ignored = 1 THEN ${ignoredBy} END AS ignored_by
     FROM resources
     LEFT JOIN admin_work_item_states AS state ON state.kind = resources.kind AND state.item_id = resources.item_id
-    LEFT JOIN admin_operation_log AS operation ON operation.operation_id = state.operation_id
   )`;
 }
 
-export const WORK_ITEMS_CTE = workItemsCte(false);
-
 function workItemsCteFor(
   connection: DatabaseSync,
-  activeOnly = false,
-  ignoredOnly = false,
+  { type, visibility, keyword, prefix }: {
+    type?: AdminWorkItemType;
+    visibility?: AdminWorkItemVisibility;
+    keyword?: string;
+    prefix?: ReturnType<typeof listKeyset>;
+  } = {},
 ): string {
-  return workItemsCte(hasTargetOriginSchema(connection), activeOnly, ignoredOnly);
+  return workItemsCte(
+    targetOriginRequirement.supports(connection), visibility === "ACTIVE", visibility === "IGNORED",
+    keyword, prefix, type,
+  );
 }
 
 const ACTIVE_WORK_ITEMS = "ignored = 0 AND actionable = 1";
@@ -280,6 +250,21 @@ export interface AdminWorkItemSummary {
   readonly financial_exceptions: number;
   readonly ledger_conflicts: number;
   readonly notification_failures: number;
+}
+
+// Group by the covering index first. Site and sandbox eligibility can change without a delivery update.
+export function indexedWorkItemCounts(siteFilter?: string) {
+  const filter = siteFilter ? "WHERE " + siteFilter : "";
+  return `
+    ${ACTIVE_WORK_ITEMS_RUNTIME_CTES},
+    grouped AS (
+      SELECT site_id, kind, target_site_id, allowed_origin, target_profile_id, COUNT(*) AS n
+        FROM active_work_items ${filter}
+       GROUP BY site_id, kind, target_site_id, allowed_origin, target_profile_id
+    )
+    SELECT g.site_id, g.kind, g.n FROM grouped g
+    LEFT JOIN active_wi_site_origins s ON g.kind = 'NOTIFICATION_FAILURE' AND s.client_id = g.target_site_id
+    WHERE ${activeWorkItemLivePredicate("g", "s")}`;
 }
 
 /** Same ACTIVE view as the list, optionally scoped by one or more websites, without search or pagination. */
@@ -293,35 +278,20 @@ export function adminWorkItemSummary(
       : typeof clientScope === "string"
         ? normalizeSiteClientIds(clientScope)
         : normalizeSiteClientIds(undefined, clientScope.length > 0 ? clientScope : undefined);
-  const siteFilter = buildSiteInClause("api_client_id", clientIds);
-  const indexedSiteFilter = buildSiteInClause("site_id", clientIds);
-  return database.read((connection) => {
-    const row = (ensureWorkItemsIndex(connection)
-      ? connection.prepare(`
-          ${ACTIVE_WORK_ITEMS_RUNTIME_CTES},
-          grouped AS (
-            SELECT site_id, kind, target_site_id, allowed_origin, target_profile_id, COUNT(*) AS n
-              FROM active_work_items
-             ${indexedSiteFilter ? `WHERE ${indexedSiteFilter.where}` : ""}
-             GROUP BY site_id, kind, target_site_id, allowed_origin, target_profile_id
-          )
-          SELECT COALESCE(SUM(g.n), 0) AS total,
-            COALESCE(SUM(CASE WHEN g.kind = 'FINANCIAL_EXCEPTION' THEN g.n ELSE 0 END), 0) AS financial_exceptions,
-            COALESCE(SUM(CASE WHEN g.kind = 'LEDGER_CONFLICT' THEN g.n ELSE 0 END), 0) AS ledger_conflicts,
-            COALESCE(SUM(CASE WHEN g.kind = 'NOTIFICATION_FAILURE' THEN g.n ELSE 0 END), 0) AS notification_failures
-          FROM grouped AS g
-          LEFT JOIN active_wi_site_origins AS s
-            ON g.kind = 'NOTIFICATION_FAILURE' AND s.client_id = g.target_site_id
-         WHERE ${activeWorkItemLivePredicate("g", "s")}
-        `).get(...(indexedSiteFilter ? indexedSiteFilter.parameters : []))
-      : connection.prepare(workItemsCteFor(connection, true) + `
-          SELECT COUNT(*) AS total,
-            COALESCE(SUM(kind = 'FINANCIAL_EXCEPTION'), 0) AS financial_exceptions,
-            COALESCE(SUM(kind = 'LEDGER_CONFLICT'), 0) AS ledger_conflicts,
-            COALESCE(SUM(kind = 'NOTIFICATION_FAILURE'), 0) AS notification_failures
-          FROM work_items WHERE ${ACTIVE_WORK_ITEMS}
-            ${siteFilter ? `AND order_id IN (SELECT order_id FROM payment_orders WHERE ${siteFilter.where})` : ""}
-        `).get(...(siteFilter ? siteFilter.parameters : []))) as Record<keyof AdminWorkItemSummary, number | bigint>;
+  return database.read(connection => {
+    const indexed = ensureWorkItemsIndex(connection);
+    const filter = buildSiteInClause(indexed ? "site_id" : "api_client_id", clientIds);
+    const counts = indexed ? indexedWorkItemCounts(filter?.where) : `
+      ${workItemsCteFor(connection, { visibility: "ACTIVE" })}
+      SELECT kind, 1 AS n FROM work_items WHERE ${ACTIVE_WORK_ITEMS}
+        ${filter ? `AND order_id IN (SELECT order_id FROM payment_orders WHERE ${filter.where})` : ""}`;
+    const row = connection.prepare(`
+      SELECT COALESCE(SUM(n), 0) AS total,
+             COALESCE(SUM(n) FILTER (WHERE kind = 'FINANCIAL_EXCEPTION'), 0) AS financial_exceptions,
+             COALESCE(SUM(n) FILTER (WHERE kind = 'LEDGER_CONFLICT'), 0) AS ledger_conflicts,
+             COALESCE(SUM(n) FILTER (WHERE kind = 'NOTIFICATION_FAILURE'), 0) AS notification_failures
+        FROM (${counts})
+    `).get(...(filter?.parameters ?? [])) as Record<keyof AdminWorkItemSummary, number | bigint>;
     return Object.freeze({
       total: safeInteger(row.total),
       financial_exceptions: safeInteger(row.financial_exceptions),
@@ -345,57 +315,27 @@ function workItemSearch(q: string) {
     q,
   );
   if (!q) return direct;
-  const orders = listSearch(
-    ["searched_order.merchant_order_no", "searched_order.product_name"],
-    q,
-  );
+  const orders = listSearch(["searched_order.merchant_order_no", "searched_order.product_name"], q);
   const entries = listSearch(["searched_entry.external_event_id"], q);
-  const deliveries = listSearch(
-    ["searched_delivery.outbox_event_id", "searched_target.target_url"],
-    q,
-  );
+  const deliveries = listSearch(["searched_delivery.outbox_event_id", "searched_target.target_url"], q);
   return {
-    where:
-      "(" +
-      direct.where +
-      " OR EXISTS (SELECT 1 FROM payment_orders AS searched_order WHERE searched_order.order_id = work_items.order_id AND " +
-      orders.where +
-      ")" +
-      " OR EXISTS (SELECT 1 FROM ledger_entries AS searched_entry WHERE searched_entry.ledger_entry_id = work_items.ledger_entry_id AND " +
-      entries.where +
-      ")" +
-      " OR EXISTS (SELECT 1 FROM webhook_deliveries AS searched_delivery JOIN webhook_targets AS searched_target ON searched_target.target_id = searched_delivery.target_id WHERE work_items.kind = 'NOTIFICATION_FAILURE' AND searched_delivery.delivery_id = work_items.item_id AND " +
-      deliveries.where +
-      ")" +
-      ")",
-    parameters: [
-      ...direct.parameters,
-      ...orders.parameters,
-      ...entries.parameters,
-      ...deliveries.parameters,
-    ],
+    where: `(${direct.where}
+      OR EXISTS (SELECT 1 FROM payment_orders AS searched_order
+                  WHERE searched_order.order_id = work_items.order_id AND ${orders.where})
+      OR EXISTS (SELECT 1 FROM ledger_entries AS searched_entry
+                  WHERE searched_entry.ledger_entry_id = work_items.ledger_entry_id AND ${entries.where})
+      OR EXISTS (SELECT 1 FROM webhook_deliveries AS searched_delivery
+                   JOIN webhook_targets AS searched_target ON searched_target.target_id = searched_delivery.target_id
+                  WHERE work_items.kind = 'NOTIFICATION_FAILURE'
+                    AND searched_delivery.delivery_id = work_items.item_id AND ${deliveries.where}))`,
+    parameters: [...direct.parameters, ...orders.parameters, ...entries.parameters, ...deliveries.parameters],
   };
 }
 
+export function adminWorkItemPage(database: Pick<AppDatabase, "read">, input: AdminWorkItemPageInput): AdminWorkItemPage;
+export function adminWorkItemPage(database: Pick<AppDatabase, "read">, input: AdminWorkItemPageInput, signal: AbortSignal): Promise<AdminWorkItemPage>;
 export function adminWorkItemPage(
-  database: AppDatabase,
-  input: AdminWorkItemPageInput,
-): AdminWorkItemPage {
-  return readWorkItemPage(database, input);
-}
-
-export function searchAdminWorkItems(
-  database: AppDatabase,
-  input: AdminWorkItemPageInput,
-  signal: AbortSignal,
-): Promise<AdminWorkItemPage> {
-  return readWorkItemPage(database, input, signal);
-}
-
-function readWorkItemPage(database: AppDatabase, input: AdminWorkItemPageInput): AdminWorkItemPage;
-function readWorkItemPage(database: AppDatabase, input: AdminWorkItemPageInput, signal: AbortSignal): Promise<AdminWorkItemPage>;
-function readWorkItemPage(
-  database: AppDatabase,
+  database: Pick<AppDatabase, "read">,
   input: AdminWorkItemPageInput,
   signal?: AbortSignal,
 ): AdminWorkItemPage | Promise<AdminWorkItemPage> {
@@ -432,35 +372,31 @@ function readWorkItemPage(
     const search = workItemSearch(query.q);
     const toPage = (rows: WorkItemRow[]): AdminWorkItemPage => {
       const selected = rows.slice(0, input.limit);
+      const items = Object.freeze(selected.map(mapWorkItem));
       const last = selected.at(-1);
-      return {
-        items: Object.freeze(selected.map(mapWorkItem)),
-        nextCursor:
-          rows.length > input.limit && last
-            ? {
-                actionableAt: safeInteger(last.sort_at),
-                kind: last.kind,
-                itemId: last.item_id,
-                ...(input.query
-                  ? {
-                      position: {
-                        value: safeInteger(last.sort_at),
-                        keys: priority
-                          ? [String(safeInteger(last.priority)), last.kind, last.item_id]
-                          : [last.kind, last.item_id],
-                      },
-                    }
-                  : {}),
-              }
-            : null,
+      if (rows.length <= input.limit || !last) return { items, nextCursor: null };
+      const actionableAt = safeInteger(last.sort_at);
+      const keys = [last.kind, last.item_id];
+      if (priority && input.query) keys.unshift(String(safeInteger(last.priority)));
+      const nextCursor = {
+        actionableAt,
+        kind: last.kind,
+        itemId: last.item_id,
+        ...(input.query ? { position: { value: actionableAt, keys } } : {}),
       };
+      return { items, nextCursor };
     };
     // A separate read-only connection cannot see the writer's temporary tables.
     if (!signal && visibility === "ACTIVE" && ensureWorkItemsIndex(connection)) {
       ensureWorkItemsSortIndex(connection, query.sortBy);
-      const typeClause = input.type === "ALL" ? "" : "AND work_items.kind = ?";
-      const rows = connection
-        .prepare(`
+      const limit = input.limit + 1;
+      const windowSize = limit * 6;
+      const readIndexed = (prefix: boolean) => {
+        const source = prefix ? `(
+          SELECT rowid AS rid FROM active_work_items ${seek.where ? "WHERE " + seek.where : ""}
+          ORDER BY ${seek.orderBy} LIMIT ?
+        ) AS page CROSS JOIN active_work_items AS work_items ON work_items.rowid = page.rid` : "active_work_items AS work_items";
+        return connection.prepare(`
           ${ACTIVE_WORK_ITEMS_RUNTIME_CTES}
           SELECT work_items.*,
                  0 AS ignored,
@@ -469,48 +405,66 @@ function readWorkItemPage(
                  1 AS actionable,
                  0 AS ended,
                  work_items.${sort} AS sort_at
-            FROM active_work_items AS work_items
+            FROM ${source}
             LEFT JOIN active_wi_site_origins AS active_site
               ON work_items.kind = 'NOTIFICATION_FAILURE' AND active_site.client_id = work_items.target_site_id
            WHERE ${activeWorkItemLivePredicate("work_items", "active_site")}
-             ${typeClause}
-             ${seek.where ? "AND " + seek.where : ""}
+             ${!prefix && seek.where ? "AND " + seek.where : ""}
+             ${input.type === "ALL" ? "" : "AND work_items.kind = ?"}
              ${search.where ? "AND " + search.where : ""}
              ${indexedSiteFilter ? "AND " + indexedSiteFilter.where : ""}
            ORDER BY ${seek.orderBy} LIMIT ?
-        `)
-        .all(
-          ...(input.type === "ALL" ? [] : [input.type]),
+        `).all(
           ...seek.parameters,
+          ...(prefix ? [windowSize] : []),
+          ...(input.type === "ALL" ? [] : [input.type]),
           ...search.parameters,
-          ...(indexedSiteFilter ? indexedSiteFilter.parameters : []),
-          input.limit + 1,
+          ...(indexedSiteFilter?.parameters ?? []),
+          limit,
         ) as unknown as WorkItemRow[];
-      return toPage(rows);
+      };
+      // Small scopes are cheaper to sort directly. For a large scope, read a
+      // bounded prefix in cursor order. Only a full page plus one proves it is sufficient.
+      if (indexedSiteFilter && !query.q && !connection.isTransaction) {
+        const largeScope = connection.prepare(`
+          SELECT 1 FROM active_work_items AS work_items
+          WHERE ${indexedSiteFilter.where} LIMIT 1 OFFSET ?
+        `).get(...indexedSiteFilter.parameters, windowSize);
+        if (largeScope) {
+          const rows = readIndexed(true);
+          if (rows.length === limit) return toPage(rows);
+        }
+      }
+      return toPage(readIndexed(false));
     }
     const active = visibility === "ACTIVE";
     // Active notifications are filtered before the joins. Other kinds still use
     // the full work-item predicate, including ledger and candidate identifiers.
     const keyword = active && (input.type === "ALL" || input.type === "NOTIFICATION_FAILURE") ? query.q : "";
     const remainingSearch = keyword ? `(kind = 'NOTIFICATION_FAILURE' OR ${search.where})` : search.where;
-    const sql = workItemsCte(hasTargetOriginSchema(connection), active, !active, keyword) + `
+    const listing = (filter: string) => `
       SELECT *, ${sort} AS sort_at FROM work_items
-      WHERE (? = 'ALL' OR kind = ?) AND ${active ? ACTIVE_WORK_ITEMS : "ignored = 1"}
+      WHERE ${active ? ACTIVE_WORK_ITEMS : "ignored = 1"}
         ${seek.where ? "AND " + seek.where : ""}
-        ${remainingSearch ? "AND " + remainingSearch : ""}
+        ${filter ? "AND " + filter : ""}
         ${siteFilter ? `AND order_id IN (SELECT order_id FROM payment_orders WHERE ${siteFilter.where})` : ""}
       ORDER BY ${seek.orderBy} LIMIT ?`;
-    const parameters = [
-      ...deliverySearch(keyword, true).parameters,
-      input.type,
-      input.type,
+    const scope = { type: input.type, visibility };
+    const sql = workItemsCteFor(connection, { ...scope, keyword }) + listing(remainingSearch);
+    const filters = [
       ...seek.parameters,
       ...search.parameters,
       ...(siteFilter ? siteFilter.parameters : []),
       input.limit + 1,
     ];
+    const parameters = [...deliverySearch(keyword, true).parameters, ...filters];
+    const prefix = signal && active && query.q ? {
+      sql: workItemsCteFor(connection, { ...scope, prefix: seek }) + listing(search.where),
+      parameters: [...seek.parameters, Math.max(64, input.limit + 1), ...filters],
+      limit: input.limit,
+    } : undefined;
     return signal
-      ? searchRows<WorkItemRow>(connection, sql, parameters, signal).then(toPage)
+      ? searchRows<WorkItemRow>(connection, sql, parameters, signal, prefix).then(toPage)
       : toPage(connection.prepare(sql).all(...parameters) as unknown as WorkItemRow[]);
   });
 }
@@ -533,167 +487,144 @@ function priorityKeyset(position: ListPosition | null, order: "asc" | "desc") {
   };
 }
 
-/** Read reminder visibility in one query without changing the underlying resource state. */
+/** Only ignored reminders on this page need the live resource check. */
+function liveReminder(connection: DatabaseSync, kind: AdminWorkItemKind) {
+  const source = workSources[kind];
+  const { table, alias, id } = source;
+  const delivery = source.kind === "NOTIFICATION_FAILURE";
+  const live = delivery
+    ? `${endedNotificationFailureSql(targetOriginRequirement.supports(connection))} IS NOT TRUE`
+    : source.active;
+  return `SELECT 1 FROM ${table} AS ${alias} ${delivery ? deliveryJoins : ""}
+           WHERE ${alias}.${id} = state.item_id AND ${live}`;
+}
+
 export function adminIgnoredWorkItemIds(
   database: AppDatabase,
   kind: AdminWorkItemKind,
   ids: readonly string[],
+  activeOnly = false,
 ): ReadonlySet<string> {
-  if (ids.length === 0) return new Set();
-  return database.read(
-    (connection) =>
-      new Set(
-        (
-          connection
-            .prepare(
-              "SELECT item_id FROM admin_work_item_states WHERE kind = ? AND ignored = 1 AND item_id IN (SELECT value FROM json_each(?))",
-            )
-            .all(kind, JSON.stringify(ids)) as Array<{ item_id: string }>
-        ).map((row) => row.item_id),
-      ),
-  );
+  if (!ids.length) return new Set();
+  return database.read(connection => {
+    // Keep the bounded page outermost even when the visibility index covers the entire history.
+    const rows = connection.prepare(`
+      SELECT state.item_id FROM json_each(?) AS selected
+       CROSS JOIN admin_work_item_states AS state ON state.item_id = selected.value
+       WHERE state.kind = ? AND state.ignored = 1
+         ${activeOnly ? `AND EXISTS (${liveReminder(connection, kind)})` : ""}`
+    ).all(JSON.stringify(ids), kind) as Array<{ item_id: string }>;
+    return new Set(rows.map(row => row.item_id));
+  });
 }
 
-/** Read non-ended ignored reminder IDs using the shared work-item projection. */
-export function adminActiveIgnoredWorkItemIds(
-  database: AppDatabase,
-  kind: AdminWorkItemKind,
-  ids: readonly string[],
-): ReadonlySet<string> {
-  if (ids.length === 0) return new Set();
-  return database.read(
-    (connection) =>
-      new Set(
-        (
-          connection
-            .prepare(
-              workItemsCteFor(connection) +
-                "SELECT item_id FROM work_items WHERE kind = ? AND ignored = 1 AND ended = 0 AND item_id IN (SELECT value FROM json_each(?))",
-            )
-            .all(kind, JSON.stringify(ids)) as Array<{ item_id: string }>
-        ).map((row) => row.item_id),
-      ),
-  );
+export function adminActiveIgnoredWorkItemIds(database: AppDatabase, kind: AdminWorkItemKind, ids: readonly string[]) {
+  return adminIgnoredWorkItemIds(database, kind, ids, true);
 }
 
-function resolveWorkItemSiteId(connection: DatabaseSync, orderId: string | null): string | null {
-  if (!orderId) return null;
-  if (!connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sites'").get()) {
-    return null;
-  }
-  const row = connection
-    .prepare("SELECT api_client_id FROM payment_orders WHERE order_id = ?")
-    .get(orderId) as { api_client_id?: string | null } | undefined;
-  return typeof row?.api_client_id === "string" ? row.api_client_id : null;
+type WorkItemTarget = z.infer<typeof workItemTargetSchema>;
+type WorkItemMember = Pick<WorkItemRow, "kind" | "item_id">;
+type WorkItemState = Pick<WorkItemRow, "order_id" | "ignored" | "ended" | "actionable"> & {
+  readonly site_id: string | null;
+};
+
+function hasSites(connection: DatabaseSync) {
+  return !!connection.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sites'").get();
 }
 
-function assertWorkItemInSiteScope(
-  connection: DatabaseSync,
-  clientId: string,
-  kind: AdminWorkItemKind,
-  resourceId: string,
-): void {
+function assertScopedKind(kind: AdminWorkItemKind) {
   if (kind === "LEDGER_CONFLICT") {
-    throw new AdminOperationError(
-      404,
-      "work_item_not_found",
-      "账本冲突请到「待处理（全部网站）」处理",
-    );
-  }
-  const hasSitesTable = !!connection
-    .prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sites'")
-    .get();
-  if (hasSitesTable) {
-    assertSiteResource(
-      connection,
-      clientId,
-      kind === "NOTIFICATION_FAILURE" ? "delivery" : "exception",
-      resourceId,
-    );
-    return;
-  }
-  const row = connection
-    .prepare(
-      workItemsCteFor(connection) +
-        "SELECT order_id FROM work_items WHERE kind = ? AND item_id = ?",
-    )
-    .get(kind, resourceId) as { order_id: string | null } | undefined;
-  if (
-    !row?.order_id ||
-    !connection
-      .prepare("SELECT 1 FROM payment_orders WHERE order_id = ? AND api_client_id = ?")
-      .get(row.order_id, clientId)
-  ) {
-    throw new AdminOperationError(404, "order_not_found", "当前网站下不存在该记录");
+    throw new AdminOperationError(404, "work_item_not_found", "账本冲突请到「待处理（全部网站）」处理");
   }
 }
 
-function assertWorkItemInAnySiteScope(
-  connection: DatabaseSync,
-  clientIds: readonly string[],
-  kind: AdminWorkItemKind,
-  resourceId: string,
-): void {
-  if (clientIds.length === 1) {
-    assertWorkItemInSiteScope(connection, clientIds[0]!, kind, resourceId);
-    return;
-  }
-  if (kind === "LEDGER_CONFLICT") {
-    throw new AdminOperationError(
-      404,
-      "work_item_not_found",
-      "账本冲突请到「待处理（全部网站）」处理",
-    );
-  }
-  const row = connection
-    .prepare(
-      workItemsCteFor(connection) +
-        "SELECT order_id FROM work_items WHERE kind = ? AND item_id = ?",
-    )
-    .get(kind, resourceId) as { order_id: string | null } | undefined;
-  const orderSiteId = row?.order_id ? resolveWorkItemSiteId(connection, row.order_id) : null;
-  if (!orderSiteId || !clientIds.includes(orderSiteId)) {
-    throw new AdminOperationError(404, "order_not_found", "所选网站筛选范围内不存在该记录");
-  }
+function siteTargetCheck(connection: DatabaseSync, clientId: string, sites = hasSites(connection)) {
+  const check = sites ? prepareSiteResourceCheck(connection, clientId) : null;
+  return ({ type, resource_id }: WorkItemTarget) => {
+    assertScopedKind(type);
+    if (check) {
+      check(type === "NOTIFICATION_FAILURE" ? "delivery" : "exception", resource_id);
+      return;
+    }
+    const row = connection.prepare(workItemsCteFor(connection) + `
+      SELECT 1 FROM work_items w JOIN payment_orders o ON o.order_id = w.order_id
+       WHERE w.kind = ? AND w.item_id = ? AND o.api_client_id = ?`,
+    ).get(type, resource_id, clientId);
+    if (!row) throw new AdminOperationError(404, "order_not_found", "当前网站下不存在该记录");
+  };
 }
 
-function validateTargetWorkItem(
+function mutableWorkItems(
   connection: DatabaseSync,
-  kind: AdminWorkItemKind,
-  resourceId: string,
-  siteClientIds: readonly string[],
-): WorkItemRow {
-  if (siteClientIds.length > 0) {
-    assertWorkItemInAnySiteScope(connection, siteClientIds, kind, resourceId);
+  targets: readonly WorkItemTarget[],
+  filters: readonly string[],
+  action: "ignore" | "restore",
+) {
+  const sites = hasSites(connection);
+  // Site paths authorize targets before replay. Global filters apply only to new selections.
+  const check = filters.length === 1 ? siteTargetCheck(connection, filters[0]!, sites) : null;
+  const lookup = connection.prepare(workItemsCteFor(connection) + `
+    SELECT order_id, ignored, ended, actionable,
+           ${sites ? "(SELECT api_client_id FROM payment_orders o WHERE o.order_id = w.order_id)" : "NULL"} AS site_id
+      FROM work_items w WHERE kind = ? AND item_id = ?`);
+  return targets.map(target => {
+    check?.(target);
+    if (filters.length > 1) assertScopedKind(target.type);
+    const row = lookup.get(target.type, target.resource_id) as WorkItemState | undefined;
+    if (filters.length > 1 && (!row?.site_id || !filters.includes(row.site_id))) {
+      throw new AdminOperationError(404, "order_not_found", "所选网站筛选范围内不存在该记录");
+    }
+    if (!row) throw new AdminOperationError(404, "work_item_not_found", "提醒对应的记录不存在");
+    if (Number(row.ended) === 1) {
+      throw new AdminOperationError(409, "work_item_ended",
+        action === "ignore" ? "提醒已结束，无需忽略" : "提醒已结束，无需恢复提醒");
+    }
+    if (Number(row.ignored) === 0 && Number(row.actionable) === 0) {
+      throw new AdminOperationError(404, "work_item_not_found",
+        action === "ignore" ? "该记录当前没有可忽略的待处理提醒" : "该记录当前没有可恢复的提醒");
+    }
+    return { ...row, kind: target.type, item_id: target.resource_id };
+  });
+}
+
+function siteScopeFields(siteIds: readonly string[]) {
+  if (siteIds.length === 1) return { api_client_id: siteIds[0]! };
+  return siteIds.length > 1 ? { api_client_ids: siteIds } : {};
+}
+
+function recordIgnored(
+  connection: DatabaseSync,
+  context: AdminOperationContext,
+  fingerprint: string,
+  result: IgnoreAllResult | IgnoreSelectedResult,
+  members: readonly WorkItemMember[],
+  auditSiteId: string | null,
+  auditDetails: Readonly<Record<string, unknown>>,
+) {
+  const now = adminOperationTime(connection, context.now);
+  recordAdminOperation(connection, {
+    operationId: result.operation_id,
+    action: "work_items.ignore_all",
+    requestFingerprint: fingerprint,
+    result,
+    now,
+    context,
+    membershipFingerprint: adminFingerprint(members),
+    ...(auditSiteId ? { auditSiteId } : {}),
+    auditDetails,
+  });
+  if (!members.length) return;
+  const member = connection.prepare(
+    "INSERT INTO admin_work_item_operations(operation_id, kind, item_id) VALUES (?, ?, ?)",
+  );
+  const state = connection.prepare(`
+    INSERT INTO admin_work_item_states(kind, item_id, ignored, operation_id, updated_at)
+    VALUES (?, ?, 1, ?, ?)
+    ON CONFLICT(kind, item_id) DO UPDATE SET ignored = 1, operation_id = excluded.operation_id, updated_at = excluded.updated_at`);
+  for (const item of members) {
+    member.run(result.operation_id, item.kind, item.item_id);
+    state.run(item.kind, item.item_id, result.operation_id, now);
   }
-  const item = connection
-    .prepare(
-      workItemsCteFor(connection) +
-        "SELECT * FROM work_items WHERE kind = ? AND item_id = ?",
-    )
-    .get(kind, resourceId) as WorkItemRow | undefined;
-  if (!item) {
-    throw new AdminOperationError(
-      404,
-      "work_item_not_found",
-      "提醒对应的记录不存在",
-    );
-  }
-  if (Number(item.ended) === 1) {
-    throw new AdminOperationError(
-      409,
-      "work_item_ended",
-      "提醒已结束，无需忽略",
-    );
-  }
-  if (Number(item.ignored) === 0 && Number(item.actionable) === 0) {
-    throw new AdminOperationError(
-      404,
-      "work_item_not_found",
-      "该记录当前没有可忽略的待处理提醒",
-    );
-  }
-  return item;
 }
 
 export interface IgnoreAllResult {
@@ -706,23 +637,20 @@ export interface IgnoreAllResult {
   readonly resource_id?: string;
 }
 export function ignoreAllAdminWorkItems(
-  database: AppDatabase,
+  database: Pick<AppDatabase, "write">,
   input: z.infer<typeof ignoreAllWorkItemsSchema>,
   context: AdminOperationContext,
 ): IgnoreAllResult {
   const parsed = ignoreAllWorkItemsSchema.parse(input);
   const siteIds = normalizeSiteClientIds(parsed.api_client_id, parsed.api_client_ids);
-  const siteFilter = buildSiteInClause("api_client_id", siteIds);
-  const siteScopeFields =
-    siteIds.length === 1
-      ? { api_client_id: siteIds[0]! }
-      : siteIds.length > 1
-        ? { api_client_ids: siteIds }
-        : {};
+  const scope = siteScopeFields(siteIds);
+  const target = parsed.resource_id
+    ? { type: parsed.type as AdminWorkItemKind, resource_id: parsed.resource_id }
+    : null;
   const q = parsed.q ?? "";
   const fingerprint = adminFingerprint({
     type: parsed.type,
-    ...siteScopeFields,
+    ...scope,
     ...(q ? { q } : {}),
     ...(parsed.resource_id ? { resource_id: parsed.resource_id } : {}),
   });
@@ -733,14 +661,7 @@ export function ignoreAllAdminWorkItems(
     ) {
       throw new AdminOperationError(409, "site_scope_conflict", "批量忽略范围与当前网站不一致");
     }
-    if (parsed.resource_id && context.expectedClientId) {
-      assertWorkItemInSiteScope(
-        connection,
-        context.expectedClientId,
-        parsed.type as AdminWorkItemKind,
-        parsed.resource_id,
-      );
-    }
+    if (target && context.expectedClientId) siteTargetCheck(connection, context.expectedClientId)(target);
     const replay = replayAdminOperation<IgnoreAllResult>(
       connection,
       parsed.operation_id,
@@ -749,72 +670,43 @@ export function ignoreAllAdminWorkItems(
       context.actorId,
     );
     if (replay) return replay;
-    let singleRow: WorkItemRow | undefined;
-    if (parsed.resource_id) {
-      singleRow = validateTargetWorkItem(
-        connection,
-        parsed.type as AdminWorkItemKind,
-        parsed.resource_id,
-        siteIds,
-      );
+    const singleRow = target
+      ? mutableWorkItems(connection, [target], context.expectedClientId ? [] : siteIds, "ignore")[0]
+      : undefined;
+    let members: WorkItemMember[];
+    if (singleRow && !q) {
+      members = Number(singleRow.ignored) === 0 ? [{ kind: singleRow.kind, item_id: singleRow.item_id }] : [];
+    } else {
+      const search = workItemSearch(q);
+      const siteFilter = buildSiteInClause("api_client_id", siteIds);
+      members = connection.prepare(
+        workItemsCteFor(connection, { visibility: "ACTIVE", type: parsed.type }) +
+        "SELECT kind, item_id FROM work_items WHERE " + ACTIVE_WORK_ITEMS +
+        (search.where ? " AND " + search.where : "") +
+        (siteFilter ? ` AND order_id IN (SELECT order_id FROM payment_orders WHERE ${siteFilter.where})` : "") +
+        (parsed.resource_id ? " AND item_id = ?" : "") +
+        " ORDER BY kind, item_id",
+      ).all(
+        ...search.parameters, ...(siteFilter?.parameters ?? []),
+        ...(parsed.resource_id ? [parsed.resource_id] : []),
+      ) as WorkItemMember[];
     }
-    const search = workItemSearch(q);
-    const members = parsed.resource_id && !q
-      ? (Number(singleRow!.ignored) === 0
-          ? [{ kind: singleRow!.kind, item_id: singleRow!.item_id }]
-          : [])
-      : (connection
-          .prepare(
-            workItemsCteFor(connection) +
-              "SELECT kind, item_id FROM work_items WHERE ignored = 0 AND actionable = 1 AND (? = 'ALL' OR kind = ?) " +
-              (search.where ? "AND " + search.where : "") +
-              (siteFilter ? ` AND order_id IN (SELECT order_id FROM payment_orders WHERE ${siteFilter.where})` : "") +
-              (parsed.resource_id ? " AND item_id = ?" : "") +
-              " ORDER BY kind, item_id",
-          )
-          .all(parsed.type, parsed.type, ...search.parameters, ...(siteFilter ? siteFilter.parameters : []), ...(parsed.resource_id ? [parsed.resource_id] : [])) as Array<{
-          kind: AdminWorkItemKind;
-          item_id: string;
-        }>);
-    const now = adminOperationTime(connection, context.now);
     const result: IgnoreAllResult = {
       operation_id: parsed.operation_id,
       type: parsed.type,
       ignored_count: members.length,
-      ...siteScopeFields,
+      ...scope,
       ...(q ? { q } : {}),
       ...(parsed.resource_id ? { resource_id: parsed.resource_id } : {}),
     };
-    const inferredSiteId =
-      (siteIds.length === 1 ? siteIds[0]! : null) ??
-      (singleRow ? resolveWorkItemSiteId(connection, singleRow.order_id) : null);
-    recordAdminOperation(connection, {
-      operationId: parsed.operation_id,
-      action: "work_items.ignore_all",
-      requestFingerprint: fingerprint,
-      result,
-      now,
-      context,
-      membershipFingerprint: adminFingerprint(members),
-      ...(inferredSiteId ? { auditSiteId: inferredSiteId } : {}),
-      auditDetails: {
-        ignore_scope: parsed.resource_id ? "single" : "all",
-        type: parsed.type,
-        ignored_count: members.length,
-        ...siteScopeFields,
-        ...(parsed.resource_id ? { resource_id: parsed.resource_id } : {}),
-      },
+    const auditSiteId = scope.api_client_id ?? singleRow?.site_id ?? null;
+    recordIgnored(connection, context, fingerprint, result, members, auditSiteId, {
+      ignore_scope: parsed.resource_id ? "single" : "all",
+      type: parsed.type,
+      ignored_count: members.length,
+      ...scope,
+      ...(parsed.resource_id ? { resource_id: parsed.resource_id } : {}),
     });
-    const member = connection.prepare(
-      "INSERT INTO admin_work_item_operations(operation_id, kind, item_id) VALUES (?, ?, ?)",
-    );
-    const state =
-      connection.prepare(`INSERT INTO admin_work_item_states(kind, item_id, ignored, operation_id, updated_at) VALUES (?, ?, 1, ?, ?)
-      ON CONFLICT(kind, item_id) DO UPDATE SET ignored = 1, operation_id = excluded.operation_id, updated_at = excluded.updated_at`);
-    for (const item of members) {
-      member.run(parsed.operation_id, item.kind, item.item_id);
-      state.run(item.kind, item.item_id, parsed.operation_id, now);
-    }
     return result;
   });
 }
@@ -834,18 +726,13 @@ export function ignoreSelectedAdminWorkItems(
 ): IgnoreSelectedResult {
   const parsed = ignoreSelectedWorkItemsSchema.parse(input);
   const siteIds = normalizeSiteClientIds(parsed.api_client_id, parsed.api_client_ids);
-  const siteScopeFields =
-    siteIds.length === 1
-      ? { api_client_id: siteIds[0]! }
-      : siteIds.length > 1
-        ? { api_client_ids: siteIds }
-        : {};
+  const scope = siteScopeFields(siteIds);
   const canonicalItems = [...parsed.items]
     .map((item) => ({ type: item.type, resource_id: item.resource_id }))
     .sort((a, b) => a.type.localeCompare(b.type) || a.resource_id.localeCompare(b.resource_id));
   const fingerprint = adminFingerprint({
     type: "ALL",
-    ...siteScopeFields,
+    ...scope,
     items: canonicalItems,
   });
   return database.write((connection) => {
@@ -855,11 +742,7 @@ export function ignoreSelectedAdminWorkItems(
     ) {
       throw new AdminOperationError(409, "site_scope_conflict", "选择忽略范围与当前网站不一致");
     }
-    if (context.expectedClientId) {
-      for (const item of canonicalItems) {
-        assertWorkItemInSiteScope(connection, context.expectedClientId, item.type, item.resource_id);
-      }
-    }
+    if (context.expectedClientId) canonicalItems.forEach(siteTargetCheck(connection, context.expectedClientId));
     const replay = replayAdminOperation<IgnoreSelectedResult>(
       connection,
       parsed.operation_id,
@@ -868,57 +751,27 @@ export function ignoreSelectedAdminWorkItems(
       context.actorId,
     );
     if (replay) return replay;
-    const rows = canonicalItems.map((item) =>
-      validateTargetWorkItem(connection, item.type, item.resource_id, siteIds),
-    );
+    const rows = mutableWorkItems(connection, canonicalItems, context.expectedClientId ? [] : siteIds, "ignore");
     const members = rows
       .filter((row) => Number(row.ignored) === 0)
       .map((row) => ({ kind: row.kind, item_id: row.item_id }));
-    const now = adminOperationTime(connection, context.now);
     const result: IgnoreSelectedResult = {
       operation_id: parsed.operation_id,
       type: "ALL",
       ignored_count: members.length,
-      ...siteScopeFields,
+      ...scope,
       items: canonicalItems,
     };
-    const distinctSiteIds = new Set(
-      rows
-        .map((row) => resolveWorkItemSiteId(connection, row.order_id))
-        .filter((siteId): siteId is string => siteId !== null),
-    );
-    const inferredSiteId =
-      (siteIds.length === 1 ? siteIds[0]! : null) ??
-      (distinctSiteIds.size === 1 && rows.every((row) => row.order_id !== null)
-        ? [...distinctSiteIds][0]
-        : null);
-    recordAdminOperation(connection, {
-      operationId: parsed.operation_id,
-      action: "work_items.ignore_all",
-      requestFingerprint: fingerprint,
-      result,
-      now,
-      context,
-      membershipFingerprint: adminFingerprint(members),
-      ...(inferredSiteId ? { auditSiteId: inferredSiteId } : {}),
-      auditDetails: {
-        ignore_scope: "selected",
-        type: "ALL",
-        selected_count: canonicalItems.length,
-        ignored_count: members.length,
-        ...siteScopeFields,
-      },
+    const owners = new Set(rows.map(row => row.site_id).filter(id => id !== null));
+    const auditSiteId = scope.api_client_id ??
+      (owners.size === 1 && rows.every(row => row.order_id !== null) ? [...owners][0]! : null);
+    recordIgnored(connection, context, fingerprint, result, members, auditSiteId, {
+      ignore_scope: "selected",
+      type: "ALL",
+      selected_count: canonicalItems.length,
+      ignored_count: members.length,
+      ...scope,
     });
-    const member = connection.prepare(
-      "INSERT INTO admin_work_item_operations(operation_id, kind, item_id) VALUES (?, ?, ?)",
-    );
-    const state =
-      connection.prepare(`INSERT INTO admin_work_item_states(kind, item_id, ignored, operation_id, updated_at) VALUES (?, ?, 1, ?, ?)
-      ON CONFLICT(kind, item_id) DO UPDATE SET ignored = 1, operation_id = excluded.operation_id, updated_at = excluded.updated_at`);
-    for (const item of members) {
-      member.run(parsed.operation_id, item.kind, item.item_id);
-      state.run(item.kind, item.item_id, parsed.operation_id, now);
-    }
     return result;
   });
 }
@@ -930,7 +783,7 @@ export interface RestoreWorkItemResult {
   readonly restored: boolean;
 }
 export function restoreAdminWorkItem(
-  database: AppDatabase,
+  database: Pick<AppDatabase, "write">,
   input: { operation_id: string; type: AdminWorkItemKind; resource_id: string },
   context: AdminOperationContext,
 ): RestoreWorkItemResult {
@@ -942,9 +795,7 @@ export function restoreAdminWorkItem(
     resource_id: input.resource_id,
   });
   return database.write((connection) => {
-    if (context.expectedClientId) {
-      assertWorkItemInSiteScope(connection, context.expectedClientId, input.type, input.resource_id);
-    }
+    if (context.expectedClientId) siteTargetCheck(connection, context.expectedClientId)(input);
     const replay = replayAdminOperation<RestoreWorkItemResult>(
       connection,
       input.operation_id,
@@ -953,30 +804,7 @@ export function restoreAdminWorkItem(
       context.actorId,
     );
     if (replay) return replay;
-    const item = connection
-      .prepare(
-        workItemsCteFor(connection) +
-          "SELECT * FROM work_items WHERE kind = ? AND item_id = ?",
-      )
-      .get(input.type, input.resource_id) as WorkItemRow | undefined;
-    if (!item)
-      throw new AdminOperationError(
-        404,
-        "work_item_not_found",
-        "提醒对应的记录不存在",
-      );
-    if (Number(item.ended) === 1)
-      throw new AdminOperationError(
-        409,
-        "work_item_ended",
-        "提醒已结束，无需恢复提醒",
-      );
-    if (Number(item.ignored) === 0 && Number(item.actionable) === 0)
-      throw new AdminOperationError(
-        404,
-        "work_item_not_found",
-        "该记录当前没有可恢复的提醒",
-      );
+    const item = mutableWorkItems(connection, [input], [], "restore")[0]!;
     const now = adminOperationTime(connection, context.now);
     const result = {
       operation_id: input.operation_id,
@@ -984,8 +812,7 @@ export function restoreAdminWorkItem(
       resource_id: input.resource_id,
       restored: Number(item.ignored) === 1,
     };
-    const inferredSiteId =
-      context.expectedClientId ?? resolveWorkItemSiteId(connection, item.order_id);
+    const inferredSiteId = context.expectedClientId ?? item.site_id;
     recordAdminOperation(connection, {
       operationId: input.operation_id,
       action: "work_items.restore",
@@ -1037,63 +864,73 @@ function validateInput(input: AdminWorkItemPageInput): void {
     throw new RangeError("administrator work item cursor is invalid");
   }
 }
-function mapWorkItem(row: WorkItemRow): AdminWorkItem {
-  const base = {
-    itemId: row.item_id,
-    providerAccountKey: row.provider_account_key,
-    createdAt: safeInteger(row.created_at),
-    actionableAt: safeInteger(row.actionable_at),
-    orderId: row.order_id,
-    ledgerEntryId: row.ledger_entry_id,
-    ignoredAt: nullableInteger(row.ignored_at),
-    ignoredBy: row.ignored_by,
-    ended: Number(row.ended) === 1,
+function assertItemStatus<S extends string>(value: string, allowed: readonly S[], kind: string): asserts value is S {
+  if (!allowed.includes(value as S)) throw new Error(`${kind} work item status is invalid`);
+}
+
+function mapWorkItem(row: WorkItemRow) {
+  const createdAt = safeInteger(row.created_at);
+  const actionableAt = safeInteger(row.actionable_at);
+  const ignoredAt = nullableInteger(row.ignored_at);
+  const common = <K extends AdminWorkItemKind>(type: K) => {
+    const created = new Date(createdAt).toISOString();
+    return {
+      type,
+      resource_id: row.item_id,
+      provider_account_key: row.provider_account_key,
+      order_id: row.order_id,
+      ledger_entry_id: row.ledger_entry_id,
+      created_at: created,
+      actionable_at: actionableAt === createdAt ? created : new Date(actionableAt).toISOString(),
+      ignored_at: ignoredAt === null ? null : new Date(ignoredAt).toISOString(),
+      ignored_by: row.ignored_by,
+      ended: Number(row.ended) === 1,
+    };
   };
+
   switch (row.kind) {
     case "FINANCIAL_EXCEPTION":
-      if (row.status !== "OPEN" && row.status !== "RESOLVED")
-        throw new Error("financial work item status is invalid");
+      assertItemStatus(row.status, FINANCIAL_EXCEPTION_STATUSES, "financial");
       return {
-        ...base,
-        kind: row.kind,
+        ...common(row.kind),
         status: row.status,
-        exceptionType: row.category,
-        candidateId: row.candidate_id,
-      };
+        exception_type: row.category,
+        candidate_id: row.candidate_id,
+        detail_url: `/api/admin/v1/reconciliation/exceptions/${encodeURIComponent(row.item_id)}`,
+      } as const;
     case "LEDGER_CONFLICT":
-      if (!["OPEN", "RESOLVED", "IGNORED"].includes(row.status))
-        throw new Error("ledger work item status is invalid");
+      assertItemStatus(row.status, LEDGER_CONFLICT_STATUSES, "ledger");
+      return {
+        ...common(row.kind),
+        status: row.status,
+        conflict_type: row.category,
+        external_event_id: row.external_event_id,
+        detail_url: `/api/admin/v1/ledger/conflicts/${encodeURIComponent(row.item_id)}`,
+      } as const;
+    case "NOTIFICATION_FAILURE": {
+      assertItemStatus(row.status, WEBHOOK_DELIVERY_STATUSES, "notification");
+      const attemptCount = safeInteger(row.attempt_count);
+      // Validate the stored time even when the delivery is no longer scheduled.
+      const nextAttemptAt = safeInteger(row.next_attempt_at);
+      const deadLetteredAt = nullableInteger(row.dead_lettered_at);
+      const updatedAt = safeInteger(row.updated_at);
+      const base = common(row.kind);
+      const time = (ms: number) => ms === actionableAt ? base.actionable_at : new Date(ms).toISOString();
       return {
         ...base,
-        kind: row.kind,
-        status: row.status as AdminLedgerConflictWorkItem["status"],
-        conflictType: row.category,
-        externalEventId: row.external_event_id,
-      };
-    case "NOTIFICATION_FAILURE":
-      if (
-        ![
-          "PENDING",
-          "LEASED",
-          "RETRY_WAIT",
-          "ACKNOWLEDGED",
-          "DEAD_LETTER",
-        ].includes(row.status)
-      )
-        throw new Error("notification work item status is invalid");
-      return {
-        ...base,
-        kind: row.kind,
-        status: row.status as AdminNotificationFailureWorkItem["status"],
-        eventType: row.category,
-        attemptCount: safeInteger(row.attempt_count),
-        nextAttemptAt: safeInteger(row.next_attempt_at),
-        lastErrorCode: row.last_error_code,
-        deadLetteredAt: nullableInteger(row.dead_lettered_at),
-        updatedAt: safeInteger(row.updated_at),
-      };
+        status: row.status,
+        event_type: row.category,
+        attempt_count: attemptCount,
+        next_attempt_at: row.status === "RETRY_WAIT" ? time(nextAttemptAt) : null,
+        last_error_code: row.last_error_code,
+        dead_lettered_at: deadLetteredAt === null ? null : time(deadLetteredAt),
+        updated_at: time(updatedAt),
+        detail_url: `/api/admin/v1/webhooks/deliveries/${encodeURIComponent(row.item_id)}`,
+      } as const;
+    }
   }
 }
+
 function safeInteger(value: number | bigint | null): number {
   if (
     value === null ||

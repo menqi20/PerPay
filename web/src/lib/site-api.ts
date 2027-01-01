@@ -1,428 +1,259 @@
+import { queryOptions } from "@tanstack/react-query";
 import {
   api,
+  confirmRevision,
   csvResult,
   result,
-  type AdminCloseOrderEnvelope,
-  type AdminOrderDetailEnvelope,
-  type AdminOrderPageEnvelope,
-  type AdminRefundMarkEnvelope,
+  type AdminCloseOrderRequest,
   type AdminRefundMarkRequest,
-  type AdminTestPaymentOrderEnvelope,
-  type AdminWorkItemPageEnvelope,
-  type AdminWorkItemTypeFilter,
   type ExportAdministratorOrdersData,
-  type FinancialDecisionEnvelope,
-  type FinancialExceptionEnvelope,
-  type IgnoreAllWorkItemsEnvelope,
-  type IgnoreSelectedWorkItemsEnvelope,
+  type FinancialDecisionRequest,
+  type IgnoreAllWorkItemsRequest,
+  type IgnoreSelectedWorkItemsRequest,
+  type ListAdministratorOrdersData,
+  type ListAdministratorWorkItemsData,
+  type ListWebhookDeliveriesData,
   type ManualSettlementRequest,
-  type MatchCandidateEnvelope,
-  type MatchCandidateListEnvelope,
-  type OrderWebhookDeliveryPageEnvelope,
-  type PaymentMatchEnvelope,
-  type ReconciliationLedgerEntryEnvelope,
-  type RestoreWorkItemEnvelope,
-  type SystemAnalyticsEnvelope,
-  type WebhookAttemptListEnvelope,
-  type WebhookBatchRedeliverEnvelope,
-  type WebhookBatchRetryEnvelope,
-  type WebhookDeliveryDetailEnvelope,
-  type WebhookDeliveryPageEnvelope,
-  type WebhookDeliveryStatus,
-  type WebhookRedeliveryEnvelope,
-  type WebhookRetryEnvelope,
+  type WebhookBatchRedeliverRequest,
+  type WebhookRedeliveryRequest,
+  type SdkReply,
+  type SitePolicy,
+  type WorkItemTarget,
 } from "@/api/client";
 
-export type OrdersQueryParams = {
-  alipay_account_id?: string;
-  api_client_id?: string;
-  created_from?: string;
-  created_to?: string;
-  checkout_status?: "OPEN" | "EXPIRED" | "CLOSED";
-  payment_status?: "UNPAID" | "CONFIRMED" | "DISPUTED";
-  q?: string;
-  sort_by?: "created_at" | "payable_amount_cents" | "received_amount_cents";
-  sort_order?: "asc" | "desc";
-  limit?: number;
-  cursor?: string;
-};
+export const siteDefaultsQuery = queryOptions({
+  queryKey: ["site-defaults"],
+  queryFn: ({ signal }) => result(api.getSiteDefaults({ signal })),
+});
 
-export function fetchAnalytics(
-  clientId: string | null,
-  range: 7 | 30 | 90,
-  signal?: AbortSignal,
-): Promise<SystemAnalyticsEnvelope> {
-  if (clientId) {
-    return result(api.siteGetAdministratorSystemAnalytics({ path: { clientId }, query: { range }, signal }));
-  }
-  return result(api.getAdministratorSystemAnalytics({ query: { range }, signal }));
+export async function saveSiteDefaults(revision: number, policy: SitePolicy) {
+  const saved = await result(api.updateSiteDefaults({ body: { revision, policy } }));
+  confirmRevision(siteDefaultsQuery.queryKey, saved);
+  return saved.data;
 }
 
-export function fetchWorkItemsSummary(
-  clientId: string | null,
-  signal?: AbortSignal,
-): Promise<{ data: { total: number } }> {
-  if (clientId) {
-    return result(api.siteGetAdministratorWorkItemSummary({ path: { clientId }, signal }));
-  }
-  return result(api.getAdministratorWorkItemSummary({ signal }));
+export type OrdersQueryParams = NonNullable<ListAdministratorOrdersData["query"]>;
+
+// Site routes take their scope from the path. Filters from the global workspace stay local.
+function siteQuery<Q extends { api_client_id?: string }>({ api_client_id: _site, ...query }: Q) {
+  return query;
 }
 
-export function fetchWorkItems(
-  clientId: string | null,
-  query: {
-    api_client_id?: string;
-    type?: AdminWorkItemTypeFilter;
-    visibility?: "ACTIVE" | "IGNORED";
-    q?: string;
-    sort_by?: "actionable_at" | "created_at" | "ignored_at" | "priority";
-    sort_order?: "asc" | "desc";
-    limit?: number;
-    cursor?: string;
-  },
-  signal?: AbortSignal,
-): Promise<AdminWorkItemPageEnvelope> {
-  if (clientId) {
-    const { api_client_id: _omit, ...rest } = query;
-    return result(api.siteListAdministratorWorkItems({ path: { clientId }, query: rest, signal }));
-  }
-  return result(api.listAdministratorWorkItems({ query, signal }));
+function siteBody<B extends { api_client_id?: string; api_client_ids?: string[] }>(
+  { api_client_id: _site, api_client_ids: _sites, ...body }: B,
+) {
+  return body;
 }
 
-export function ignoreSelectedWorkItems(
-  clientId: string | null,
-  body: {
-    operation_id: string;
-    api_client_id?: string;
-    api_client_ids?: string[];
-    items: Array<{
-      type: "FINANCIAL_EXCEPTION" | "LEDGER_CONFLICT" | "NOTIFICATION_FAILURE";
-      resource_id: string;
-    }>;
-  },
-): Promise<IgnoreSelectedWorkItemsEnvelope> {
-  if (clientId) {
-    const { api_client_id: _omit, api_client_ids: _omitMany, ...rest } = body;
-    return result(api.siteIgnoreSelectedAdministratorWorkItems({ path: { clientId }, body: rest }));
-  }
-  return result(api.ignoreSelectedAdministratorWorkItems({ body }));
+// Build the input once and bind the site only at the SDK call. Both endpoints
+// stay type-checked, including the case where the site has a narrower query.
+type ScopedInput = { path?: object; query?: object; body?: object; signal?: AbortSignal };
+
+function scopedResource<Args extends unknown[], Input extends ScopedInput, Data>(
+  request: (...args: Args) => Input,
+  globalRequest: (input: Input) => Promise<SdkReply<Data>>,
+  siteRequest: (input: Input & { path: { clientId: string } }) => Promise<SdkReply<NoInfer<Data>>>,
+) {
+  return (clientId: string | null, ...args: Args) => {
+    const input = request(...args);
+    return result(clientId
+      ? siteRequest({ ...input, path: { ...input.path, clientId } })
+      : globalRequest(input));
+  };
 }
 
-export function ignoreAllWorkItems(
-  clientId: string | null,
-  body: {
-    operation_id: string;
-    api_client_id?: string;
-    api_client_ids?: string[];
-    type: AdminWorkItemTypeFilter;
-    resource_id?: string;
-    q?: string;
-  },
-): Promise<IgnoreAllWorkItemsEnvelope> {
-  if (clientId) {
-    const { api_client_id: _omit, api_client_ids: _omitMany, ...rest } = body;
-    return result(api.siteIgnoreAllAdministratorWorkItems({ path: { clientId }, body: rest }));
-  }
-  return result(api.ignoreAllAdministratorWorkItems({ body }));
-}
+export const fetchAnalytics = scopedResource(
+  (range: 7 | 30 | 90, signal?: AbortSignal) => ({ query: { range }, signal }),
+  (input) => api.getAdministratorSystemAnalytics(input),
+  (input) => api.siteGetAdministratorSystemAnalytics(input),
+);
 
-export function restoreWorkItem(
-  clientId: string | null,
-  type: "FINANCIAL_EXCEPTION" | "LEDGER_CONFLICT" | "NOTIFICATION_FAILURE",
-  resourceId: string,
-  operationId: string,
-): Promise<RestoreWorkItemEnvelope> {
-  if (clientId) {
-    return result(
-      api.siteRestoreAdministratorWorkItem({
-        path: { clientId, type, resourceId },
-        body: { operation_id: operationId },
-      }),
-    );
-  }
-  return result(
-    api.restoreAdministratorWorkItem({
-      path: { type, resourceId },
-      body: { operation_id: operationId },
-    }),
-  );
-}
+export const fetchWorkItemsSummary = scopedResource(
+  (signal?: AbortSignal) => ({ signal }),
+  (input) => api.getAdministratorWorkItemSummary(input),
+  (input) => api.siteGetAdministratorWorkItemSummary(input),
+);
 
-export function fetchOrders(
-  clientId: string | null,
-  query: OrdersQueryParams,
-  signal?: AbortSignal,
-): Promise<AdminOrderPageEnvelope> {
-  if (clientId) {
-    const { api_client_id: _omit, ...rest } = query;
-    return result(api.siteListAdministratorOrders({ path: { clientId }, query: rest, signal }));
-  }
-  return result(api.listAdministratorOrders({ query, signal }));
-}
+export const fetchWorkItems = scopedResource(
+  (query: NonNullable<ListAdministratorWorkItemsData["query"]>, signal?: AbortSignal) => ({ query, signal }),
+  (input) => api.listAdministratorWorkItems(input),
+  ({ path, query, signal }) => api.siteListAdministratorWorkItems({ path, query: siteQuery(query), signal }),
+);
+
+export const ignoreSelectedWorkItems = scopedResource(
+  (body: IgnoreSelectedWorkItemsRequest) => ({ body }),
+  (input) => api.ignoreSelectedAdministratorWorkItems(input),
+  ({ path, body }) => api.siteIgnoreSelectedAdministratorWorkItems({ path, body: siteBody(body) }),
+);
+
+export const ignoreAllWorkItems = scopedResource(
+  (body: IgnoreAllWorkItemsRequest) => ({ body }),
+  (input) => api.ignoreAllAdministratorWorkItems(input),
+  ({ path, body }) => api.siteIgnoreAllAdministratorWorkItems({ path, body: siteBody(body) }),
+);
+
+export const restoreWorkItem = scopedResource(
+  (type: WorkItemTarget["type"], resourceId: string, operationId: string) => ({
+    path: { type, resourceId },
+    body: { operation_id: operationId },
+  }),
+  (input) => api.restoreAdministratorWorkItem(input),
+  (input) => api.siteRestoreAdministratorWorkItem(input),
+);
+
+export const fetchOrders = scopedResource(
+  (query: OrdersQueryParams, signal?: AbortSignal) => ({ query, signal }),
+  (input) => api.listAdministratorOrders(input),
+  ({ path, query, signal }) => api.siteListAdministratorOrders({ path, query: siteQuery(query), signal }),
+);
 
 export function exportOrdersCsv(
   clientId: string | null,
   body: ExportAdministratorOrdersData["body"],
-): Promise<Blob> {
-  if (clientId) {
-    const { api_client_id: _omit, api_client_ids: _omitMany, ...rest } = body;
-    return csvResult(
-      api.siteExportAdministratorOrders({
-        path: { clientId },
-        body: rest,
-        parseAs: "text",
-      }),
-    );
-  }
+) {
   return csvResult(
-    api.exportAdministratorOrders({
-      body,
-      parseAs: "text",
-    }),
+    clientId
+      ? api.siteExportAdministratorOrders({ path: { clientId }, body: siteBody(body), parseAs: "text" })
+      : api.exportAdministratorOrders({ body, parseAs: "text" }),
   );
 }
 
-export function fetchOrderDetail(
-  clientId: string | null,
-  orderId: string,
-  signal?: AbortSignal,
-): Promise<AdminOrderDetailEnvelope> {
-  if (clientId) {
-    return result(api.siteGetAdministratorOrder({ path: { clientId, orderId }, signal }));
-  }
-  return result(api.getAdministratorOrder({ path: { orderId }, signal }));
-}
+const orderRead = (orderId: string, signal?: AbortSignal) => ({ path: { orderId }, signal });
+
+export const fetchOrderDetail = scopedResource(
+  orderRead,
+  (input) => api.getAdministratorOrder(input),
+  (input) => api.siteGetAdministratorOrder(input),
+);
 
 export function orderCheckoutRedirectUrl(clientId: string | null, orderId: string): string {
-  if (clientId) {
-    return `/api/admin/v1/sites/${encodeURIComponent(clientId)}/orders/${encodeURIComponent(orderId)}/checkout`;
-  }
-  return `/api/admin/v1/orders/${encodeURIComponent(orderId)}/checkout`;
+  const scope = clientId ? `/sites/${encodeURIComponent(clientId)}` : "";
+  return `/api/admin/v1${scope}/orders/${encodeURIComponent(orderId)}/checkout`;
 }
 
-export function fetchOrderDeliveries(
-  clientId: string | null,
-  orderId: string,
-  signal?: AbortSignal,
-): Promise<OrderWebhookDeliveryPageEnvelope> {
-  if (clientId) {
-    return result(api.siteListAdministratorOrderWebhookDeliveries({ path: { clientId, orderId }, signal }));
-  }
-  return result(api.listAdministratorOrderWebhookDeliveries({ path: { orderId }, signal }));
-}
+export const fetchOrderDeliveries = scopedResource(
+  orderRead,
+  (input) => api.listAdministratorOrderWebhookDeliveries(input),
+  (input) => api.siteListAdministratorOrderWebhookDeliveries(input),
+);
 
-export function closeOrder(
-  clientId: string | null,
-  orderId: string,
-  body: { operation_id: string; reason?: string },
-): Promise<AdminCloseOrderEnvelope> {
-  if (clientId) {
-    return result(api.siteCloseAdministratorOrder({ path: { clientId, orderId }, body }));
-  }
-  return result(api.closeAdministratorOrder({ path: { orderId }, body }));
-}
+export const closeOrder = scopedResource(
+  (orderId: string, body: AdminCloseOrderRequest) => ({ path: { orderId }, body }),
+  (input) => api.closeAdministratorOrder(input),
+  (input) => api.siteCloseAdministratorOrder(input),
+);
 
-export function setOrderRefundMark(
-  clientId: string | null,
-  orderId: string,
-  body: AdminRefundMarkRequest,
-): Promise<AdminRefundMarkEnvelope> {
-  if (clientId) {
-    return result(api.siteSetAdministratorRefundMark({ path: { clientId, orderId }, body }));
-  }
-  return result(api.setAdministratorRefundMark({ path: { orderId }, body }));
-}
+export const setOrderRefundMark = scopedResource(
+  (orderId: string, body: AdminRefundMarkRequest) => ({ path: { orderId }, body }),
+  (input) => api.setAdministratorRefundMark(input),
+  (input) => api.siteSetAdministratorRefundMark(input),
+);
 
 export function createTestPayment(
   scopedSiteId: string | null,
   apiClientId: string,
   testPaymentId: string,
   amountCents: number,
-): Promise<AdminTestPaymentOrderEnvelope> {
-  if (scopedSiteId && scopedSiteId === apiClientId) {
-    return result(
-      api.siteCreateAdministratorTestPayment({
-        path: { clientId: scopedSiteId },
-        body: { test_payment_id: testPaymentId, amount_cents: amountCents },
-      }),
-    );
-  }
+) {
+  const body = { test_payment_id: testPaymentId, amount_cents: amountCents };
   return result(
-    api.createAdministratorTestPayment({
-      body: { api_client_id: apiClientId, test_payment_id: testPaymentId, amount_cents: amountCents },
-    }),
+    scopedSiteId && scopedSiteId === apiClientId
+      ? api.siteCreateAdministratorTestPayment({ path: { clientId: scopedSiteId }, body })
+      : api.createAdministratorTestPayment({ body: { api_client_id: apiClientId, ...body } }),
   );
 }
 
-export function fetchWebhookDeliveries(
-  clientId: string | null,
-  query: {
-    api_client_id?: string;
-    created_from?: string;
-    created_to?: string;
-    status?: WebhookDeliveryStatus;
-    latest_only?: boolean;
-    q?: string;
-    sort_by?: "created_at" | "attempt_count" | "next_attempt_at";
-    sort_order?: "asc" | "desc";
-    limit?: number;
-    cursor?: string;
-  },
-  signal?: AbortSignal,
-): Promise<WebhookDeliveryPageEnvelope> {
-  if (clientId) {
-    const { api_client_id: _omit, ...rest } = query;
-    return result(api.siteListWebhookDeliveries({ path: { clientId }, query: rest, signal }));
-  }
-  return result(api.listWebhookDeliveries({ query, signal }));
+export const fetchWebhookDeliveries = scopedResource(
+  (query: NonNullable<ListWebhookDeliveriesData["query"]>, signal?: AbortSignal) => ({ query, signal }),
+  (input) => api.listWebhookDeliveries(input),
+  ({ path, query, signal }) => api.siteListWebhookDeliveries({ path, query: siteQuery(query), signal }),
+);
+
+const deliveryRead = (deliveryId: string, signal?: AbortSignal) => ({ path: { deliveryId }, signal });
+
+export const fetchWebhookDelivery = scopedResource(
+  deliveryRead,
+  (input) => api.getWebhookDelivery(input),
+  (input) => api.siteGetWebhookDelivery(input),
+);
+
+export const fetchWebhookAttempts = scopedResource(
+  deliveryRead,
+  (input) => api.listWebhookDeliveryAttempts(input),
+  (input) => api.siteListWebhookDeliveryAttempts(input),
+);
+
+export const retryWebhook = scopedResource(
+  (deliveryId: string) => ({ path: { deliveryId }, body: {} }),
+  (input) => api.retryWebhookDelivery(input),
+  (input) => api.siteRetryWebhookDelivery(input),
+);
+
+export const redeliverWebhook = scopedResource(
+  (deliveryId: string, body: WebhookRedeliveryRequest) => ({ path: { deliveryId }, body }),
+  (input) => api.redeliverWebhookDelivery(input),
+  (input) => api.siteRedeliverWebhookDelivery(input),
+);
+
+export const batchRetryWebhooks = scopedResource(
+  (deliveryIds: string[]) => ({ body: { delivery_ids: deliveryIds } }),
+  (input) => api.batchRetryWebhookDeliveries(input),
+  (input) => api.siteBatchRetryWebhookDeliveries(input),
+);
+
+export const batchRedeliverWebhooks = scopedResource(
+  (body: WebhookBatchRedeliverRequest) => ({ body }),
+  (input) => api.batchRedeliverWebhookDeliveries(input),
+  (input) => api.siteBatchRedeliverWebhookDeliveries(input),
+);
+
+export const fetchPaymentMatch = scopedResource(
+  (paymentMatchId: string, signal?: AbortSignal) => ({ path: { paymentMatchId }, signal }),
+  (input) => api.getPaymentMatch(input),
+  (input) => api.siteGetPaymentMatch(input),
+);
+
+export const fetchFinancialException = scopedResource(
+  (exceptionId: string, signal?: AbortSignal) => ({ path: { exceptionId }, signal }),
+  (input) => api.getFinancialException(input),
+  (input) => api.siteGetFinancialException(input),
+);
+
+export const fetchMatchCandidate = scopedResource(
+  (candidateId: string, signal?: AbortSignal) => ({ path: { candidateId }, signal }),
+  (input) => api.getReconciliationCandidate(input),
+  (input) => api.siteGetReconciliationCandidate(input),
+);
+
+// Only a site-scoped read can use an order to identify the ledger entry.
+function ledgerRead(ledgerEntryId: string, orderId: string | undefined, signal?: AbortSignal) {
+  return {
+    path: { ledgerEntryId },
+    query: orderId ? { order_id: orderId } : undefined,
+    signal,
+  };
 }
 
-export function fetchWebhookDelivery(
-  clientId: string | null,
-  deliveryId: string,
-  signal?: AbortSignal,
-): Promise<WebhookDeliveryDetailEnvelope> {
-  if (clientId) {
-    return result(api.siteGetWebhookDelivery({ path: { clientId, deliveryId }, signal }));
-  }
-  return result(api.getWebhookDelivery({ path: { deliveryId }, signal }));
-}
+export const fetchReconciliationLedger = scopedResource(
+  ledgerRead,
+  ({ path, signal }) => api.getReconciliationLedgerEntry({ path, signal }),
+  (input) => api.siteGetReconciliationLedgerEntry(input),
+);
 
-export function fetchWebhookAttempts(
-  clientId: string | null,
-  deliveryId: string,
-  signal?: AbortSignal,
-): Promise<WebhookAttemptListEnvelope> {
-  if (clientId) {
-    return result(api.siteListWebhookDeliveryAttempts({ path: { clientId, deliveryId }, signal }));
-  }
-  return result(api.listWebhookDeliveryAttempts({ path: { deliveryId }, signal }));
-}
+export const fetchReconciliationLedgerCandidates = scopedResource(
+  ledgerRead,
+  ({ path, signal }) => api.listLedgerEntryCandidates({ path, signal }),
+  (input) => api.siteListLedgerEntryCandidates(input),
+);
 
-export function retryWebhook(clientId: string | null, deliveryId: string): Promise<WebhookRetryEnvelope> {
-  if (clientId) {
-    return result(api.siteRetryWebhookDelivery({ path: { clientId, deliveryId }, body: {} }));
-  }
-  return result(api.retryWebhookDelivery({ path: { deliveryId }, body: {} }));
-}
+export const submitManualSettlement = scopedResource(
+  (body: ManualSettlementRequest) => ({ body }),
+  (input) => api.createManualSettlement(input),
+  (input) => api.siteCreateManualSettlement(input),
+);
 
-export function redeliverWebhook(
-  clientId: string | null,
-  deliveryId: string,
-  body: { redelivery_id: string; reason: string },
-): Promise<WebhookRedeliveryEnvelope> {
-  if (clientId) {
-    return result(api.siteRedeliverWebhookDelivery({ path: { clientId, deliveryId }, body }));
-  }
-  return result(api.redeliverWebhookDelivery({ path: { deliveryId }, body }));
-}
-
-export function batchRetryWebhooks(
-  clientId: string | null,
-  deliveryIds: string[],
-): Promise<WebhookBatchRetryEnvelope> {
-  if (clientId) {
-    return result(api.siteBatchRetryWebhookDeliveries({ path: { clientId }, body: { delivery_ids: deliveryIds } }));
-  }
-  return result(api.batchRetryWebhookDeliveries({ body: { delivery_ids: deliveryIds } }));
-}
-
-export function batchRedeliverWebhooks(
-  clientId: string | null,
-  body: { operation_id: string; reason: string; delivery_ids: string[] },
-): Promise<WebhookBatchRedeliverEnvelope> {
-  if (clientId) {
-    return result(api.siteBatchRedeliverWebhookDeliveries({ path: { clientId }, body }));
-  }
-  return result(api.batchRedeliverWebhookDeliveries({ body }));
-}
-
-export function fetchPaymentMatch(
-  clientId: string | null,
-  paymentMatchId: string,
-  signal?: AbortSignal,
-): Promise<PaymentMatchEnvelope> {
-  if (clientId) {
-    return result(api.siteGetPaymentMatch({ path: { clientId, paymentMatchId }, signal }));
-  }
-  return result(api.getPaymentMatch({ path: { paymentMatchId }, signal }));
-}
-
-export function fetchFinancialException(
-  clientId: string | null,
-  exceptionId: string,
-  signal?: AbortSignal,
-): Promise<FinancialExceptionEnvelope> {
-  if (clientId) {
-    return result(api.siteGetFinancialException({ path: { clientId, exceptionId }, signal }));
-  }
-  return result(api.getFinancialException({ path: { exceptionId }, signal }));
-}
-
-export function fetchMatchCandidate(
-  clientId: string | null,
-  candidateId: string,
-  signal?: AbortSignal,
-): Promise<MatchCandidateEnvelope> {
-  if (clientId) {
-    return result(api.siteGetReconciliationCandidate({ path: { clientId, candidateId }, signal }));
-  }
-  return result(api.getReconciliationCandidate({ path: { candidateId }, signal }));
-}
-
-export function fetchReconciliationLedger(
-  clientId: string | null,
-  ledgerEntryId: string,
-  orderId: string | undefined,
-  signal?: AbortSignal,
-): Promise<ReconciliationLedgerEntryEnvelope> {
-  if (clientId) {
-    return result(
-      api.siteGetReconciliationLedgerEntry({
-        path: { clientId, ledgerEntryId },
-        query: orderId ? { order_id: orderId } : undefined,
-        signal,
-      }),
-    );
-  }
-  return result(api.getReconciliationLedgerEntry({ path: { ledgerEntryId }, signal }));
-}
-
-export function fetchReconciliationLedgerCandidates(
-  clientId: string | null,
-  ledgerEntryId: string,
-  orderId: string | undefined,
-  signal?: AbortSignal,
-): Promise<MatchCandidateListEnvelope> {
-  if (clientId) {
-    return result(
-      api.siteListLedgerEntryCandidates({
-        path: { clientId, ledgerEntryId },
-        query: orderId ? { order_id: orderId } : undefined,
-        signal,
-      }),
-    );
-  }
-  return result(api.listLedgerEntryCandidates({ path: { ledgerEntryId }, signal }));
-}
-
-export function submitManualSettlement(
-  clientId: string | null,
-  body: ManualSettlementRequest,
-): Promise<FinancialDecisionEnvelope> {
-  if (clientId) {
-    return result(api.siteCreateManualSettlement({ path: { clientId }, body }));
-  }
-  return result(api.createManualSettlement({ body }));
-}
-
-export function submitReverseMatch(
-  clientId: string | null,
-  paymentMatchId: string,
-  body: { financial_operation_id: string; reason: string },
-): Promise<FinancialDecisionEnvelope> {
-  if (clientId) {
-    return result(api.siteReversePaymentSettlement({ path: { clientId, paymentMatchId }, body }));
-  }
-  return result(api.reversePaymentSettlement({ path: { paymentMatchId }, body }));
-}
+export const submitReverseMatch = scopedResource(
+  (paymentMatchId: string, body: FinancialDecisionRequest) => ({ path: { paymentMatchId }, body }),
+  (input) => api.reversePaymentSettlement(input),
+  (input) => api.siteReversePaymentSettlement(input),
+);

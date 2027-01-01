@@ -3,6 +3,7 @@
 import * as React from "react"
 import { Select as SelectPrimitive } from "@base-ui/react/select"
 import { cn } from "cn"
+import { primitiveSlot } from "./styled-slot"
 import { ChevronDownIcon, CheckIcon, ChevronUpIcon } from "lucide-react"
 
 function Select<Value, Multiple extends boolean | undefined = false>({
@@ -12,25 +13,17 @@ function Select<Value, Multiple extends boolean | undefined = false>({
   return <SelectPrimitive.Root modal={modal} {...props} />
 }
 
-function SelectGroup({ className, ...props }: SelectPrimitive.Group.Props) {
-  return (
-    <SelectPrimitive.Group
-      data-slot="select-group"
-      className={cn("scroll-my-1 p-1", className)}
-      {...props}
-    />
-  )
-}
+const SelectGroup = primitiveSlot<SelectPrimitive.Group.Props>(
+  () => SelectPrimitive.Group,
+  "select-group",
+  "scroll-my-1 p-1"
+)
 
-function SelectValue({ className, ...props }: SelectPrimitive.Value.Props) {
-  return (
-    <SelectPrimitive.Value
-      data-slot="select-value"
-      className={cn("flex flex-1 text-left", className)}
-      {...props}
-    />
-  )
-}
+const SelectValue = primitiveSlot<SelectPrimitive.Value.Props>(
+  () => SelectPrimitive.Value,
+  "select-value",
+  "flex flex-1 text-left"
+)
 
 function SelectTrigger({
   className,
@@ -99,19 +92,6 @@ function SelectContent({
   )
 }
 
-function SelectLabel({
-  className,
-  ...props
-}: SelectPrimitive.GroupLabel.Props) {
-  return (
-    <SelectPrimitive.GroupLabel
-      data-slot="select-label"
-      className={cn("px-1.5 py-1 text-xs text-muted-foreground", className)}
-      {...props}
-    />
-  )
-}
-
 function SelectItem({
   className,
   children,
@@ -137,19 +117,6 @@ function SelectItem({
         <CheckIcon className="pointer-events-none" />
       </SelectPrimitive.ItemIndicator>
     </SelectPrimitive.Item>
-  )
-}
-
-function SelectSeparator({
-  className,
-  ...props
-}: SelectPrimitive.Separator.Props) {
-  return (
-    <SelectPrimitive.Separator
-      data-slot="select-separator"
-      className={cn("pointer-events-none -mx-1 my-1 h-px bg-border", className)}
-      {...props}
-    />
   )
 }
 
@@ -191,15 +158,67 @@ function SelectScrollDownButton({
   )
 }
 
+type SelectOption<Value extends string = string> = { readonly value: Value; readonly label: string }
+
+// Keep long site lists out of the trigger's render until the popup mounts.
+function OptionItems({ items }: { items: readonly SelectOption[] }) {
+  return (
+    <SelectGroup>
+      {items.map((item) => (
+        <SelectItem key={item.value} value={item.value}>
+          {item.label}
+        </SelectItem>
+      ))}
+    </SelectGroup>
+  )
+}
+
+function OptionSelect<Value extends string>({
+  items,
+  value,
+  onValueChange,
+  disabled,
+  align,
+  contentClassName,
+  placeholder,
+  ...trigger
+}: {
+  items: readonly SelectOption<Value>[]
+  value: Value
+  onValueChange: (value: Value) => void
+  disabled?: boolean
+  align?: SelectPrimitive.Positioner.Props["align"]
+  contentClassName?: string
+  placeholder?: string
+} & Pick<React.ComponentProps<typeof SelectTrigger>, "id" | "size" | "className" | "aria-label" | "aria-description">) {
+  return (
+    <Select<Value>
+      items={items}
+      value={value}
+      disabled={disabled}
+      onValueChange={(next) => {
+        if (typeof next === "string") onValueChange(next)
+      }}
+    >
+      <SelectTrigger {...trigger}>
+        <SelectValue placeholder={placeholder} />
+      </SelectTrigger>
+      <SelectContent align={align} className={contentClassName}>
+        <OptionItems items={items} />
+      </SelectContent>
+    </Select>
+  )
+}
+
 export {
+  OptionSelect,
+  type SelectOption,
   Select,
   SelectContent,
   SelectGroup,
   SelectItem,
-  SelectLabel,
   SelectScrollDownButton,
   SelectScrollUpButton,
-  SelectSeparator,
   SelectTrigger,
   SelectValue,
 }

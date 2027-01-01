@@ -1,14 +1,18 @@
+import { encodeEvidence } from "../infrastructure/evidence.ts";
 import { normalizeListQuery, CONFLICT_SORT_FIELDS, type ConflictSort, type ListQuery } from "../shared/list-query.ts";
+import { manualConflictAction } from "../shared/ledger-conflict.ts";
 import { listKeyset, listSearch } from "../database/list-query.ts";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 
 import type { AppDatabase } from "../database/database.ts";
-import { prepareArchivedLedgerLookup } from "../database/archived-keys.ts";
+import { archivedLedgerMatch } from "../database/archived-keys.ts";
 import { appendAuditEvent } from "../database/identity-store.ts";
+import { readByKey, statementFor, type StoredColumns } from "../database/statement.ts";
 import type { AccountLogDetail } from "../infrastructure/alipay/types.ts";
-import { siblingProviderAccountKeys } from "../reconciliation/payment-identity.ts";
+import { ledgerPageSources } from "../reconciliation/payment-identity.ts";
 import {
+  COMPENSATION_TIERS,
   LEDGER_CURSOR_DEFAULT_OVERLAP_MILLISECONDS,
   LEDGER_MAX_RAW_EVENT_BYTES,
   LEDGER_MAX_RAW_PAGE_BYTES,
@@ -16,14 +20,14 @@ import {
   conflictFingerprint,
   ledgerConflictOperationEvidence,
   ledgerConflictOperationFingerprint,
+  ledgerConflictOperationKey,
   ledgerConflictOperationRequest,
   normalizeProviderIdentity,
   normalizeProviderAccountKey,
   pageVariantConflictFingerprintParts,
   parseAmountCents,
   parseDirection,
-  parseOccurredAt,
-  parseOccurredAtWithPrecision,
+  PageTimestamps,
   payloadFingerprint,
   requestFingerprint,
   responseFingerprint,
@@ -40,8 +44,6 @@ import {
   type IngestScanKind,
   type IngestSegment,
   type LedgerConflict,
-  type LedgerConflictAction,
-  type LedgerConflictActorType,
   type LedgerConflictCursor,
   type LedgerConflictDetail,
   LedgerConflictError,
@@ -49,6 +51,7 @@ import {
   type LedgerConflictOperation,
   type LedgerConflictOperationRequest,
   type LedgerConflictPage,
+  LEDGER_CONFLICT_STATUSES,
   type LedgerConflictStatus,
   type LedgerConflictSummary,
   type LedgerConflictType,
@@ -57,6 +60,7 @@ import {
   type LedgerEntry,
   type LedgerIngestScheduleState,
   type LedgerListFilter,
+  type LedgerWindow,
   type PageNormalizationResult,
   type ProviderIdentityBinding,
   type ProviderIdentityActivation,
@@ -77,45 +81,13 @@ import {
 
 type DatabaseOwner = Pick<AppDatabase, "read" | "write">;
 
-const COMPENSATION_10M_INTERVAL_MILLISECONDS = 60 * 1_000;
-const COMPENSATION_1H_INTERVAL_MILLISECONDS = 60 * 60 * 1_000;
-const COMPENSATION_1D_INTERVAL_MILLISECONDS = 24 * 60 * 60 * 1_000;
 const DEFAULT_RETRY_INTERVAL_MILLISECONDS = 10 * 1_000;
 const PAGINATION_VARIANT_RETRY_MAXIMUM_MILLISECONDS = 5 * 1_000;
 const NON_RETRYABLE_COOLDOWN_MILLISECONDS = 15 * 60 * 1_000;
 const MAXIMUM_RETRY_DELAY_MILLISECONDS = 24 * 60 * 60 * 1_000;
 
-interface IngestRunRow {
-  readonly ingest_run_id: string;
-  readonly provider_account_key: string;
-  readonly window_start: string;
-  readonly window_end: string;
-  readonly page_size: bigint | number;
-  readonly status: IngestRun["status"];
-  readonly started_at: bigint | number;
-  readonly completed_at: bigint | number | null;
-  readonly pages_received: bigint | number;
-  readonly details_received: bigint | number;
-  readonly failure_code: string | null;
-  readonly scan_kind: IngestScanKind;
-}
-
-interface CursorRow {
-  readonly provider_account_key: string;
-  readonly scan_lane: IngestScanLane;
-  readonly window_start: string;
-  readonly window_end: string;
-  readonly next_page_no: bigint | number | null;
-  readonly page_size: bigint | number;
-  readonly scan_kind: IngestScanKind;
-  readonly expected_total_size: bigint | number | null;
-  readonly overlap_milliseconds: bigint | number;
-  readonly complete: bigint | number;
-  readonly last_event_occurred_at: bigint | number | null;
-  readonly last_completed_at: bigint | number | null;
-  readonly updated_at: bigint | number;
-  readonly version: bigint | number;
-}
+type IngestRunRow = StoredColumns<IngestRun>;
+type CursorRow = StoredColumns<LedgerCursor>;
 
 interface CompensationStateRow {
   readonly provider_account_key: string;
@@ -125,24 +97,11 @@ interface CompensationStateRow {
   readonly updated_at: bigint | number;
 }
 
-interface IngestScheduleStateRow {
-  readonly provider_account_key: string;
-  readonly consecutive_failures: bigint | number;
-  readonly cooldown_until: bigint | number;
-  readonly last_error_code: string;
-  readonly retryable: bigint | number;
-  readonly updated_at: bigint | number;
-}
+type IngestScheduleStateRow = StoredColumns<LedgerIngestScheduleState>;
 
-interface ProviderIdentityRow {
-  readonly provider_account_key: string;
-  readonly provider_kind: "alipay";
+type ProviderIdentityRow = StoredColumns<Omit<ProviderIdentityBinding, "endpoint">> & {
   readonly provider_endpoint: string;
-  readonly external_account_id: string;
-  readonly identity_fingerprint_version: bigint | number;
-  readonly identity_fingerprint: string;
-  readonly bound_at: bigint | number;
-}
+};
 
 interface ProviderIdentityActivationRow extends ProviderIdentityRow {
   readonly activation_id: string;
@@ -152,37 +111,8 @@ interface ProviderIdentityActivationRow extends ProviderIdentityRow {
   readonly reason: ProviderIdentityActivation["reason"];
 }
 
-interface IngestSegmentRow {
-  readonly ingest_segment_id: string;
-  readonly ingest_run_id: string;
-  readonly parent_segment_id: string | null;
-  readonly window_start: string;
-  readonly window_end: string;
-  readonly depth: bigint | number;
-  readonly state: IngestSegment["state"];
-  readonly split_at: string | null;
-  readonly accepted_raw_page_id: string | null;
-  readonly created_at: bigint | number;
-  readonly completed_at: bigint | number | null;
-}
-
-interface RawPageRow {
-  readonly raw_page_id: string;
-  readonly ingest_run_id: string;
-  readonly provider_account_key: string;
-  readonly window_start: string;
-  readonly window_end: string;
-  readonly page_no: bigint | number;
-  readonly page_size: bigint | number;
-  readonly total_size: bigint | number;
-  readonly has_more: bigint | number;
-  readonly request_fingerprint: string;
-  readonly response_fingerprint: string;
-  readonly http_status: bigint | number;
-  readonly signature_verified: bigint | number;
-  readonly trace_id: string | null;
-  readonly received_at: bigint | number;
-}
+type IngestSegmentRow = StoredColumns<IngestSegment>;
+type RawPageRow = StoredColumns<RawPageRecord>;
 
 interface LatestPageObservationRow extends RawPageRow {
   readonly disposition: PageObservationDisposition;
@@ -190,95 +120,26 @@ interface LatestPageObservationRow extends RawPageRow {
   readonly ingest_segment_id: string;
 }
 
-interface LedgerEntryRow {
-  readonly ledger_entry_id: string;
-  readonly provider_account_key: string;
-  readonly raw_event_id: string;
-  readonly external_event_id: string;
-  readonly semantic_fingerprint: string;
-  readonly occurred_at: bigint | number;
+// Explicit aliases are the exceptions to the ordinary column mapping.
+export interface LedgerEntryRow extends StoredColumns<Omit<LedgerEntry, "occurredAtPrecisionMilliseconds">> {
   readonly occurred_at_precision_ms: bigint | number;
-  readonly amount_cents: bigint | number;
-  readonly direction: LedgerEntry["direction"];
-  readonly currency: "CNY";
-  readonly alipay_order_no: string | null;
-  readonly merchant_order_no: string | null;
-  readonly trans_memo: string | null;
-  readonly other_account: string | null;
-  readonly state: LedgerEntry["state"];
-  readonly created_at: bigint | number;
-  readonly updated_at: bigint | number;
 }
 
-interface ConflictRow {
-  readonly conflict_id: string;
-  readonly provider_account_key: string;
-  readonly conflict_type: LedgerConflict["conflictType"];
-  readonly raw_page_id: string | null;
-  readonly raw_event_id: string | null;
-  readonly existing_ledger_entry_id: string | null;
-  readonly external_event_id: string | null;
-  readonly existing_semantic_fingerprint: string | null;
-  readonly incoming_semantic_fingerprint: string | null;
+type ConflictRow = StoredColumns<Omit<LedgerConflict, "details" | "resolution">> & {
   readonly details_json: string;
-  readonly status: LedgerConflict["status"];
   readonly resolution_json: string | null;
-  readonly resolution_action: LedgerConflictAction | null;
-  readonly resolution_operation_id: string | null;
-  readonly resolution_fingerprint: string | null;
-  readonly created_at: bigint | number;
-  readonly resolved_at: bigint | number | null;
-  readonly conflict_fingerprint: string;
-}
+};
 
-interface ConflictOperationRow {
-  readonly conflict_operation_id: string;
-  readonly operation_key: string;
-  readonly conflict_id: string;
-  readonly request_fingerprint: string;
+type ConflictOperationRow = StoredColumns<Omit<LedgerConflictOperation, "request">> & {
   readonly request_json: string;
-  readonly action: LedgerConflictAction;
-  readonly actor_type: LedgerConflictActorType;
-  readonly actor_id: string | null;
-  readonly reason: string;
-  readonly created_at: bigint | number;
-}
+};
 
-interface ConflictIncomingEventRow {
-  readonly raw_event_id: string;
-  readonly raw_page_id: string;
-  readonly provider_account_key: string;
-  readonly ordinal: bigint | number;
-  readonly external_event_id: string | null;
-  readonly occurred_at_text: string | null;
-  readonly amount_text: string | null;
-  readonly direction_text: string | null;
-  readonly alipay_order_no: string | null;
-  readonly merchant_order_no: string | null;
-  readonly trans_memo: string | null;
-  readonly other_account: string | null;
-  readonly payload_fingerprint: string;
-  readonly observed_at: bigint | number;
-}
+type ConflictIncomingEventRow = StoredColumns<LedgerConflictIncomingEvent>;
 
 interface ConflictSummaryRow {
   readonly conflict_type: LedgerConflictType;
   readonly status: LedgerConflictStatus;
   readonly conflict_count: bigint | number;
-}
-
-interface PreparedRawEvent {
-  readonly rawEventId: string;
-  readonly payloadFingerprint: string;
-  readonly externalEventId: string | null;
-  readonly occurredAtText: string | null;
-  readonly amountText: string | null;
-  readonly directionText: string | null;
-  readonly alipayOrderNo: string | null;
-  readonly merchantOrderNo: string | null;
-  readonly transMemo: string | null;
-  readonly otherAccount: string | null;
-  readonly shapeInvalid: boolean;
 }
 
 interface PreparedErrorEvidence {
@@ -295,14 +156,17 @@ interface PreparedSegmentPage {
   readonly responseHash: string;
 }
 
-interface RetainedSegmentPage {
-  readonly observation: "inserted" | "duplicate" | "confirmed_variant" | "variant";
-  readonly newlyObserved: boolean;
+interface StablePage {
   readonly page: RawPageRecord;
-  /** True only when this response has not yet been accepted by a terminal segment. */
-  readonly shouldNormalize: boolean;
-  readonly previousVariantRawPageId: string | null;
+  readonly observation: "inserted" | "duplicate" | "confirmed_variant";
+  readonly alreadyProcessed: boolean;
 }
+
+type RetainedSegmentPage = StablePage | {
+  readonly page: RawPageRecord;
+  readonly observation: "variant";
+  readonly previousVariantRawPageId: string;
+};
 
 type PageObservationDisposition = "PROCESSED" | "REJECTED_VARIANT";
 
@@ -380,121 +244,53 @@ export class LedgerStore {
       }
       assertProviderIdentityBindingIntegrity(binding);
       const active = readActiveProviderIdentity(connection);
-      const hasAccounts = connection.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'alipay_accounts'").get();
-      const account = hasAccounts && connection.prepare("SELECT account_id FROM alipay_accounts WHERE provider_account_key = ?").get(providerAccountKey);
-      if (!account && (active === null || active.providerAccountKey !== providerAccountKey)) {
+      const account = configuredAccount(connection).get(providerAccountKey);
+      if (!account && active?.providerAccountKey !== providerAccountKey) {
         throw new Error("provider account must be active before ledger ingestion");
       }
       const running = readRunningRun(connection, providerAccountKey, scanLane);
       const cursor = readCursor(connection, providerAccountKey, scanLane);
+      const sameWindow = (state: IngestRun | LedgerCursor) =>
+        state.windowStart === input.start &&
+        state.windowEnd === input.end &&
+        state.pageSize === input.pageSize;
+      const canResume = cursor && !cursor.complete &&
+        sameWindow(cursor) && cursor.overlapMilliseconds === overlapMilliseconds;
       if (running) {
         if (
-          running.windowStart !== input.start ||
-          running.windowEnd !== input.end ||
-          running.pageSize !== input.pageSize ||
+          !sameWindow(running) ||
           running.scanKind !== scanKind ||
-          cursor === null ||
-          cursor.windowStart !== input.start ||
-          cursor.windowEnd !== input.end ||
-          cursor.pageSize !== input.pageSize ||
-          cursor.scanKind !== running.scanKind ||
-          cursor.overlapMilliseconds !== overlapMilliseconds ||
-          cursor.complete
+          !canResume ||
+          cursor.scanKind !== running.scanKind
         ) {
           throw new Error("provider account already has a different running ingest window");
         }
-        requireRootSegment(connection, running.ingestRunId);
+        if (!readRootSegment(connection, running.ingestRunId)) throw new Error("ingest run has no root segment");
         return running;
       }
-      const now = Math.max(
-        requestedNow,
-        cursor?.updatedAt ?? 0,
-        cursor?.lastCompletedAt ?? 0,
-      );
-      // Once a window has started, resume its persisted scan semantics. This
-      // prevents a restart or segment split from changing compensation kind
-      // (or overlap) halfway through the same cursor.
-      const effectiveScanKind = cursor && !cursor.complete ? cursor.scanKind : scanKind;
-      if (cursor === null) {
-        const inserted = connection
-          .prepare(
-             `INSERT INTO ledger_cursors(
-               provider_account_key, scan_lane, window_start, window_end, next_page_no,
-               page_size, scan_kind, expected_total_size, overlap_milliseconds, complete,
-               last_event_occurred_at, last_completed_at, updated_at, version
-             ) VALUES (?, ?, ?, ?, 1, ?, ?, NULL, ?, 0, NULL, NULL, ?, 1)`,
-          )
-          .run(
-            providerAccountKey,
-            scanLane,
-            input.start,
-            input.end,
-            input.pageSize,
-            effectiveScanKind,
-            overlapMilliseconds,
-            now,
-          );
-        assertChangedOnce(inserted.changes, "ledger cursor insert");
-      } else if (!cursor.complete) {
-        if (
-          cursor.windowStart !== input.start ||
-          cursor.windowEnd !== input.end ||
-          cursor.pageSize !== input.pageSize ||
-          cursor.overlapMilliseconds !== overlapMilliseconds
-        ) {
-          throw new Error("an incomplete ledger window must be resumed with the same parameters");
-        }
-      } else {
-        const updated = connection
-          .prepare(
-            `UPDATE ledger_cursors
-                SET window_start = ?, window_end = ?, next_page_no = 1,
-                    page_size = ?, scan_kind = ?, expected_total_size = NULL,
-                    overlap_milliseconds = ?, complete = 0,
-                    updated_at = ?, version = version + 1
-              WHERE provider_account_key = ? AND scan_lane = ?`,
-          )
-          .run(
-            input.start,
-            input.end,
-            input.pageSize,
-            effectiveScanKind,
-            overlapMilliseconds,
-            now,
-            providerAccountKey,
-            scanLane,
-          );
-        assertChangedOnce(updated.changes, "ledger cursor restart");
+      if (cursor && !cursor.complete && !canResume) {
+        throw new Error("an incomplete ledger window must be resumed with the same parameters");
+      }
+
+      // A partially scanned window keeps its original lane and compensation tier.
+      const now = Math.max(requestedNow, cursor?.updatedAt ?? 0, cursor?.lastCompletedAt ?? 0);
+      const window = {
+        providerAccountKey,
+        start: input.start,
+        end: input.end,
+        pageSize: input.pageSize,
+        scanKind: canResume ? cursor.scanKind : scanKind,
+        now,
+      };
+      if (!canResume) {
+        const opened = openWindow(connection).run({ ...window, scanLane, overlapMilliseconds });
+        assertChangedOnce(opened.changes, cursor ? "ledger cursor restart" : "ledger cursor insert");
       }
 
       const ingestRunId = randomUUID();
-      const inserted = connection
-        .prepare(
-          `INSERT INTO ingest_runs(
-             ingest_run_id, provider_account_key, window_start, window_end,
-             page_size, status, started_at, scan_kind
-           ) VALUES (?, ?, ?, ?, ?, 'RUNNING', ?, ?)`,
-        )
-        .run(
-          ingestRunId,
-          providerAccountKey,
-          input.start,
-          input.end,
-          input.pageSize,
-          now,
-          effectiveScanKind,
-        );
+      const inserted = addRun(connection).run({ ...window, ingestRunId });
       assertChangedOnce(inserted.changes, "ingest run insert");
-      const rootSegmentId = randomUUID();
-      const rootInserted = connection
-        .prepare(
-          `INSERT INTO ingest_segments(
-             ingest_segment_id, ingest_run_id, parent_segment_id,
-             window_start, window_end, depth, state, created_at
-           ) VALUES (?, ?, NULL, ?, ?, 0, 'PENDING', ?)`,
-        )
-        .run(rootSegmentId, ingestRunId, input.start, input.end, now);
-      assertChangedOnce(rootInserted.changes, "ingest root segment insert");
+      insertSegment(connection, ingestRunId, input, now);
       return requireRun(connection, ingestRunId);
     });
   }
@@ -523,7 +319,7 @@ export class LedgerStore {
     };
   }
 
-  recordSegmentPage(input: RecordSegmentPageInput): RecordSegmentPageResult {
+  recordSegmentPage(input: RecordSegmentPageInput, preflight?: PageTimestamps): RecordSegmentPageResult {
     const requestedPage = prepareSegmentPage(input);
     const retryIntervalMilliseconds = validateRetryIntervalMilliseconds(
       input.retryIntervalMilliseconds ?? DEFAULT_RETRY_INTERVAL_MILLISECONDS,
@@ -547,155 +343,64 @@ export class LedgerStore {
       ) {
         throw new Error("ingest run no longer owns the active ledger window");
       }
-      validateDetailsWithinSegment(input.page.details, segment);
+      const timestamps = new PageTimestamps(preflight);
+      if (!timestamps.within(segment, input.page.details)) {
+        throw new RangeError("provider event is outside the ingest segment");
+      }
       const prepared: PreparedSegmentPage = {
         ...requestedPage,
         now: clampIngestWriteTime(connection, run, cursor, requestedPage.now),
       };
 
-      const observationKind: SegmentObservationKind = input.page.hasMore
-        ? "OVERSIZED_PROBE"
-        : "ACCEPTED_LEAF";
-      const retained = retainSegmentPage(
-        connection,
-        run,
-        segment,
-        input.page,
-        prepared,
-        observationKind,
-      );
-      if (!retained.newlyObserved) {
-        throw new Error("pending ingest segment already observed this provider page");
-      }
+      const retained = retainSegmentPage(connection, run, segment, input.page, prepared);
 
-      if (retained.observation === "variant") {
-        failPaginationVariant(
-          connection,
-          run,
-          segment,
-          retained,
-          prepared.now,
-          retryIntervalMilliseconds,
-        );
-        return {
-          kind: "variant",
-          observation: "variant",
-          page: retained.page,
-          segment: requireSegment(connection, segment.ingestSegmentId),
-          children: [],
-          normalized: [],
-          cursor: requireCursor(connection, run.providerAccountKey, scanLaneForKind(run.scanKind)),
-          run: requireRun(connection, run.ingestRunId),
-        };
+      const state = () => ({
+        page: retained.page,
+        segment: requireSegment(connection, segment.ingestSegmentId),
+        cursor: requireCursor(connection, run.providerAccountKey, cursor.scanLane),
+        run: requireRun(connection, run.ingestRunId),
+      });
+      const { observation } = retained;
+      if (observation === "variant") {
+        failPagination(connection, run, segment, retained, prepared.now, retryIntervalMilliseconds);
+        return { kind: "variant", observation, ...state(), children: [], normalized: [] };
       }
 
       if (input.page.hasMore) {
         updateRunProgress(connection, run.ingestRunId, 0);
         const split = splitLedgerWindow({ start: segment.windowStart, end: segment.windowEnd });
         if (split === null) {
-          failDensityExceeded(
-            connection,
-            run,
-            segment,
-            retained.page,
-            prepared.now,
-            retryIntervalMilliseconds,
-          );
-          return {
-            kind: "density_exceeded",
-            observation: retained.observation,
-            page: retained.page,
-            segment: requireSegment(connection, segment.ingestSegmentId),
-            children: [],
-            normalized: [],
-            cursor: requireCursor(connection, run.providerAccountKey, scanLaneForKind(run.scanKind)),
-            run: requireRun(connection, run.ingestRunId),
-          };
+          failPagination(connection, run, segment, retained, prepared.now, retryIntervalMilliseconds);
+          return { kind: "density_exceeded", observation, ...state(), children: [], normalized: [] };
         }
 
-        const splitResult = connection
-          .prepare(
-            `UPDATE ingest_segments
-                SET state = 'SPLIT', split_at = ?, completed_at = ?
-              WHERE ingest_segment_id = ? AND state = 'PENDING'`,
-          )
-          .run(split.splitAt, prepared.now, segment.ingestSegmentId);
+        const splitResult = splitPendingSegment(connection).run(split.splitAt, prepared.now, segment.ingestSegmentId);
         assertChangedOnce(splitResult.changes, "ingest segment split");
         clearIngestScheduleState(connection, run.providerAccountKey);
-        const left = insertChildSegment(
-          connection,
-          segment,
-          split.left.start,
-          split.left.end,
-          prepared.now,
-        );
-        const right = insertChildSegment(
-          connection,
-          segment,
-          split.right.start,
-          split.right.end,
-          prepared.now,
-        );
-        return {
-          kind: "split",
-          observation: retained.observation,
-          page: retained.page,
-          segment: requireSegment(connection, segment.ingestSegmentId),
-          children: [left, right],
-          normalized: [],
-          cursor: requireCursor(connection, run.providerAccountKey, scanLaneForKind(run.scanKind)),
-          run: requireRun(connection, run.ingestRunId),
+        const child = (window: LedgerWindow) => {
+          const id = insertSegment(connection, run.ingestRunId, window, prepared.now, segment);
+          return requireSegment(connection, id);
         };
+        const left = child(split.left);
+        const right = child(split.right);
+        return { kind: "split", observation, ...state(), children: [left, right], normalized: [] };
       }
 
       // Only a stable, accepted provider view proves the previous failure recovered.
       clearIngestScheduleState(connection, run.providerAccountKey);
 
-      const normalized: PageNormalizationResult[] = [];
-      if (!retained.shouldNormalize) {
-        const storedDetailCount = rawEventCountForPage(connection, retained.page.rawPageId);
-        if (storedDetailCount !== input.page.details.length) {
-          throw new Error("duplicate accepted leaf does not contain its stored raw events");
-        }
-      } else {
-        const sources = siblingProviderAccountKeys(connection, run.providerAccountKey);
-        const findArchived = prepareArchivedLedgerLookup(connection, sources);
-        const findSibling = prepareSiblingLookup(connection, sources.filter(key => key !== run.providerAccountKey));
-        for (const [ordinal, detail] of input.page.details.entries()) {
-          const rawEvent = insertRawEvent(
-            connection,
-            run.providerAccountKey,
-            retained.page.rawPageId,
-            ordinal,
-            detail,
-            prepared.now,
-          );
-          normalized.push(normalizeAndInsert(connection, rawEvent, prepared.now, findSibling, findArchived));
-        }
-      }
+      const normalized = acceptPageEvents(connection, retained, input.page.details, timestamps, prepared.now);
       updateRunProgress(connection, run.ingestRunId, input.page.details.length);
-      const completed = connection
-        .prepare(
-          `UPDATE ingest_segments
-              SET state = 'COMPLETE', accepted_raw_page_id = ?, completed_at = ?
-            WHERE ingest_segment_id = ? AND state = 'PENDING'`,
-        )
-        .run(retained.page.rawPageId, prepared.now, segment.ingestSegmentId);
+      const completed = finishPendingSegment(connection).run(
+        retained.page.rawPageId,
+        prepared.now,
+        segment.ingestSegmentId,
+      );
       assertChangedOnce(completed.changes, "ingest segment completion");
 
       const rootCompleted = !hasPendingSegments(connection, run.ingestRunId);
       if (rootCompleted) completeSegmentRun(connection, run, cursor, prepared.now);
-      return {
-        kind: "accepted",
-        observation: retained.observation,
-        page: retained.page,
-        segment: requireSegment(connection, segment.ingestSegmentId),
-        children: [],
-        normalized,
-        cursor: requireCursor(connection, run.providerAccountKey, scanLaneForKind(run.scanKind)),
-        run: requireRun(connection, run.ingestRunId),
-        rootCompleted,
-      };
+      return { kind: "accepted", observation, ...state(), children: [], normalized, rootCompleted };
     });
   }
 
@@ -733,17 +438,7 @@ export class LedgerStore {
       if (status === "COMPLETED" && !cursor.complete) {
         throw new Error("an incomplete ledger cursor cannot complete its ingest run");
       }
-      const updated = connection
-        .prepare(
-          `UPDATE ingest_runs
-              SET status = ?, completed_at = ?
-            WHERE ingest_run_id = ? AND status = 'RUNNING'`,
-        )
-        .run(status, now, run.ingestRunId);
-      assertChangedOnce(updated.changes, "ingest run completion");
-      if (status === "COMPLETED") {
-        advanceCompensationState(connection, run.providerAccountKey, run.scanKind, now);
-      }
+      finishRun(connection, run, now, status, "ingest run completion");
       return requireRun(connection, run.ingestRunId);
     });
   }
@@ -769,80 +464,29 @@ export class LedgerStore {
       if (run.status !== "RUNNING") throw new Error("ingest run is already terminal");
       const cursor = requireCursor(connection, run.providerAccountKey, scanLaneForKind(run.scanKind));
       const now = clampIngestWriteTime(connection, run, cursor, requestedNow);
-      const inserted = connection
-        .prepare(
-          `INSERT INTO ingest_errors(
-             ingest_error_id, ingest_run_id, provider_account_key, page_no,
-             error_kind, error_code, retryable, http_status,
-             response_fingerprint, trace_id, signature_verified,
-             details_json, occurred_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          randomUUID(),
-          run.ingestRunId,
-          run.providerAccountKey,
-          input.pageNo ?? null,
-          input.errorKind,
-          input.errorCode,
-          input.retryable ? 1 : 0,
-          errorEvidence?.httpStatus ?? null,
-          errorEvidence?.responseFingerprint ?? null,
-          errorEvidence?.traceId ?? null,
-          errorEvidence?.signatureVerified === null || errorEvidence === null
-            ? null
-            : errorEvidence.signatureVerified ? 1 : 0,
-          detailsJson,
-          now,
-        );
-      assertChangedOnce(inserted.changes, "ingest error insert");
-      if (retryIntervalMilliseconds !== null) {
-        recordIngestScheduleFailure(connection, {
-          providerAccountKey: run.providerAccountKey,
-          errorCode: input.errorCode,
-          retryable: input.retryable,
-          intervalMilliseconds: retryIntervalMilliseconds,
-          retryAfterSeconds,
-          now,
-        });
-      }
+      writeIngestError(connection, run, now, {
+        errorKind: input.errorKind,
+        errorCode: input.errorCode,
+        retryable: input.retryable,
+        pageNo: input.pageNo ?? null,
+        evidence: errorEvidence,
+        detailsJson,
+        intervalMilliseconds: retryIntervalMilliseconds,
+        retryAfterSeconds,
+      }, "ingest");
+
       if (preserveRun) {
-        const yielded = connection.prepare(
-          `UPDATE ledger_cursors
-              SET updated_at = ?, version = version + 1
-            WHERE provider_account_key = ? AND scan_lane = ? AND version = ?`,
-        ).run(
-          Math.max(now, cursor.updatedAt),
-          cursor.providerAccountKey,
-          cursor.scanLane,
-          cursor.version,
-        );
-        assertChangedOnce(yielded.changes, "ledger cursor yield after retryable ingest error");
+        yieldCursor(connection, cursor, now, "retry");
         return requireRun(connection, run.ingestRunId);
       }
-
-      const failed = connection
-        .prepare(
-          `UPDATE ingest_runs
-              SET status = 'FAILED', completed_at = ?, failure_code = ?
-            WHERE ingest_run_id = ? AND status = 'RUNNING'`,
-        )
-        .run(now, input.errorCode, run.ingestRunId);
-      assertChangedOnce(failed.changes, "ingest run failure");
+      failRun(connection, run, now, input.errorCode, "ingest run failure");
       if (!cursor.complete) {
-        const rewound = connection
-          .prepare(
-            `UPDATE ledger_cursors
-                SET next_page_no = 1, expected_total_size = NULL,
-                    updated_at = ?, version = version + 1
-              WHERE provider_account_key = ? AND scan_lane = ? AND version = ?`,
-          )
-          .run(
-            Math.max(now, cursor.updatedAt),
-            cursor.providerAccountKey,
-            cursor.scanLane,
-            cursor.version,
-          );
+        const rewound = connection.prepare(
+          `UPDATE ledger_cursors
+              SET next_page_no = 1, expected_total_size = NULL,
+                  updated_at = ?, version = version + 1
+            WHERE provider_account_key = ? AND scan_lane = ? AND version = ?`,
+        ).run(now, cursor.providerAccountKey, cursor.scanLane, cursor.version);
         assertChangedOnce(rewound.changes, "ledger cursor rewind after ingest failure");
       }
       return requireRun(connection, run.ingestRunId);
@@ -870,12 +514,7 @@ export class LedgerStore {
       const lane = scanLaneForKind(run.scanKind);
       const cursor = requireCursor(connection, run.providerAccountKey, lane);
       const now = clampIngestWriteTime(connection, run, cursor, requestedNow);
-      const updated = connection.prepare(
-        `UPDATE ledger_cursors
-            SET updated_at = ?, version = version + 1
-          WHERE provider_account_key = ? AND scan_lane = ? AND version = ?`,
-      ).run(now, run.providerAccountKey, lane, cursor.version);
-      assertChangedOnce(updated.changes, "ledger cursor batch yield");
+      yieldCursor(connection, cursor, now, "batch");
       return requireRun(connection, ingestRunId);
     });
   }
@@ -965,7 +604,7 @@ export class LedgerStore {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
       throw new RangeError("ledger conflict list limit is invalid");
     }
-    if (status !== "ALL" && !LEDGER_CONFLICT_STATUSES.has(status)) {
+    if (status !== "ALL" && !LEDGER_CONFLICT_STATUSES.includes(status)) {
       throw new RangeError("ledger conflict status is invalid");
     }
     if (cursor !== null) {
@@ -1042,16 +681,10 @@ export class LedgerStore {
       actorId: input.actorId,
       reason: input.reason,
     });
-    const fingerprint = ledgerConflictOperationFingerprint(request);
     return this.#database.write((connection) => {
       const replay = readConflictOperation(connection, input.conflictOperationId);
       if (replay !== null) {
-        assertConflictOperationReplay(
-          replay,
-          `admin:${input.conflictOperationId}`,
-          request,
-          fingerprint,
-        );
+        assertConflictOperationReplay(replay, request);
         return Object.freeze({
           operation: replay,
           conflict: requireConflict(connection, replay.conflictId),
@@ -1072,25 +705,13 @@ export class LedgerStore {
           "ledger conflict is already terminal",
         );
       }
-      assertAdministratorConflictAction(conflict, input.action);
-      const now = Math.max(requestedNow, conflict.createdAt);
-      const operation = insertConflictOperation(connection, {
-        conflictOperationId: input.conflictOperationId,
-        operationKey: `admin:${input.conflictOperationId}`,
-        request,
-        now,
-      });
-      const resolved = requireConflict(connection, conflict.conflictId);
-      if (resolved.status === "OPEN" || resolved.resolutionOperationId !== operation.conflictOperationId) {
-        throw new Error("ledger conflict operation did not reach a terminal state");
+      if (input.action !== manualConflictAction(conflict.conflictType, conflict.details)) {
+        throw new LedgerConflictError(
+          "ledger_conflict_action_not_allowed",
+          "ledger conflict action is not allowed for this conflict type",
+        );
       }
-      appendConflictResolutionAudit(connection, {
-        operation,
-        conflict: resolved,
-        requestId: input.requestId,
-        remoteAddressHash: input.remoteAddressHash,
-      });
-      return Object.freeze({ operation, conflict: resolved, replayed: false });
+      return applyConflictResolution(connection, conflict, request, requestedNow, input);
     });
   }
 
@@ -1175,12 +796,6 @@ const LEDGER_CONFLICT_TYPES = [
   "INVALID_SHAPE",
 ] as const satisfies readonly LedgerConflictType[];
 
-const LEDGER_CONFLICT_STATUSES = new Set<LedgerConflictStatus>([
-  "OPEN",
-  "RESOLVED",
-  "IGNORED",
-]);
-
 const CONFLICT_COLUMNS = `
   conflict_id, provider_account_key, conflict_type, raw_page_id, raw_event_id,
   existing_ledger_entry_id, external_event_id, existing_semantic_fingerprint,
@@ -1198,36 +813,62 @@ const CONFLICT_OPERATION_COLUMNS = `
   request_json, action, actor_type, actor_id, reason, created_at
 `;
 
-const CONFLICT_INCOMING_EVENT_COLUMNS = `
+const RAW_EVENT_COLUMNS = `
   raw_event_id, raw_page_id, provider_account_key, ordinal, external_event_id,
   occurred_at_text, amount_text, direction_text, alipay_order_no,
   merchant_order_no, trans_memo, other_account, payload_fingerprint, observed_at
 `;
 
-function readProviderIdentityBinding(
-  connection: DatabaseSync,
-  providerAccountKey: string,
-): ProviderIdentityBinding | null {
-  const row = connection.prepare(
-    `SELECT provider_account_key, provider_kind, provider_endpoint,
-            external_account_id, identity_fingerprint_version,
-            identity_fingerprint, bound_at
-       FROM provider_account_bindings
-      WHERE provider_account_key = ?`,
-  ).get(providerAccountKey) as ProviderIdentityRow | undefined;
-  return row ? mapProviderIdentityBinding(row) : null;
-}
+// Every detail is validated and written within its page transaction. Only the
+// statement handles are shared, scoped to the owning SQLite connection.
+const addRawEvent = statementFor(`
+  INSERT INTO provider_raw_events (${RAW_EVENT_COLUMNS})
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`);
+const addLedgerEntry = statementFor(`
+  INSERT INTO ledger_entries (${LEDGER_ENTRY_COLUMNS})
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'CNY', ?, ?, ?, ?, 'UNALLOCATED', ?, ?)
+`);
+const readLedgerEntry = readByKey(
+  `SELECT ${LEDGER_ENTRY_COLUMNS} FROM ledger_entries WHERE ledger_entry_id = ?`,
+  mapLedgerEntry,
+);
+const entryByExternalId = statementFor(`
+  SELECT ${LEDGER_ENTRY_COLUMNS} FROM ledger_entries WHERE provider_account_key=? AND external_event_id=?
+`);
+const addConflict = statementFor(`
+  INSERT INTO ledger_conflicts (
+    conflict_id, provider_account_key, conflict_type, raw_page_id, raw_event_id,
+    existing_ledger_entry_id, external_event_id, existing_semantic_fingerprint,
+    incoming_semantic_fingerprint, details_json, status, resolution_json, created_at,
+    resolved_at, conflict_fingerprint
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', NULL, ?, NULL, ?)
+`);
+const readConflict = readByKey(
+  `SELECT ${CONFLICT_COLUMNS} FROM ledger_conflicts WHERE conflict_id = ?`,
+  mapConflict,
+);
+const conflictByFingerprint = statementFor(`
+  SELECT ${CONFLICT_COLUMNS} FROM ledger_conflicts WHERE provider_account_key=? AND conflict_fingerprint=?
+`);
 
-function readActiveProviderIdentity(
-  connection: DatabaseSync,
-): ProviderIdentityActivation | null {
-  const row = connection.prepare(
-    `SELECT activation_id, sequence, provider_account_key,
-            previous_provider_account_key, activated_at, reason,
-            provider_kind, provider_endpoint, external_account_id,
-            identity_fingerprint_version, identity_fingerprint, bound_at
-       FROM active_provider_account`,
-  ).get() as ProviderIdentityActivationRow | undefined;
+const readProviderIdentityBinding = readByKey(`
+  SELECT provider_account_key, provider_kind, provider_endpoint, external_account_id,
+         identity_fingerprint_version, identity_fingerprint, bound_at
+    FROM provider_account_bindings WHERE provider_account_key = ?
+`, mapProviderIdentityBinding);
+
+const configuredAccount = statementFor("SELECT 1 FROM alipay_accounts WHERE provider_account_key = ?");
+
+const activeProvider = statementFor(`
+  SELECT activation_id, sequence, provider_account_key, previous_provider_account_key,
+         activated_at, reason, provider_kind, provider_endpoint, external_account_id,
+         identity_fingerprint_version, identity_fingerprint, bound_at
+    FROM active_provider_account
+`);
+
+function readActiveProviderIdentity(connection: DatabaseSync): ProviderIdentityActivation | null {
+  const row = activeProvider(connection).get() as ProviderIdentityActivationRow | undefined;
   return row ? mapProviderIdentityActivation(row) : null;
 }
 
@@ -1329,75 +970,37 @@ function assertProviderIdentityBindingIntegrity(binding: ProviderIdentityBinding
   }
 }
 
-function readRun(connection: DatabaseSync, ingestRunId: string): IngestRun | null {
-  const row = connection
-    .prepare(`SELECT ${INGEST_RUN_COLUMNS} FROM ingest_runs WHERE ingest_run_id = ?`)
-    .get(ingestRunId) as IngestRunRow | undefined;
-  return row ? mapRun(row) : null;
-}
+const readRun = readByKey(`
+  SELECT ${INGEST_RUN_COLUMNS} FROM ingest_runs WHERE ingest_run_id = ?
+`, mapRun);
+
+const readSegment = readByKey(`
+  SELECT ${INGEST_SEGMENT_COLUMNS} FROM ingest_segments WHERE ingest_segment_id = ?
+`, mapSegment);
+
+const readRootSegment = readByKey(`
+  SELECT ${INGEST_SEGMENT_COLUMNS} FROM ingest_segments
+   WHERE ingest_run_id = ? AND parent_segment_id IS NULL
+`, mapSegment);
+
+// Follow the chronological frontier for normal scans and the newest window
+// first for every compensation scan, including a run resumed after a restart.
+const readNextPendingSegment = readByKey(`
+  SELECT ${INGEST_SEGMENT_COLUMNS} FROM ingest_segments
+    LEFT JOIN (SELECT ingest_run_id, scan_kind FROM ingest_runs) USING (ingest_run_id)
+   WHERE ingest_run_id = ? AND state = 'PENDING'
+   ORDER BY CASE WHEN scan_kind = 'NORMAL' THEN window_start END,
+            CASE WHEN scan_kind != 'NORMAL' THEN window_start END DESC,
+            window_end, depth, ingest_segment_id
+   LIMIT 1
+`, mapSegment);
 
 function requireRun(connection: DatabaseSync, ingestRunId: string): IngestRun {
-  const run = readRun(connection, ingestRunId);
-  if (!run) throw new Error("ingest run does not exist");
-  return run;
-}
-
-function readSegment(connection: DatabaseSync, ingestSegmentId: string): IngestSegment | null {
-  const row = connection
-    .prepare(
-      `SELECT ${INGEST_SEGMENT_COLUMNS}
-         FROM ingest_segments
-        WHERE ingest_segment_id = ?`,
-    )
-    .get(ingestSegmentId) as IngestSegmentRow | undefined;
-  return row ? mapSegment(row) : null;
+  return readRun(connection, ingestRunId) ?? invalidState("ingest run does not exist");
 }
 
 function requireSegment(connection: DatabaseSync, ingestSegmentId: string): IngestSegment {
-  const segment = readSegment(connection, ingestSegmentId);
-  if (!segment) throw new Error("ingest segment does not exist");
-  return segment;
-}
-
-function readRootSegment(connection: DatabaseSync, ingestRunId: string): IngestSegment | null {
-  const row = connection
-    .prepare(
-      `SELECT ${INGEST_SEGMENT_COLUMNS}
-         FROM ingest_segments
-        WHERE ingest_run_id = ? AND parent_segment_id IS NULL`,
-    )
-    .get(ingestRunId) as IngestSegmentRow | undefined;
-  return row ? mapSegment(row) : null;
-}
-
-function requireRootSegment(connection: DatabaseSync, ingestRunId: string): IngestSegment {
-  const segment = readRootSegment(connection, ingestRunId);
-  if (!segment) throw new Error("ingest run has no root segment");
-  return segment;
-}
-
-function readNextPendingSegment(connection: DatabaseSync, ingestRunId: string): IngestSegment | null {
-  const row = connection
-    .prepare(
-      `SELECT ${INGEST_SEGMENT_COLUMNS}
-         FROM ingest_segments
-        WHERE ingest_run_id = ? AND state = 'PENDING'
-        ORDER BY
-          CASE WHEN EXISTS (
-            SELECT 1 FROM ingest_runs AS run
-             WHERE run.ingest_run_id = ingest_segments.ingest_run_id
-               AND run.scan_kind = 'NORMAL'
-          ) THEN window_start END ASC,
-          CASE WHEN EXISTS (
-            SELECT 1 FROM ingest_runs AS run
-             WHERE run.ingest_run_id = ingest_segments.ingest_run_id
-               AND run.scan_kind != 'NORMAL'
-          ) THEN window_start END DESC,
-          window_end, depth, ingest_segment_id
-        LIMIT 1`,
-    )
-    .get(ingestRunId) as IngestSegmentRow | undefined;
-  return row ? mapSegment(row) : null;
+  return readSegment(connection, ingestSegmentId) ?? invalidState("ingest segment does not exist");
 }
 
 function mapSegment(row: IngestSegmentRow): IngestSegment {
@@ -1416,25 +1019,48 @@ function mapSegment(row: IngestSegmentRow): IngestSegment {
   };
 }
 
+// Opening the next window preserves this lane's last event and completion time.
+const openWindow = statementFor(`
+  INSERT INTO ledger_cursors(
+    provider_account_key, scan_lane, window_start, window_end, next_page_no,
+    page_size, scan_kind, overlap_milliseconds, complete, updated_at
+  ) VALUES (
+    :providerAccountKey, :scanLane, :start, :end, 1,
+    :pageSize, :scanKind, :overlapMilliseconds, 0, :now
+  )
+  ON CONFLICT (provider_account_key, scan_lane) DO UPDATE SET
+    window_start = excluded.window_start, window_end = excluded.window_end,
+    next_page_no = 1, expected_total_size = NULL, complete = 0,
+    page_size = excluded.page_size, scan_kind = excluded.scan_kind,
+    overlap_milliseconds = excluded.overlap_milliseconds,
+    updated_at = excluded.updated_at, version = ledger_cursors.version + 1
+  WHERE ledger_cursors.complete = 1
+`);
+
+const addRun = statementFor(`
+  INSERT INTO ingest_runs(
+    ingest_run_id, provider_account_key, window_start, window_end,
+    page_size, status, started_at, scan_kind
+  ) VALUES (
+    :ingestRunId, :providerAccountKey, :start, :end,
+    :pageSize, 'RUNNING', :now, :scanKind
+  )
+`);
+
+const runningRun = statementFor(`
+  SELECT ${INGEST_RUN_COLUMNS} FROM ingest_runs
+   WHERE provider_account_key = ? AND status = 'RUNNING'
+     AND (? IS NULL OR (CASE scan_kind WHEN 'NORMAL' THEN 'NORMAL' ELSE 'COMPENSATION' END) = ?)
+   ORDER BY started_at, ingest_run_id
+   LIMIT 1
+`);
+
 function readRunningRun(
   connection: DatabaseSync,
   providerAccountKey: string,
-  scanLane?: IngestScanLane,
+  scanLane: IngestScanLane | null = null,
 ): IngestRun | null {
-  const lanePredicate = scanLane === undefined
-    ? ""
-    : " AND (CASE scan_kind WHEN 'NORMAL' THEN 'NORMAL' ELSE 'COMPENSATION' END) = ?";
-  const row = connection
-    .prepare(
-      `SELECT ${INGEST_RUN_COLUMNS}
-         FROM ingest_runs
-        WHERE provider_account_key = ? AND status = 'RUNNING'${lanePredicate}
-        ORDER BY started_at, ingest_run_id
-        LIMIT 1`,
-    )
-    .get(...(scanLane === undefined ? [providerAccountKey] : [providerAccountKey, scanLane])) as
-      | IngestRunRow
-      | undefined;
+  const row = runningRun(connection).get(providerAccountKey, scanLane, scanLane) as IngestRunRow | undefined;
   return row ? mapRun(row) : null;
 }
 
@@ -1455,20 +1081,19 @@ function mapRun(row: IngestRunRow): IngestRun {
   };
 }
 
+const ledgerCursor = statementFor(`
+  SELECT provider_account_key, scan_lane, window_start, window_end, next_page_no,
+         page_size, scan_kind, expected_total_size, overlap_milliseconds, complete,
+         last_event_occurred_at, last_completed_at, updated_at, version
+    FROM ledger_cursors WHERE provider_account_key = ? AND scan_lane = ?
+`);
+
 function readCursor(
   connection: DatabaseSync,
   providerAccountKey: string,
   scanLane: IngestScanLane,
 ): LedgerCursor | null {
-  const row = connection
-    .prepare(
-      `SELECT provider_account_key, scan_lane, window_start, window_end, next_page_no,
-              page_size, scan_kind, expected_total_size, overlap_milliseconds, complete, last_event_occurred_at,
-              last_completed_at, updated_at, version
-         FROM ledger_cursors
-        WHERE provider_account_key = ? AND scan_lane = ?`,
-    )
-    .get(providerAccountKey, scanLane) as CursorRow | undefined;
+  const row = ledgerCursor(connection).get(providerAccountKey, scanLane) as CursorRow | undefined;
   return row ? mapCursor(row) : null;
 }
 
@@ -1477,9 +1102,7 @@ function requireCursor(
   providerAccountKey: string,
   scanLane: IngestScanLane,
 ): LedgerCursor {
-  const cursor = readCursor(connection, providerAccountKey, scanLane);
-  if (!cursor) throw new Error("ledger cursor does not exist");
-  return cursor;
+  return readCursor(connection, providerAccountKey, scanLane) ?? invalidState("ledger cursor does not exist");
 }
 
 function mapCursor(row: CursorRow): LedgerCursor {
@@ -1501,45 +1124,45 @@ function mapCursor(row: CursorRow): LedgerCursor {
   };
 }
 
+const pageByFingerprints = statementFor(`
+  SELECT ${RAW_PAGE_COLUMNS} FROM provider_raw_pages
+   WHERE provider_account_key = ? AND request_fingerprint = ? AND response_fingerprint = ?
+`);
+
 function readRawPageByFingerprints(
   connection: DatabaseSync,
   providerAccountKey: string,
   requestHash: string,
   responseHash: string,
 ): RawPageRecord | null {
-  const row = connection
-    .prepare(
-      `SELECT ${RAW_PAGE_COLUMNS}
-         FROM provider_raw_pages
-        WHERE provider_account_key = ?
-          AND request_fingerprint = ?
-          AND response_fingerprint = ?`,
-    )
+  const row = pageByFingerprints(connection)
     .get(providerAccountKey, requestHash, responseHash) as RawPageRow | undefined;
   return row ? mapRawPage(row) : null;
 }
+
+// Find the largest sequence for this request first. Reading a wide row for
+// every historical observation also forces a sort on repeated pages.
+const latestObservation = statementFor(`
+  SELECT ${RAW_PAGE_COLUMNS}, disposition, observation_sequence, ingest_segment_id
+    FROM provider_raw_pages
+    JOIN (
+      SELECT raw_page_id, disposition, observation_sequence, ingest_segment_id
+        FROM ingest_run_page_observations
+       WHERE observation_sequence = (
+         SELECT MAX(observation_sequence)
+           FROM provider_raw_pages AS page
+           CROSS JOIN ingest_run_page_observations AS observation USING (raw_page_id)
+          WHERE page.provider_account_key = ? AND page.request_fingerprint = ?
+       )
+    ) USING (raw_page_id)
+`);
 
 function readLatestPageObservation(
   connection: DatabaseSync,
   providerAccountKey: string,
   requestHash: string,
 ): LatestPageObservation | null {
-  const row = connection
-    .prepare(
-      `SELECT
-         page.raw_page_id, page.ingest_run_id, page.provider_account_key,
-         page.window_start, page.window_end, page.page_no, page.page_size,
-         page.total_size, page.has_more, page.request_fingerprint,
-         page.response_fingerprint, page.http_status, page.signature_verified,
-         page.trace_id, page.received_at,
-         observation.disposition, observation.observation_sequence,
-         observation.ingest_segment_id
-         FROM ingest_run_page_observations AS observation
-         JOIN provider_raw_pages AS page ON page.raw_page_id = observation.raw_page_id
-        WHERE page.provider_account_key = ? AND page.request_fingerprint = ?
-        ORDER BY observation.observation_sequence DESC
-        LIMIT 1`,
-    )
+  const row = latestObservation(connection)
     .get(providerAccountKey, requestHash) as LatestPageObservationRow | undefined;
   if (!row) return null;
   if (row.disposition !== "PROCESSED" && row.disposition !== "REJECTED_VARIANT") {
@@ -1553,12 +1176,12 @@ function readLatestPageObservation(
   };
 }
 
+const readRawPage = readByKey(`
+  SELECT ${RAW_PAGE_COLUMNS} FROM provider_raw_pages WHERE raw_page_id = ?
+`, mapRawPage);
+
 function requireRawPage(connection: DatabaseSync, rawPageId: string): RawPageRecord {
-  const row = connection
-    .prepare(`SELECT ${RAW_PAGE_COLUMNS} FROM provider_raw_pages WHERE raw_page_id = ?`)
-    .get(rawPageId) as RawPageRow | undefined;
-  if (!row) throw new Error("provider raw page cannot be read");
-  return mapRawPage(row);
+  return readRawPage(connection, rawPageId) ?? invalidState("provider raw page cannot be read");
 }
 
 function mapRawPage(row: RawPageRow): RawPageRecord {
@@ -1581,158 +1204,147 @@ function mapRawPage(row: RawPageRow): RawPageRecord {
   };
 }
 
+function acceptPageEvents(
+  connection: DatabaseSync,
+  retained: StablePage,
+  details: readonly AccountLogDetail[],
+  timestamps: PageTimestamps,
+  now: number,
+): PageNormalizationResult[] {
+  const { providerAccountKey, rawPageId } = retained.page;
+  if (retained.alreadyProcessed) {
+    if (countPageEvents(connection, rawPageId) !== details.length) {
+      throw new Error("duplicate accepted leaf does not contain its stored raw events");
+    }
+    return [];
+  }
+
+  const sources = ledgerPageSources(connection, providerAccountKey);
+  // Each row must see any earlier copy of the same external ID on this page.
+  return details.map((detail, ordinal) => {
+    const event = insertRawEvent(connection, retained.page, ordinal, detail, now);
+    return normalizeAndInsert(connection, event, timestamps, sources);
+  });
+}
+
 function insertRawEvent(
   connection: DatabaseSync,
-  providerAccountKey: string,
-  rawPageId: string,
+  page: RawPageRecord,
   ordinal: number,
   detail: AccountLogDetail,
   now: number,
-): RawEventRecord & PreparedRawEvent {
-  const prepared = prepareRawEvent(detail);
-  const inserted = connection
-    .prepare(
-      `INSERT INTO provider_raw_events(
-         raw_event_id, raw_page_id, provider_account_key, ordinal,
-         external_event_id, occurred_at_text, amount_text, direction_text,
-         alipay_order_no, merchant_order_no, trans_memo, other_account, payload_fingerprint,
-         observed_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      prepared.rawEventId,
-      rawPageId,
-      providerAccountKey,
-      ordinal,
-      prepared.externalEventId,
-      prepared.occurredAtText,
-      prepared.amountText,
-      prepared.directionText,
-      prepared.alipayOrderNo,
-      prepared.merchantOrderNo,
-      prepared.transMemo,
-      prepared.otherAccount,
-      prepared.payloadFingerprint,
-      now,
-    );
-  assertChangedOnce(inserted.changes, "provider raw event insert");
-  return {
-    ...prepared,
-    rawPageId,
-    providerAccountKey,
-    ordinal,
-    observedAt: now,
-  };
-}
-
-function prepareRawEvent(detail: AccountLogDetail): PreparedRawEvent {
+) {
   let shapeInvalid = false;
-  const externalEventId = boundedString(detail.accountLogId, 256);
-  const occurredAtText = boundedString(detail.occurredAt, 128);
-  const amountText = boundedString(detail.amount, 128);
-  const directionText = boundedString(detail.direction, 64);
-  const alipayOrderRaw = blankToNull(detail.alipayOrderNo);
-  const alipayOrderNo = boundedString(alipayOrderRaw, 128);
-  const merchantOrderRaw = blankToNull(detail.merchantOrderNo);
-  const merchantOrderNo = boundedString(merchantOrderRaw, 128);
-  const transMemoRaw = blankToNull(detail.transMemo);
-  const transMemo = boundedString(transMemoRaw, 1024);
-  const otherAccountRaw = blankToNull(detail.otherAccount);
-  const otherAccount = boundedString(otherAccountRaw, 256);
-  if (
-    invalidBoundedValue(detail.accountLogId, externalEventId) ||
-    invalidBoundedValue(detail.occurredAt, occurredAtText) ||
-    invalidBoundedValue(detail.amount, amountText) ||
-    invalidBoundedValue(detail.direction, directionText) ||
-    invalidBoundedValue(alipayOrderRaw, alipayOrderNo) ||
-    invalidBoundedValue(merchantOrderRaw, merchantOrderNo) ||
-    invalidBoundedValue(transMemoRaw, transMemo) ||
-    invalidBoundedValue(otherAccountRaw, otherAccount)
-  ) {
+  function field(value: unknown, maximum: number, optional = false): string | null {
+    if (value === null || value === undefined) return null;
+    if (typeof value === "string") {
+      const text = value.trim();
+      if (optional && !text) return null;
+      if (text && text.length <= maximum && !text.includes("\0")) return text;
+    }
     shapeInvalid = true;
+    return null;
   }
 
-  let serialized: string;
+  const fields = {
+    externalEventId: field(detail.accountLogId, 256),
+    occurredAtText: field(detail.occurredAt, 128),
+    amountText: field(detail.amount, 128),
+    directionText: field(detail.direction, 64),
+    alipayOrderNo: field(detail.alipayOrderNo, 128, true),
+    merchantOrderNo: field(detail.merchantOrderNo, 128, true),
+    transMemo: field(detail.transMemo, 1024, true),
+    otherAccount: field(detail.otherAccount, 256, true),
+  };
+
+  let payload: string;
   try {
-    serialized = JSON.stringify(detail.raw);
-    if (typeof serialized !== "string") throw new TypeError("provider detail is not JSON data");
+    payload = JSON.stringify(detail.raw);
+    if (typeof payload !== "string") throw new TypeError("provider detail is not JSON data");
   } catch {
-    serialized = JSON.stringify({ _perpay_invalid_shape: true });
+    payload = JSON.stringify({ _perpay_invalid_shape: true });
     shapeInvalid = true;
   }
-  let rawPayload = toBytes(serialized);
-  if (rawPayload.byteLength > LEDGER_MAX_RAW_EVENT_BYTES) {
-    rawPayload = toBytes(
-      JSON.stringify({
-        _perpay_invalid_shape: true,
-        original_payload_sha256: payloadFingerprint(rawPayload),
-        original_payload_bytes: rawPayload.byteLength,
-      }),
-    );
+  const bytes = Buffer.byteLength(payload);
+  if (bytes > LEDGER_MAX_RAW_EVENT_BYTES) {
+    payload = JSON.stringify({
+      _perpay_invalid_shape: true,
+      original_payload_sha256: payloadFingerprint(payload),
+      original_payload_bytes: bytes,
+    });
     shapeInvalid = true;
   }
-
-  return {
-    rawEventId: randomUUID(),
-    payloadFingerprint: payloadFingerprint(rawPayload),
-    externalEventId,
-    occurredAtText,
-    amountText,
-    directionText,
-    alipayOrderNo,
-    merchantOrderNo,
-    transMemo,
-    otherAccount,
+  const event = {
+    ...fields,
     shapeInvalid,
-  };
+    rawEventId: randomUUID(),
+    providerAccountKey: page.providerAccountKey,
+    rawPageId: page.rawPageId,
+    ordinal,
+    payloadFingerprint: payloadFingerprint(payload),
+    observedAt: now,
+  } satisfies RawEventRecord & { shapeInvalid: boolean };
+  const inserted = addRawEvent(connection).run(
+    event.rawEventId,
+    event.rawPageId,
+    event.providerAccountKey,
+    event.ordinal,
+    event.externalEventId,
+    event.occurredAtText,
+    event.amountText,
+    event.directionText,
+    event.alipayOrderNo,
+    event.merchantOrderNo,
+    event.transMemo,
+    event.otherAccount,
+    event.payloadFingerprint,
+    event.observedAt,
+  );
+  assertChangedOnce(inserted.changes, "provider raw event insert");
+  return event;
 }
 
-function prepareSiblingLookup(connection: DatabaseSync, keys: readonly string[]) {
-  if (!keys.length) return null;
-  // Only the later copy reports the difference on a rescan. Comparing both
-  // directions would open a second reminder for the same pair of records.
-  const statement = connection.prepare(
-    `SELECT ${LEDGER_ENTRY_COLUMNS} FROM ledger_entries
-      WHERE external_event_id = ? AND provider_account_key IN (SELECT value FROM json_each(?))
-        AND semantic_fingerprint != ?
-        AND (? IS NULL OR rowid < (SELECT rowid FROM ledger_entries WHERE ledger_entry_id = ?))
-      ORDER BY rowid LIMIT 1`,
-  );
-  const sources = JSON.stringify(keys);
-  return (externalId: string, fingerprint: string, currentId: string | null) => {
-    const row = statement.get(externalId, sources, fingerprint, currentId, currentId) as LedgerEntryRow | undefined;
-    return row ? mapLedgerEntry(row) : null;
-  };
-}
+// Compare against earlier copies only so a rescan cannot open a second reminder.
+const siblingMismatch = statementFor(`
+  SELECT ${LEDGER_ENTRY_COLUMNS} FROM json_each(?) AS source CROSS JOIN ledger_entries AS entry
+   WHERE provider_account_key = source.value AND external_event_id = ?
+     AND semantic_fingerprint != ?
+     AND (? IS NULL OR entry.rowid < (SELECT rowid FROM ledger_entries WHERE ledger_entry_id = ?))
+   ORDER BY entry.rowid LIMIT 1
+`);
 
 function normalizeAndInsert(
   connection: DatabaseSync,
-  rawEvent: RawEventRecord & PreparedRawEvent,
-  now: number,
-  findSibling: ReturnType<typeof prepareSiblingLookup>,
-  findArchived: ReturnType<typeof prepareArchivedLedgerLookup>,
+  rawEvent: ReturnType<typeof insertRawEvent>,
+  timestamps: PageTimestamps,
+  sources: ReturnType<typeof ledgerPageSources>,
 ): PageNormalizationResult {
+  const { providerAccountKey, rawPageId, rawEventId, externalEventId, observedAt: now } = rawEvent;
+  const isolate = (
+    conflictType: LedgerNormalizationError["code"],
+    reason: string,
+    id: string | null = null,
+  ): PageNormalizationResult => {
+    const conflict = insertConflict(connection, {
+      providerAccountKey,
+      conflictType,
+      rawPageId,
+      rawEventId,
+      existingLedgerEntryId: null,
+      externalEventId: id,
+      existingSemanticFingerprint: null,
+      incomingSemanticFingerprint: null,
+      details: { reason },
+      fingerprintParts: [conflictType, rawEvent.payloadFingerprint, rawPageId, rawEvent.ordinal],
+      now,
+    });
+    return { kind: "isolated", conflict, rawEventId };
+  };
   if (rawEvent.shapeInvalid) {
-    const conflict = insertNormalizationConflict(
-      connection,
-      rawEvent,
-      "INVALID_SHAPE",
-      null,
-      "provider event fields are outside the persistence contract",
-      now,
-    );
-    return { kind: "isolated", conflict, rawEventId: rawEvent.rawEventId };
+    return isolate("INVALID_SHAPE", "provider event fields are outside the persistence contract");
   }
-  if (rawEvent.externalEventId === null) {
-    const conflict = insertNormalizationConflict(
-      connection,
-      rawEvent,
-      "MISSING_EXTERNAL_ID",
-      null,
-      "provider event has no account-scoped external ID",
-      now,
-    );
-    return { kind: "isolated", conflict, rawEventId: rawEvent.rawEventId };
+  if (externalEventId === null) {
+    return isolate("MISSING_EXTERNAL_ID", "provider event has no account-scoped external ID");
   }
 
   let occurredAt: number;
@@ -1740,223 +1352,152 @@ function normalizeAndInsert(
   let amountCents: number;
   let direction: LedgerEntry["direction"];
   try {
-    const parsedOccurrence = parseOccurredAtWithPrecision(rawEvent.occurredAtText);
-    occurredAt = parsedOccurrence.milliseconds;
-    occurredAtPrecisionMilliseconds = parsedOccurrence.precisionMilliseconds;
+    const occurrence = timestamps.parse(rawEvent.occurredAtText);
+    occurredAt = occurrence.milliseconds;
+    occurredAtPrecisionMilliseconds = occurrence.precisionMilliseconds;
     amountCents = parseAmountCents(rawEvent.amountText);
     direction = parseDirection(rawEvent.directionText);
     if (direction === "CREDIT" && rawEvent.amountText?.trimStart().startsWith("-")) {
       throw new LedgerNormalizationError("INVALID_AMOUNT", "账单金额为负数，收支方向却标为收入");
     }
   } catch (error) {
-    const type = error instanceof LedgerNormalizationError ? error.code : "INVALID_SHAPE";
-    const message = error instanceof Error ? error.message : "provider event normalization failed";
-    const conflict = insertNormalizationConflict(
-      connection,
-      rawEvent,
-      type,
-      rawEvent.externalEventId,
-      message,
-      now,
+    return isolate(
+      error instanceof LedgerNormalizationError ? error.code : "INVALID_SHAPE",
+      error instanceof Error ? error.message : "provider event normalization failed",
+      externalEventId,
     );
-    return { kind: "isolated", conflict, rawEventId: rawEvent.rawEventId };
   }
 
-  const merchantOrderNo = rawEvent.merchantOrderNo;
+  const { alipayOrderNo, merchantOrderNo, transMemo, otherAccount } = rawEvent;
   const semantics = semanticFingerprint({
-    externalEventId: rawEvent.externalEventId,
+    externalEventId,
     occurredAt,
     occurredAtPrecisionMilliseconds,
     amountCents,
     direction,
-    alipayOrderNo: rawEvent.alipayOrderNo,
+    alipayOrderNo,
     merchantOrderNo,
-    transMemo: rawEvent.transMemo,
-    otherAccount: rawEvent.otherAccount,
+    transMemo,
+    otherAccount,
   });
-  const existing = readLedgerEntryByExternalId(
-    connection,
-    rawEvent.providerAccountKey,
-    rawEvent.externalEventId,
-  );
-  const archived = existing
-    ? undefined
-    : findArchived(rawEvent.externalEventId);
-  if (archived) {
-    if (archived.semanticFingerprint === semantics) {
-      return {
-        kind: "archived_duplicate",
-        ledgerEntryId: archived.ledgerEntryId,
-        archiveId: archived.archiveId,
-        rawEventId: rawEvent.rawEventId,
-      };
+
+  const samePayment = (entry: LedgerEntry) =>
+    entry.amountCents === amountCents &&
+    entry.direction === direction &&
+    entry.occurredAt === occurredAt &&
+    entry.alipayOrderNo === alipayOrderNo &&
+    entry.merchantOrderNo === merchantOrderNo;
+
+  const mismatch = (
+    previous: LedgerEntry | NonNullable<ReturnType<typeof archivedLedgerMatch>>,
+    details: Record<string, unknown>,
+  ): LedgerConflict => {
+    const prior = "archiveId" in previous ? null : previous;
+    const parts: Array<string | number> = [
+      "DUPLICATE_EXTERNAL_ID", externalEventId, previous.semanticFingerprint, semantics,
+    ];
+    // Archived evidence carries only its original fingerprint. Live conflicts
+    // include both declared precisions, in the order used by the stored identity.
+    if (prior) {
+      details.existing_occurred_at_precision_milliseconds = prior.occurredAtPrecisionMilliseconds;
+      details.incoming_occurred_at_precision_milliseconds = occurredAtPrecisionMilliseconds;
+      parts.push(prior.occurredAtPrecisionMilliseconds, occurredAtPrecisionMilliseconds);
     }
-    const conflict = insertConflict(connection, {
-      providerAccountKey: rawEvent.providerAccountKey,
+    return insertConflict(connection, {
+      providerAccountKey,
       conflictType: "DUPLICATE_EXTERNAL_ID",
-      rawPageId: rawEvent.rawPageId,
-      rawEventId: rawEvent.rawEventId,
-      existingLedgerEntryId: null,
-      externalEventId: rawEvent.externalEventId,
-      existingSemanticFingerprint: archived.semanticFingerprint,
+      rawPageId,
+      rawEventId,
+      // The v54 foreign key permits only entries belonging to the incoming source.
+      existingLedgerEntryId: prior?.providerAccountKey === providerAccountKey ? prior.ledgerEntryId : null,
+      externalEventId,
+      existingSemanticFingerprint: previous.semanticFingerprint,
       incomingSemanticFingerprint: semantics,
-      details: {
-        reason: "已归档流水的内容与本次查询结果不一致",
-        archived_ledger_entry_id: archived.ledgerEntryId,
-        archive_id: archived.archiveId,
-      },
-      fingerprintParts: [
-        "DUPLICATE_EXTERNAL_ID",
-        rawEvent.externalEventId,
-        archived.semanticFingerprint,
-        semantics,
-      ],
+      details,
+      fingerprintParts: parts,
       now,
     });
-    return { kind: "conflict", conflict, rawEventId: rawEvent.rawEventId };
+  };
+
+  const existing = readLedgerEntryByExternalId(connection, providerAccountKey, externalEventId);
+  const archived = !existing && sources.archives
+    ? archivedLedgerMatch(connection, sources.archives, externalEventId)
+    : undefined;
+  if (archived) {
+    if (archived.semanticFingerprint === semantics) {
+      return { kind: "archived_duplicate", ledgerEntryId: archived.ledgerEntryId, archiveId: archived.archiveId, rawEventId };
+    }
+    const conflict = mismatch(archived, {
+      reason: "已归档流水的内容与本次查询结果不一致",
+      archived_ledger_entry_id: archived.ledgerEntryId,
+      archive_id: archived.archiveId,
+    });
+    return { kind: "conflict", conflict, rawEventId };
   }
-  const sibling = findSibling && (!existing || existing.semanticFingerprint === semantics)
-    ? findSibling(rawEvent.externalEventId, semantics, existing?.ledgerEntryId ?? null)
-    : null;
+
+  const currentId = existing?.ledgerEntryId ?? null;
+  const mismatchRow = sources.siblings && (!existing || existing.semanticFingerprint === semantics)
+    ? siblingMismatch(connection).get(
+        sources.siblings, externalEventId, semantics, currentId, currentId,
+      ) as LedgerEntryRow | undefined
+    : undefined;
   let recordedConflict: LedgerConflict | undefined;
-  if (sibling) {
-    // A change in masking or memo alone can be reviewed against the original
-    // without creating a second, permanently incompatible ledger entry.
-    const bothRecorded = existing !== null ||
-      sibling.amountCents !== amountCents || sibling.direction !== direction ||
-      sibling.occurredAt !== occurredAt || sibling.occurredAtPrecisionMilliseconds !== occurredAtPrecisionMilliseconds ||
-      sibling.alipayOrderNo !== rawEvent.alipayOrderNo || sibling.merchantOrderNo !== merchantOrderNo;
-    const conflict = insertConflict(connection, {
-      providerAccountKey: rawEvent.providerAccountKey,
-      conflictType: "DUPLICATE_EXTERNAL_ID",
-      rawPageId: rawEvent.rawPageId,
-      rawEventId: rawEvent.rawEventId,
-      // The v54 foreign key only allows entries owned by this raw event's source.
-      existingLedgerEntryId: null,
-      externalEventId: rawEvent.externalEventId,
-      existingSemanticFingerprint: sibling.semanticFingerprint,
-      incomingSemanticFingerprint: semantics,
-      details: {
-        reason: bothRecorded
-          ? "不同来源已记录同一流水号的两份冲突账目。请核对支付宝账单，两份记录均保留且不能再次认款。"
-          : "同一流水号在不同来源的对方账户或备注不一致。核对后可保留原流水。",
-        sibling_ledger_entry_id: sibling.ledgerEntryId,
-        both_recorded: bothRecorded,
-        existing_occurred_at_precision_milliseconds: sibling.occurredAtPrecisionMilliseconds,
-        incoming_occurred_at_precision_milliseconds: occurredAtPrecisionMilliseconds,
-      },
-      fingerprintParts: [
-        "DUPLICATE_EXTERNAL_ID", rawEvent.externalEventId, sibling.semanticFingerprint, semantics,
-        sibling.occurredAtPrecisionMilliseconds, occurredAtPrecisionMilliseconds,
-      ],
-      now,
+  if (mismatchRow) {
+    const sibling = mapLedgerEntry(mismatchRow);
+    // A new copy differing only in masking or memo can be reviewed against the original.
+    const bothRecorded = existing !== null || !samePayment(sibling) ||
+      sibling.occurredAtPrecisionMilliseconds !== occurredAtPrecisionMilliseconds;
+    const conflict = mismatch(sibling, {
+      reason: bothRecorded
+        ? "不同来源已记录同一流水号的两份冲突账目。请核对支付宝账单，两份记录均保留且不能再次认款。"
+        : "同一流水号在不同来源的对方账户或备注不一致。核对后可保留原流水。",
+      sibling_ledger_entry_id: sibling.ledgerEntryId,
+      both_recorded: bothRecorded,
     });
     if (!bothRecorded || existing) {
       return conflict.status === "OPEN"
-        ? { kind: "conflict", conflict, rawEventId: rawEvent.rawEventId }
-        : { kind: "duplicate", entry: existing ?? sibling, rawEventId: rawEvent.rawEventId };
+        ? { kind: "conflict", conflict, rawEventId }
+        : { kind: "duplicate", entry: existing ?? sibling, rawEventId };
     }
     recordedConflict = conflict;
   }
+
   if (existing) {
-    const precisionOnlyDifference =
-      existing.occurredAt === occurredAt &&
-      existing.occurredAtPrecisionMilliseconds !== occurredAtPrecisionMilliseconds &&
-      existing.amountCents === amountCents &&
-      existing.direction === direction &&
-      existing.currency === "CNY" &&
-      existing.alipayOrderNo === rawEvent.alipayOrderNo &&
-      existing.merchantOrderNo === merchantOrderNo &&
-      existing.transMemo === rawEvent.transMemo &&
-      existing.otherAccount === rawEvent.otherAccount;
-    if (
-      existing.semanticFingerprint === semantics &&
-      existing.occurredAtPrecisionMilliseconds === occurredAtPrecisionMilliseconds
-    ) {
-      return { kind: "duplicate", entry: existing, rawEventId: rawEvent.rawEventId };
+    const samePrecision = existing.occurredAtPrecisionMilliseconds === occurredAtPrecisionMilliseconds;
+    if (existing.semanticFingerprint === semantics && samePrecision) {
+      return { kind: "duplicate", entry: existing, rawEventId };
     }
-    const conflict = insertConflict(connection, {
-      providerAccountKey: rawEvent.providerAccountKey,
-      conflictType: "DUPLICATE_EXTERNAL_ID",
-      rawPageId: rawEvent.rawPageId,
-      rawEventId: rawEvent.rawEventId,
-      existingLedgerEntryId: existing.ledgerEntryId,
-      externalEventId: rawEvent.externalEventId,
-      existingSemanticFingerprint: existing.semanticFingerprint,
-      incomingSemanticFingerprint: semantics,
-      details: {
-        reason: precisionOnlyDifference
-          ? "same external ID has a different declared timestamp precision"
-          : "same external ID has a different normalized semantic fingerprint",
-        existing_occurred_at_precision_milliseconds: existing.occurredAtPrecisionMilliseconds,
-        incoming_occurred_at_precision_milliseconds: occurredAtPrecisionMilliseconds,
-      },
-      fingerprintParts: [
-        "DUPLICATE_EXTERNAL_ID",
-        rawEvent.externalEventId,
-        existing.semanticFingerprint,
-        semantics,
-        existing.occurredAtPrecisionMilliseconds,
-        occurredAtPrecisionMilliseconds,
-      ],
-      now,
+    const precisionOnlyDifference = !samePrecision && samePayment(existing) && existing.currency === "CNY" &&
+      existing.transMemo === transMemo && existing.otherAccount === otherAccount;
+    const conflict = mismatch(existing, {
+      reason: precisionOnlyDifference
+        ? "same external ID has a different declared timestamp precision"
+        : "same external ID has a different normalized semantic fingerprint",
     });
-    return { kind: "conflict", conflict, rawEventId: rawEvent.rawEventId };
+    return { kind: "conflict", conflict, rawEventId };
   }
 
   const ledgerEntryId = randomUUID();
-  const inserted = connection
-    .prepare(
-      `INSERT INTO ledger_entries(
-         ledger_entry_id, provider_account_key, raw_event_id, external_event_id,
-         semantic_fingerprint, occurred_at, occurred_at_precision_ms, amount_cents, direction, currency,
-         alipay_order_no, merchant_order_no, trans_memo, other_account, state,
-         created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'CNY', ?, ?, ?, ?, 'UNALLOCATED', ?, ?)`,
-    )
-    .run(
-      ledgerEntryId,
-      rawEvent.providerAccountKey,
-      rawEvent.rawEventId,
-      rawEvent.externalEventId,
-      semantics,
-      occurredAt,
-      occurredAtPrecisionMilliseconds,
-      amountCents,
-      direction,
-      rawEvent.alipayOrderNo,
-      merchantOrderNo,
-      rawEvent.transMemo,
-      rawEvent.otherAccount,
-      now,
-      now,
-    );
+  const inserted = addLedgerEntry(connection).run(
+    ledgerEntryId,
+    providerAccountKey,
+    rawEventId,
+    externalEventId,
+    semantics,
+    occurredAt,
+    occurredAtPrecisionMilliseconds,
+    amountCents,
+    direction,
+    alipayOrderNo,
+    merchantOrderNo,
+    transMemo,
+    otherAccount,
+    now,
+    now,
+  );
   assertChangedOnce(inserted.changes, "ledger entry insert");
   const entry = requireLedgerEntry(connection, ledgerEntryId);
-  return { kind: "created", entry, rawEventId: rawEvent.rawEventId, ...(recordedConflict && { conflict: recordedConflict }) };
-}
-
-function insertNormalizationConflict(
-  connection: DatabaseSync,
-  rawEvent: RawEventRecord,
-  type: Exclude<LedgerConflictType, "RAW_PAGE_VARIANT" | "DUPLICATE_EXTERNAL_ID">,
-  externalEventId: string | null,
-  reason: string,
-  now: number,
-): LedgerConflict {
-  return insertConflict(connection, {
-    providerAccountKey: rawEvent.providerAccountKey,
-    conflictType: type,
-    rawPageId: rawEvent.rawPageId,
-    rawEventId: rawEvent.rawEventId,
-    existingLedgerEntryId: null,
-    externalEventId,
-    existingSemanticFingerprint: null,
-    incomingSemanticFingerprint: null,
-    details: { reason },
-    fingerprintParts: [type, rawEvent.payloadFingerprint, rawEvent.rawPageId, rawEvent.ordinal],
-    now,
-  });
+  return { kind: "created", entry, rawEventId, ...(recordedConflict && { conflict: recordedConflict }) };
 }
 
 interface InsertConflictInput {
@@ -1975,40 +1516,24 @@ interface InsertConflictInput {
 
 function insertConflict(connection: DatabaseSync, input: InsertConflictInput): LedgerConflict {
   const fingerprint = conflictFingerprint(input.fingerprintParts);
-  const existing = connection
-    .prepare(
-      `SELECT ${CONFLICT_COLUMNS}
-         FROM ledger_conflicts
-        WHERE provider_account_key = ? AND conflict_fingerprint = ?`,
-    )
-    .get(input.providerAccountKey, fingerprint) as ConflictRow | undefined;
+  const existing = conflictByFingerprint(connection).get(input.providerAccountKey, fingerprint) as ConflictRow | undefined;
   if (existing) return mapConflict(existing);
 
   const conflictId = randomUUID();
-  const inserted = connection
-    .prepare(
-      `INSERT INTO ledger_conflicts(
-         conflict_id, provider_account_key, conflict_type, raw_page_id,
-         raw_event_id, existing_ledger_entry_id, external_event_id,
-         existing_semantic_fingerprint, incoming_semantic_fingerprint,
-         details_json, status, resolution_json, created_at, resolved_at,
-         conflict_fingerprint
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', NULL, ?, NULL, ?)`,
-    )
-    .run(
-      conflictId,
-      input.providerAccountKey,
-      input.conflictType,
-      input.rawPageId,
-      input.rawEventId,
-      input.existingLedgerEntryId,
-      input.externalEventId,
-      input.existingSemanticFingerprint,
-      input.incomingSemanticFingerprint,
-      serializeDetails(input.details),
-      input.now,
-      fingerprint,
-    );
+  const inserted = addConflict(connection).run(
+    conflictId,
+    input.providerAccountKey,
+    input.conflictType,
+    input.rawPageId,
+    input.rawEventId,
+    input.existingLedgerEntryId,
+    input.externalEventId,
+    input.existingSemanticFingerprint,
+    input.incomingSemanticFingerprint,
+    serializeDetails(input.details),
+    input.now,
+    fingerprint,
+  );
   assertChangedOnce(inserted.changes, "ledger conflict insert");
   return requireConflict(connection, conflictId);
 }
@@ -2018,22 +1543,12 @@ function readLedgerEntryByExternalId(
   providerAccountKey: string,
   externalEventId: string,
 ): LedgerEntry | null {
-  const row = connection
-    .prepare(
-      `SELECT ${LEDGER_ENTRY_COLUMNS}
-         FROM ledger_entries
-        WHERE provider_account_key = ? AND external_event_id = ?`,
-    )
-    .get(providerAccountKey, externalEventId) as LedgerEntryRow | undefined;
+  const row = entryByExternalId(connection).get(providerAccountKey, externalEventId) as LedgerEntryRow | undefined;
   return row ? mapLedgerEntry(row) : null;
 }
 
 function requireLedgerEntry(connection: DatabaseSync, ledgerEntryId: string): LedgerEntry {
-  const row = connection
-    .prepare(`SELECT ${LEDGER_ENTRY_COLUMNS} FROM ledger_entries WHERE ledger_entry_id = ?`)
-    .get(ledgerEntryId) as LedgerEntryRow | undefined;
-  if (!row) throw new Error("normalized ledger entry cannot be read");
-  return mapLedgerEntry(row);
+  return readLedgerEntry(connection, ledgerEntryId) ?? invalidState("normalized ledger entry cannot be read");
 }
 
 function mapLedgerEntry(row: LedgerEntryRow): LedgerEntry {
@@ -2070,13 +1585,6 @@ function toTimestampPrecision(
     throw new Error(`${label} is invalid`);
   }
   return precision;
-}
-
-function readConflict(connection: DatabaseSync, conflictId: string): LedgerConflict | null {
-  const row = connection
-    .prepare(`SELECT ${CONFLICT_COLUMNS} FROM ledger_conflicts WHERE conflict_id = ?`)
-    .get(conflictId) as ConflictRow | undefined;
-  return row ? mapConflict(row) : null;
 }
 
 function requireConflict(connection: DatabaseSync, conflictId: string): LedgerConflict {
@@ -2149,7 +1657,7 @@ function readConflictIncomingEvent(
 ): LedgerConflictIncomingEvent | null {
   const row = connection
     .prepare(
-      `SELECT ${CONFLICT_INCOMING_EVENT_COLUMNS}
+      `SELECT ${RAW_EVENT_COLUMNS}
          FROM provider_raw_events
         WHERE raw_event_id = ?`,
     )
@@ -2176,19 +1684,10 @@ function mapConflictIncomingEvent(row: ConflictIncomingEventRow): LedgerConflict
   });
 }
 
-function readConflictOperation(
-  connection: DatabaseSync,
-  conflictOperationId: string,
-): LedgerConflictOperation | null {
-  const row = connection
-    .prepare(
-      `SELECT ${CONFLICT_OPERATION_COLUMNS}
-         FROM ledger_conflict_operations
-        WHERE conflict_operation_id = ?`,
-    )
-    .get(conflictOperationId) as ConflictOperationRow | undefined;
-  return row ? mapConflictOperation(row) : null;
-}
+const readConflictOperation = readByKey(
+  `SELECT ${CONFLICT_OPERATION_COLUMNS} FROM ledger_conflict_operations WHERE conflict_operation_id = ?`,
+  mapConflictOperation,
+);
 
 function mapConflictOperation(row: ConflictOperationRow): LedgerConflictOperation {
   parseJsonObject(row.request_json, "ledger conflict operation request");
@@ -2213,52 +1712,20 @@ function mapConflictOperation(row: ConflictOperationRow): LedgerConflictOperatio
   });
 }
 
-function insertConflictOperation(
-  connection: DatabaseSync,
-  input: {
-    readonly conflictOperationId: string;
-    readonly operationKey: string;
-    readonly request: LedgerConflictOperationRequest;
-    readonly now: number;
-  },
-): LedgerConflictOperation {
-  const requestJson = JSON.stringify(ledgerConflictOperationEvidence(input.request));
-  if (Buffer.byteLength(requestJson, "utf8") > 8192) {
-    throw new RangeError("ledger conflict operation request exceeds the persistence limit");
-  }
-  const inserted = connection
-    .prepare(
-      `INSERT INTO ledger_conflict_operations(
-         conflict_operation_id, operation_key, conflict_id, request_fingerprint,
-         request_json, action, actor_type, actor_id, reason, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-    .run(
-      input.conflictOperationId,
-      input.operationKey,
-      input.request.conflictId,
-      ledgerConflictOperationFingerprint(input.request),
-      requestJson,
-      input.request.action,
-      input.request.actorType,
-      input.request.actorId,
-      input.request.reason,
-      input.now,
-    );
-  assertChangedOnce(inserted.changes, "ledger conflict operation insert");
-  return readConflictOperation(connection, input.conflictOperationId) ??
-    invalidState("inserted ledger conflict operation cannot be read");
-}
+const addConflictOperation = statementFor(`
+  INSERT INTO ledger_conflict_operations(
+    conflict_operation_id, operation_key, conflict_id, request_fingerprint,
+    request_json, action, actor_type, actor_id, reason, created_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`);
 
 function assertConflictOperationReplay(
   existing: LedgerConflictOperation,
-  operationKey: string,
   request: LedgerConflictOperationRequest,
-  requestFingerprint: string,
 ): void {
   if (
-    existing.operationKey !== operationKey ||
-    existing.requestFingerprint !== requestFingerprint ||
+    existing.operationKey !== ledgerConflictOperationKey(existing.conflictOperationId, request) ||
+    existing.requestFingerprint !== ledgerConflictOperationFingerprint(request) ||
     existing.conflictId !== request.conflictId ||
     existing.action !== request.action ||
     existing.actorType !== request.actorType ||
@@ -2272,55 +1739,60 @@ function assertConflictOperationReplay(
   }
 }
 
-function assertAdministratorConflictAction(
-  conflict: LedgerConflict,
-  action: ResolveLedgerConflictInput["action"],
-): void {
-  const allowed =
-    (conflict.conflictType === "DUPLICATE_EXTERNAL_ID" && action === "KEEP_EXISTING" &&
-      !conflict.details.both_recorded) ||
-    (conflict.conflictType !== "RAW_PAGE_VARIANT" &&
-      conflict.conflictType !== "DUPLICATE_EXTERNAL_ID" &&
-      action === "ACKNOWLEDGE_ISOLATED");
-  if (!allowed) {
-    throw new LedgerConflictError(
-      "ledger_conflict_action_not_allowed",
-      "ledger conflict action is not allowed for this conflict type",
-    );
-  }
-}
-
-function appendConflictResolutionAudit(
+/** Both resolution paths run inside the caller's transaction. The insert
+ * trigger projects the operation onto the conflict before we audit it. */
+function applyConflictResolution(
   connection: DatabaseSync,
-  input: {
-    readonly operation: LedgerConflictOperation;
-    readonly conflict: LedgerConflict;
-    readonly requestId: string | undefined;
-    readonly remoteAddressHash: string | undefined;
-  },
-): void {
-  const action = input.operation.action === "CONFIRM_VARIANT"
+  current: LedgerConflict,
+  request: LedgerConflictOperationRequest,
+  now: number,
+  context: Pick<ResolveLedgerConflictInput, "conflictOperationId" | "requestId" | "remoteAddressHash">,
+): ResolveLedgerConflictResult {
+  const { conflictOperationId: operationId, requestId, remoteAddressHash } = context;
+  const { json, fingerprint } = encodeEvidence(ledgerConflictOperationEvidence(request));
+  if (Buffer.byteLength(json, "utf8") > 8192) {
+    throw new RangeError("ledger conflict operation request exceeds the persistence limit");
+  }
+  const inserted = addConflictOperation(connection).run(
+    operationId, ledgerConflictOperationKey(operationId, request), request.conflictId,
+    fingerprint, json, request.action, request.actorType, request.actorId, request.reason,
+    Math.max(now, current.createdAt),
+  );
+  assertChangedOnce(inserted.changes, "ledger conflict operation insert");
+  const operation = readConflictOperation(connection, operationId) ??
+    invalidState("inserted ledger conflict operation cannot be read");
+  const conflict = requireConflict(connection, current.conflictId);
+  const automatic = request.actorType === "SYSTEM";
+  const terminal = automatic ? conflict.status === "RESOLVED" : conflict.status !== "OPEN";
+  if (!terminal || conflict.resolutionOperationId !== operation.conflictOperationId) {
+    throw new Error(automatic
+      ? "confirmed page variant conflict was not resolved"
+      : "ledger conflict operation did not reach a terminal state");
+  }
+
+  const action = operation.action === "CONFIRM_VARIANT"
     ? "ledger.conflict_variant_confirmed"
-    : input.operation.action === "KEEP_EXISTING"
+    : operation.action === "KEEP_EXISTING"
       ? "ledger.conflict_existing_kept"
       : "ledger.conflict_isolation_acknowledged";
   appendAuditEvent(connection, {
-    occurredAt: input.operation.createdAt,
-    actorType: input.operation.actorType,
-    actorId: input.operation.actorId ?? undefined,
+    occurredAt: operation.createdAt,
+    actorType: operation.actorType,
+    actorId: operation.actorId ?? undefined,
     action,
     outcome: "SUCCESS",
     subjectType: "ledger_conflict",
-    subjectId: input.conflict.conflictId,
-    requestId: input.requestId,
-    remoteAddressHash: input.remoteAddressHash,
+    subjectId: conflict.conflictId,
+    requestId,
+    remoteAddressHash,
     details: {
-      conflict_operation_id: input.operation.conflictOperationId,
-      conflict_type: input.conflict.conflictType,
-      resolution_action: input.operation.action,
-      terminal_status: input.conflict.status,
+      conflict_operation_id: operation.conflictOperationId,
+      conflict_type: conflict.conflictType,
+      resolution_action: operation.action,
+      terminal_status: conflict.status,
     },
   });
+  return Object.freeze({ operation, conflict, replayed: false });
 }
 
 function confirmPageVariantConflict(
@@ -2381,35 +1853,20 @@ function confirmPageVariantConflict(
     actorId: null,
     reason: "consecutive signed response confirmed the retained page variant",
   });
-  const operation = insertConflictOperation(connection, {
-    conflictOperationId: randomUUID(),
-    operationKey: `system:confirm_variant:${conflict.conflictId}`,
-    request,
-    now: Math.max(now, conflict.createdAt),
-  });
-  const resolved = requireConflict(connection, conflict.conflictId);
-  if (resolved.status !== "RESOLVED" || resolved.resolutionOperationId !== operation.conflictOperationId) {
-    throw new Error("confirmed page variant conflict was not resolved");
-  }
-  appendConflictResolutionAudit(connection, {
-    operation,
-    conflict: resolved,
-    requestId: undefined,
-    remoteAddressHash: undefined,
-  });
+  applyConflictResolution(connection, conflict, request, now, { conflictOperationId: randomUUID() });
 }
 
 function summarizeConflicts(
   providerAccountKey: string | null,
   rows: readonly ConflictSummaryRow[],
 ): LedgerConflictSummary {
-  const counts = new Map<LedgerConflictType, Record<"OPEN" | "RESOLVED" | "IGNORED", number>>();
+  const counts = new Map<LedgerConflictType, Record<LedgerConflictStatus, number>>();
   for (const type of LEDGER_CONFLICT_TYPES) {
     counts.set(type, { OPEN: 0, RESOLVED: 0, IGNORED: 0 });
   }
   for (const row of rows) {
     const byStatus = counts.get(row.conflict_type);
-    if (!byStatus || !LEDGER_CONFLICT_STATUSES.has(row.status)) {
+    if (!byStatus || !LEDGER_CONFLICT_STATUSES.includes(row.status)) {
       throw new Error("ledger conflict summary row is invalid");
     }
     byStatus[row.status] = toSafeInteger(row.conflict_count, "ledger conflict summary count");
@@ -2481,26 +1938,10 @@ function prepareSegmentPage(input: RecordSegmentPageInput): PreparedSegmentPage 
   };
 }
 
-function validateDetailsWithinSegment(
-  details: readonly AccountLogDetail[],
-  segment: IngestSegment,
-): void {
-  const segmentStart = parseOccurredAt(segment.windowStart);
-  const segmentEnd = parseOccurredAt(segment.windowEnd);
-  for (const detail of details) {
-    if (detail.occurredAt === null) continue;
-    let occurredAt: number;
-    try {
-      occurredAt = parseOccurredAt(detail.occurredAt);
-    } catch {
-      // Malformed provider facts are retained and isolated during normalization.
-      continue;
-    }
-    if (occurredAt < segmentStart || occurredAt > segmentEnd) {
-      throw new RangeError("provider event is outside the ingest segment");
-    }
-  }
-}
+const lastSegmentTimes = statementFor(`
+  SELECT MAX(created_at) AS latest_created_at, MAX(completed_at) AS latest_completed_at
+    FROM ingest_segments WHERE ingest_run_id = ?
+`);
 
 function clampIngestWriteTime(
   connection: DatabaseSync,
@@ -2508,12 +1949,7 @@ function clampIngestWriteTime(
   cursor: LedgerCursor,
   requestedNow: number,
 ): number {
-  const row = connection.prepare(
-    `SELECT MAX(created_at) AS latest_created_at,
-            MAX(completed_at) AS latest_completed_at
-       FROM ingest_segments
-      WHERE ingest_run_id = ?`,
-  ).get(run.ingestRunId) as {
+  const row = lastSegmentTimes(connection).get(run.ingestRunId) as {
     latest_created_at: bigint | number | null;
     latest_completed_at: bigint | number | null;
   };
@@ -2526,13 +1962,17 @@ function clampIngestWriteTime(
   );
 }
 
+const addRawPage = statementFor(`
+  INSERT INTO provider_raw_pages (${RAW_PAGE_COLUMNS})
+  VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+`);
+
 function retainSegmentPage(
   connection: DatabaseSync,
   run: IngestRun,
   segment: IngestSegment,
   page: RecordSegmentPageInput["page"],
   prepared: PreparedSegmentPage,
-  observationKind: SegmentObservationKind,
 ): RetainedSegmentPage {
   const requestHash = requestFingerprint(
     run.providerAccountKey,
@@ -2542,13 +1982,11 @@ function retainSegmentPage(
     page.pageSize,
   );
   const latest = readLatestPageObservation(connection, run.providerAccountKey, requestHash);
-  const existingExact = readRawPageByFingerprints(
-    connection,
-    run.providerAccountKey,
-    requestHash,
-    prepared.responseHash,
-  );
-  if (existingExact !== null) {
+  const existingExact = latest?.page.responseFingerprint === prepared.responseHash
+    ? latest.page
+    : readRawPageByFingerprints(connection, run.providerAccountKey, requestHash, prepared.responseHash);
+  let retainedPage: RawPageRecord;
+  if (existingExact) {
     if (
       existingExact.windowStart !== segment.windowStart ||
       existingExact.windowEnd !== segment.windowEnd ||
@@ -2561,63 +1999,35 @@ function retainSegmentPage(
     ) {
       throw new Error("duplicate provider segment metadata does not match stored evidence");
     }
-  }
-
-  let retainedPage = existingExact;
-  if (retainedPage === null) {
+    retainedPage = existingExact;
+  } else {
     const rawPageId = randomUUID();
-    const inserted = connection
-      .prepare(
-        `INSERT INTO provider_raw_pages(
-           raw_page_id, ingest_run_id, provider_account_key, window_start,
-           window_end, page_no, page_size, total_size, has_more,
-           request_fingerprint, response_fingerprint, http_status,
-           trace_id, signature_verified, received_at
-         ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        rawPageId,
-        run.ingestRunId,
-        run.providerAccountKey,
-        segment.windowStart,
-        segment.windowEnd,
-        page.pageSize,
-        page.totalSize,
-        page.hasMore ? 1 : 0,
-        requestHash,
-        prepared.responseHash,
-        prepared.evidence.httpStatus,
-        prepared.evidence.traceId,
-        1,
-        prepared.now,
-      );
+    const inserted = addRawPage(connection).run(
+      rawPageId,
+      run.ingestRunId,
+      run.providerAccountKey,
+      segment.windowStart,
+      segment.windowEnd,
+      page.pageSize,
+      page.totalSize,
+      page.hasMore ? 1 : 0,
+      requestHash,
+      prepared.responseHash,
+      prepared.evidence.httpStatus,
+      prepared.evidence.traceId,
+      prepared.now,
+    );
     assertChangedOnce(inserted.changes, "provider raw segment page insert");
     retainedPage = requireRawPage(connection, rawPageId);
   }
 
-  if (latest === null) {
-    if (existingExact !== null) {
-      throw new Error("stored provider page has no ordered observation evidence");
-    }
-    const newlyObserved = insertPageObservation(
-      connection,
-      run.ingestRunId,
-      segment.ingestSegmentId,
-      retainedPage.rawPageId,
-      observationKind,
-      prepared,
-      "PROCESSED",
-    );
-    return {
-      observation: "inserted",
-      newlyObserved,
-      page: retainedPage,
-      shouldNormalize: observationKind === "ACCEPTED_LEAF",
-      previousVariantRawPageId: null,
-    };
-  }
-
-  if (latest.page.responseFingerprint !== prepared.responseHash) {
+  let retained: RetainedSegmentPage;
+  if (!latest) {
+    if (existingExact) throw new Error("stored provider page has no ordered observation evidence");
+    retained = { observation: "inserted", page: retainedPage, alreadyProcessed: false };
+  } else if (latest.page.responseFingerprint !== prepared.responseHash) {
+    // A historical match is still a change from the last signed response.
+    retained = { observation: "variant", page: retainedPage, previousVariantRawPageId: latest.page.rawPageId };
     insertConflict(connection, {
       providerAccountKey: run.providerAccountKey,
       conflictType: "RAW_PAGE_VARIANT",
@@ -2645,330 +2055,251 @@ function retainSegmentPage(
       }),
       now: prepared.now,
     });
-    const newlyObserved = insertPageObservation(
-      connection,
-      run.ingestRunId,
-      segment.ingestSegmentId,
-      retainedPage.rawPageId,
-      observationKind,
-      prepared,
-      "REJECTED_VARIANT",
-    );
-    return {
-      observation: "variant",
-      newlyObserved,
+  } else {
+    // The latest observation already proves the page exists. A rejected
+    // variant may also have been accepted earlier in the same history.
+    const processed = latest.disposition === "PROCESSED" ||
+      Boolean(processedPage(connection).get(retainedPage.rawPageId));
+    const expected = processed && !page.hasMore ? page.details.length : 0;
+    if (countPageEvents(connection, retainedPage.rawPageId) !== expected) {
+      throw new Error("duplicate provider segment raw event count is inconsistent");
+    }
+    retained = {
       page: retainedPage,
-      shouldNormalize: false,
-      previousVariantRawPageId: latest.page.rawPageId,
+      observation: latest.disposition === "REJECTED_VARIANT" ? "confirmed_variant" : "duplicate",
+      alreadyProcessed: processed,
     };
   }
 
-  if (existingExact === null) {
-    throw new Error("ordered provider observation references missing exact evidence");
-  }
-  const wasEverProcessed = hasProcessedPageObservation(connection, retainedPage.rawPageId);
-  const storedDetails = rawEventCountForPage(connection, retainedPage.rawPageId);
-  if (observationKind === "OVERSIZED_PROBE" && storedDetails !== 0) {
-    throw new Error("duplicate provider segment raw event count is inconsistent");
-  }
-  if (observationKind === "ACCEPTED_LEAF" &&
-      ((wasEverProcessed && storedDetails !== page.details.length) ||
-        (!wasEverProcessed && storedDetails !== 0))) {
-    throw new Error("duplicate provider segment raw event count is inconsistent");
-  }
-  const confirmedVariant = latest.disposition === "REJECTED_VARIANT";
-  const newlyObserved = insertPageObservation(
-    connection,
-    run.ingestRunId,
-    segment.ingestSegmentId,
-    retainedPage.rawPageId,
-    observationKind,
-    prepared,
-    "PROCESSED",
-  );
-  if (confirmedVariant && newlyObserved) {
+  insertPageObservation(connection, segment, retained, prepared);
+  if (retained.observation === "confirmed_variant" && latest) {
     confirmPageVariantConflict(connection, latest, retainedPage, prepared.now);
   }
-  return {
-    observation: confirmedVariant ? "confirmed_variant" : "duplicate",
-    newlyObserved,
-    page: retainedPage,
-    shouldNormalize: confirmedVariant && !wasEverProcessed && observationKind === "ACCEPTED_LEAF",
-    previousVariantRawPageId: null,
-  };
+  return retained;
 }
+
+const addObservation = statementFor(`
+  INSERT INTO ingest_run_page_observations(
+    ingest_run_id, ingest_segment_id, raw_page_id, observation_attempt, observation_kind,
+    http_status, headers_json, trace_id, signature_verified, observed_at,
+    disposition, observation_sequence, transition_enforced
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+`);
 
 function insertPageObservation(
   connection: DatabaseSync,
-  ingestRunId: string,
-  ingestSegmentId: string,
-  rawPageId: string,
-  observationKind: SegmentObservationKind,
+  segment: IngestSegment,
+  retained: RetainedSegmentPage,
   prepared: PreparedSegmentPage,
-  disposition: PageObservationDisposition,
-): boolean {
-  const sequence = nextPageObservationSequence(connection);
-  const attempt = nextPageObservationAttempt(connection, ingestSegmentId, rawPageId);
-  const inserted = connection
-    .prepare(
-      `INSERT INTO ingest_run_page_observations(
-         ingest_run_id, ingest_segment_id, raw_page_id, observation_attempt, observation_kind,
-         http_status, headers_json, trace_id, signature_verified, observed_at,
-         disposition, observation_sequence, transition_enforced
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)`,
-    )
-    .run(
-      ingestRunId,
-      ingestSegmentId,
-      rawPageId,
-      attempt,
-      observationKind,
-      prepared.evidence.httpStatus,
-      prepared.headersJson,
-      prepared.evidence.traceId,
-      prepared.evidence.signatureVerified ? 1 : 0,
-      prepared.now,
-      disposition,
-      sequence,
-    );
+): void {
+  const { ingestRunId, ingestSegmentId } = segment;
+  const { rawPageId, hasMore } = retained.page;
+  const observationKind: SegmentObservationKind = hasMore ? "OVERSIZED_PROBE" : "ACCEPTED_LEAF";
+  const counters = observationCounters(connection).get(ingestSegmentId, rawPageId) as {
+    sequence: bigint | number;
+    attempt: bigint | number;
+  };
+  const sequence = nextObservationNumber(counters.sequence, "sequence");
+  const attempt = nextObservationNumber(counters.attempt, "attempt");
+  const inserted = addObservation(connection).run(
+    ingestRunId,
+    ingestSegmentId,
+    rawPageId,
+    attempt,
+    observationKind,
+    prepared.evidence.httpStatus,
+    prepared.headersJson,
+    prepared.evidence.traceId,
+    prepared.evidence.signatureVerified ? 1 : 0,
+    prepared.now,
+    retained.observation === "variant" ? "REJECTED_VARIANT" : "PROCESSED",
+    sequence,
+  );
   assertChangedOnce(inserted.changes, "ingest page observation insert");
-  return true;
 }
 
-function nextPageObservationAttempt(
-  connection: DatabaseSync,
-  ingestSegmentId: string,
-  rawPageId: string,
-): number {
-  const row = connection.prepare(
-    `SELECT COALESCE(MAX(observation_attempt), 0) AS latest_attempt
-       FROM ingest_run_page_observations
-      WHERE ingest_segment_id = ? AND raw_page_id = ?`,
-  ).get(ingestSegmentId, rawPageId) as { latest_attempt: bigint | number };
-  const latest = toSafeInteger(row.latest_attempt, "latest provider page observation attempt");
-  if (latest >= Number.MAX_SAFE_INTEGER) {
-    throw new Error("provider page observation attempt is exhausted");
-  }
+const observationCounters = statementFor(`
+  SELECT (SELECT coalesce(max(observation_sequence), 0)
+            FROM ingest_run_page_observations) AS sequence,
+         (SELECT coalesce(max(observation_attempt), 0)
+            FROM ingest_run_page_observations
+           WHERE ingest_segment_id=? AND raw_page_id=?) AS attempt
+`);
+
+function nextObservationNumber(value: number | bigint, field: "attempt" | "sequence"): number {
+  const latest = toSafeInteger(value, `latest provider page observation ${field}`);
+  if (latest >= Number.MAX_SAFE_INTEGER) throw new Error(`provider page observation ${field} is exhausted`);
   return latest + 1;
 }
 
-function nextPageObservationSequence(connection: DatabaseSync): number {
-  const row = connection
-    .prepare(
-      `SELECT COALESCE(MAX(observation_sequence), 0) AS latest_sequence
-         FROM ingest_run_page_observations`,
-    )
-    .get() as { latest_sequence: bigint | number };
-  const latest = toSafeInteger(row.latest_sequence, "latest provider page observation sequence");
-  if (latest >= Number.MAX_SAFE_INTEGER) {
-    throw new Error("provider page observation sequence is exhausted");
-  }
-  return latest + 1;
-}
+const addSegment = statementFor(`
+  INSERT INTO ingest_segments(
+    ingest_segment_id, ingest_run_id, parent_segment_id, window_start, window_end, depth, state, created_at
+  ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?)
+`);
+const splitPendingSegment = statementFor(`
+  UPDATE ingest_segments SET state = 'SPLIT', split_at = ?, completed_at = ?
+   WHERE ingest_segment_id = ? AND state = 'PENDING'
+`);
+const finishPendingSegment = statementFor(`
+  UPDATE ingest_segments SET state = 'COMPLETE', accepted_raw_page_id = ?, completed_at = ?
+   WHERE ingest_segment_id = ? AND state = 'PENDING'
+`);
 
-function insertChildSegment(
+function insertSegment(
   connection: DatabaseSync,
-  parent: IngestSegment,
-  windowStart: string,
-  windowEnd: string,
+  ingestRunId: string,
+  window: LedgerWindow,
   now: number,
-): IngestSegment {
-  const ingestSegmentId = randomUUID();
-  const inserted = connection
-    .prepare(
-      `INSERT INTO ingest_segments(
-         ingest_segment_id, ingest_run_id, parent_segment_id,
-         window_start, window_end, depth, state, created_at
-       ) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?)`,
-    )
-    .run(
-      ingestSegmentId,
-      parent.ingestRunId,
-      parent.ingestSegmentId,
-      windowStart,
-      windowEnd,
-      parent.depth + 1,
-      now,
-    );
-  assertChangedOnce(inserted.changes, "ingest child segment insert");
-  return requireSegment(connection, ingestSegmentId);
+  parent?: IngestSegment,
+): string {
+  const id = randomUUID();
+  const inserted = addSegment(connection).run(
+    id,
+    ingestRunId,
+    parent?.ingestSegmentId ?? null,
+    window.start,
+    window.end,
+    parent ? parent.depth + 1 : 0,
+    now,
+  );
+  assertChangedOnce(inserted.changes, parent ? "ingest child segment insert" : "ingest root segment insert");
+  return id;
 }
+
+const pendingSegment = statementFor(`
+  SELECT 1 FROM ingest_segments WHERE ingest_run_id = ? AND state = 'PENDING' LIMIT 1
+`);
 
 function hasPendingSegments(connection: DatabaseSync, ingestRunId: string): boolean {
-  const row = connection
-    .prepare(
-      `SELECT EXISTS(
-         SELECT 1 FROM ingest_segments
-          WHERE ingest_run_id = ? AND state = 'PENDING'
-       ) AS pending`,
-    )
-    .get(ingestRunId) as { pending: bigint | number };
-  return Number(row.pending) === 1;
+  return pendingSegment(connection).get(ingestRunId) !== undefined;
 }
 
-function failPaginationVariant(
+function yieldCursor(
+  connection: DatabaseSync,
+  cursor: LedgerCursor,
+  now: number,
+  reason: "batch" | "retry" | "variant",
+): void {
+  const variant = reason === "variant";
+  const updated = connection.prepare(
+    `UPDATE ledger_cursors SET updated_at = ?, version = version + 1
+      WHERE provider_account_key = ? AND scan_lane = ? AND version = ?${variant ? " AND complete = 0" : ""}`,
+  ).run(Math.max(now, cursor.updatedAt), cursor.providerAccountKey, cursor.scanLane, cursor.version);
+  const labels = {
+    batch: "ledger cursor batch yield",
+    retry: "ledger cursor yield after retryable ingest error",
+    variant: "ledger cursor yield after pagination variant",
+  };
+  assertChangedOnce(updated.changes, labels[reason]);
+}
+
+function failRun(
+  connection: DatabaseSync,
+  run: IngestRun,
+  now: number,
+  errorCode: string,
+  label: string,
+): void {
+  const failed = connection.prepare(
+    `UPDATE ingest_runs SET status = 'FAILED', completed_at = ?, failure_code = ?
+      WHERE ingest_run_id = ? AND status = 'RUNNING'`,
+  ).run(now, errorCode, run.ingestRunId);
+  assertChangedOnce(failed.changes, label);
+}
+
+function failPagination(
   connection: DatabaseSync,
   run: IngestRun,
   segment: IngestSegment,
   retained: RetainedSegmentPage,
   now: number,
-  retryIntervalMilliseconds: number,
+  intervalMilliseconds: number,
 ): void {
-  if (retained.observation !== "variant" || retained.previousVariantRawPageId === null) {
+  const { page } = retained;
+  const variant = retained.observation === "variant";
+  if (variant && retained.previousVariantRawPageId === null) {
     throw new Error("pagination variant failure requires conflicting page evidence");
   }
-  const errorInserted = connection
-    .prepare(
-      `INSERT INTO ingest_errors(
-         ingest_error_id, ingest_run_id, provider_account_key, page_no,
-         error_kind, error_code, retryable, details_json, occurred_at
-       ) VALUES (?, ?, ?, 1, 'pagination', 'pagination_variant', 1, ?, ?)`,
-    )
-    .run(
-      randomUUID(),
-      run.ingestRunId,
-      run.providerAccountKey,
-      serializeDetails({
-        ingest_segment_id: segment.ingestSegmentId,
-        window_start: segment.windowStart,
-        window_end: segment.windowEnd,
-        request_fingerprint: retained.page.requestFingerprint,
-        existing_raw_page_id: retained.previousVariantRawPageId,
-        incoming_raw_page_id: retained.page.rawPageId,
-        incoming_response_fingerprint: retained.page.responseFingerprint,
-      }),
-      now,
-    );
-  assertChangedOnce(errorInserted.changes, "pagination variant error insert");
-  recordIngestScheduleFailure(connection, {
-    providerAccountKey: run.providerAccountKey,
-    errorCode: "pagination_variant",
-    retryable: true,
-    intervalMilliseconds: Math.min(
-      retryIntervalMilliseconds,
-      PAGINATION_VARIANT_RETRY_MAXIMUM_MILLISECONDS,
-    ),
-    retryAfterSeconds: null,
-    now,
-  });
-  const cursor = requireCursor(connection, run.providerAccountKey, scanLaneForKind(run.scanKind));
-  const yielded = connection
-    .prepare(
-      `UPDATE ledger_cursors
-          SET updated_at = ?, version = version + 1
-        WHERE provider_account_key = ? AND scan_lane = ? AND version = ? AND complete = 0`,
-    )
-    .run(
-      Math.max(now, cursor.updatedAt),
-      cursor.providerAccountKey,
-      cursor.scanLane,
-      cursor.version,
-    );
-  assertChangedOnce(yielded.changes, "ledger cursor yield after pagination variant");
+  const errorCode = variant ? "pagination_variant" : "pagination_density_exceeded";
+  const details = variant ? {
+    ingest_segment_id: segment.ingestSegmentId,
+    window_start: segment.windowStart,
+    window_end: segment.windowEnd,
+    request_fingerprint: page.requestFingerprint,
+    existing_raw_page_id: retained.previousVariantRawPageId,
+    incoming_raw_page_id: page.rawPageId,
+    incoming_response_fingerprint: page.responseFingerprint,
+  } : {
+    ingest_segment_id: segment.ingestSegmentId,
+    raw_page_id: page.rawPageId,
+    window_start: segment.windowStart,
+    window_end: segment.windowEnd,
+    total_size: page.totalSize,
+    page_size: page.pageSize,
+  };
+  writeIngestError(connection, run, now, {
+    errorKind: "pagination",
+    errorCode,
+    pageNo: 1,
+    retryable: variant,
+    detailsJson: serializeDetails(details),
+    intervalMilliseconds: variant
+      ? Math.min(intervalMilliseconds, PAGINATION_VARIANT_RETRY_MAXIMUM_MILLISECONDS)
+      : intervalMilliseconds,
+  }, variant ? "pagination variant" : "pagination density");
+
+  // A changed page needs another signed observation. An unsplittable window
+  // ends this run without advancing or rewinding the root cursor.
+  if (variant) {
+    const cursor = requireCursor(connection, run.providerAccountKey, scanLaneForKind(run.scanKind));
+    yieldCursor(connection, cursor, now, "variant");
+  } else {
+    failRun(connection, run, now, errorCode, "pagination density run failure");
+  }
 }
 
-function failDensityExceeded(
-  connection: DatabaseSync,
-  run: IngestRun,
-  segment: IngestSegment,
-  page: RawPageRecord,
-  now: number,
-  retryIntervalMilliseconds: number,
-): void {
-  const errorInserted = connection
-    .prepare(
-      `INSERT INTO ingest_errors(
-         ingest_error_id, ingest_run_id, provider_account_key, page_no,
-         error_kind, error_code, retryable, details_json, occurred_at
-       ) VALUES (?, ?, ?, 1, 'pagination', 'pagination_density_exceeded', 0, ?, ?)`,
-    )
-    .run(
-      randomUUID(),
-      run.ingestRunId,
-      run.providerAccountKey,
-      serializeDetails({
-        ingest_segment_id: segment.ingestSegmentId,
-        raw_page_id: page.rawPageId,
-        window_start: segment.windowStart,
-        window_end: segment.windowEnd,
-        total_size: page.totalSize,
-        page_size: page.pageSize,
-      }),
-      now,
-    );
-  assertChangedOnce(errorInserted.changes, "pagination density error insert");
-  recordIngestScheduleFailure(connection, {
-    providerAccountKey: run.providerAccountKey,
-    errorCode: "pagination_density_exceeded",
-    retryable: false,
-    intervalMilliseconds: retryIntervalMilliseconds,
-    retryAfterSeconds: null,
-    now,
-  });
-  const failed = connection
-    .prepare(
-      `UPDATE ingest_runs
-          SET status = 'FAILED', completed_at = ?, failure_code = 'pagination_density_exceeded'
-        WHERE ingest_run_id = ? AND status = 'RUNNING'`,
-    )
-    .run(now, run.ingestRunId);
-  assertChangedOnce(failed.changes, "pagination density run failure");
-}
+const progress = statementFor(`
+  UPDATE ingest_runs
+     SET pages_received = pages_received + 1, details_received = details_received + ?
+   WHERE ingest_run_id = ? AND status = 'RUNNING'
+`);
 
 function updateRunProgress(
   connection: DatabaseSync,
   ingestRunId: string,
   detailCount: number,
 ): void {
-  const runUpdate = connection
-    .prepare(
-      `UPDATE ingest_runs
-          SET pages_received = pages_received + 1,
-              details_received = details_received + ?
-        WHERE ingest_run_id = ? AND status = 'RUNNING'`,
-    )
-    .run(detailCount, ingestRunId);
+  const runUpdate = progress(connection).run(detailCount, ingestRunId);
   assertChangedOnce(runUpdate.changes, "ingest run progress update");
 }
 
-function latestOccurredAtForRun(connection: DatabaseSync, ingestRunId: string): number | null {
-  const row = connection
-    .prepare(
-      `SELECT MAX(entry.occurred_at) AS occurred_at
-         FROM ingest_run_page_observations AS observation
-         JOIN provider_raw_events AS raw ON raw.raw_page_id = observation.raw_page_id
-         JOIN ledger_entries AS entry ON entry.raw_event_id = raw.raw_event_id
-        WHERE observation.ingest_run_id = ?
-          AND observation.observation_kind = 'ACCEPTED_LEAF'
-          AND observation.disposition = 'PROCESSED'`,
-    )
-    .get(ingestRunId) as { occurred_at: bigint | number | null };
-  return toNullableInteger(row.occurred_at, "ledger run latest event");
-}
+const lastRunEvent = statementFor(`
+  SELECT MAX(entry.occurred_at) AS occurred_at
+    FROM ingest_run_page_observations AS observation
+    JOIN provider_raw_events AS raw ON raw.raw_page_id = observation.raw_page_id
+    JOIN ledger_entries AS entry ON entry.raw_event_id = raw.raw_event_id
+   WHERE observation.ingest_run_id = ?
+     AND observation.observation_kind = 'ACCEPTED_LEAF'
+     AND observation.disposition = 'PROCESSED'
+`);
 
-function rawEventCountForPage(connection: DatabaseSync, rawPageId: string): number {
-  const row = connection
-    .prepare("SELECT COUNT(*) AS count FROM provider_raw_events WHERE raw_page_id = ?")
-    .get(rawPageId) as { count: bigint | number };
+const completeWindow = statementFor(`
+  UPDATE ledger_cursors
+     SET next_page_no = NULL, expected_total_size = NULL, complete = 1,
+         last_event_occurred_at = ?, last_completed_at = ?, updated_at = ?,
+         version = version + 1
+   WHERE provider_account_key = ? AND scan_lane = ? AND version = ? AND complete = 0
+`);
+
+const rawEventCount = statementFor("SELECT COUNT(*) AS count FROM provider_raw_events WHERE raw_page_id = ?");
+const processedPage = statementFor(`
+  SELECT 1 FROM ingest_run_page_observations WHERE raw_page_id = ? AND disposition = 'PROCESSED' LIMIT 1
+`);
+
+function countPageEvents(connection: DatabaseSync, rawPageId: string) {
+  const row = rawEventCount(connection).get(rawPageId) as { count: bigint | number };
   return toSafeInteger(row.count, "provider raw event count");
-}
-
-function hasProcessedPageObservation(connection: DatabaseSync, rawPageId: string): boolean {
-  const row = connection
-    .prepare(
-      `SELECT COUNT(*) AS observation_count,
-              COALESCE(MAX(disposition = 'PROCESSED'), 0) AS was_processed
-         FROM ingest_run_page_observations
-        WHERE raw_page_id = ?`,
-    )
-    .get(rawPageId) as {
-      observation_count: bigint | number;
-      was_processed: bigint | number;
-    };
-  if (toSafeInteger(row.observation_count, "provider page observation count") < 1) {
-    throw new Error("stored provider page has no observation evidence");
-  }
-  return toSafeInteger(row.was_processed, "provider page processed state") === 1;
 }
 
 function completeSegmentRun(
@@ -2980,54 +2311,45 @@ function completeSegmentRun(
   if (cursor.complete || cursor.nextPageNo !== 1) {
     throw new Error("ledger cursor cannot complete this segment run");
   }
-  const latestOccurredAt = latestOccurredAtForRun(connection, run.ingestRunId);
-  const lastEvent =
-    latestOccurredAt === null
-      ? cursor.lastEventOccurredAt
-      : Math.max(cursor.lastEventOccurredAt ?? 0, latestOccurredAt);
-  const updated = connection
-    .prepare(
-      `UPDATE ledger_cursors
-          SET next_page_no = NULL, expected_total_size = NULL, complete = 1,
-              last_event_occurred_at = ?, last_completed_at = ?, updated_at = ?,
-              version = version + 1
-        WHERE provider_account_key = ? AND scan_lane = ? AND version = ? AND complete = 0`,
-    )
-    .run(
-      lastEvent,
-      now,
-      now,
-      cursor.providerAccountKey,
-      cursor.scanLane,
-      cursor.version,
-    );
+  const row = lastRunEvent(connection).get(run.ingestRunId) as { occurred_at: bigint | number | null };
+  const latest = toNullableInteger(row.occurred_at, "ledger run latest event");
+  const lastEvent = latest === null ? cursor.lastEventOccurredAt : Math.max(cursor.lastEventOccurredAt ?? 0, latest);
+  const updated = completeWindow(connection).run(
+    lastEvent,
+    now,
+    now,
+    cursor.providerAccountKey,
+    cursor.scanLane,
+    cursor.version,
+  );
   assertChangedOnce(updated.changes, "ledger cursor root completion");
-  const completed = connection
-    .prepare(
-      `UPDATE ingest_runs
-          SET status = 'COMPLETED', completed_at = ?
-        WHERE ingest_run_id = ? AND status = 'RUNNING'`,
-    )
-    .run(now, run.ingestRunId);
-  assertChangedOnce(completed.changes, "ingest segment run completion");
-  // The compensation due state is part of the same write transaction as the
-  // cursor and run transition. A crash cannot publish a completed run while
-  // losing (or advancing) its durable sweep watermark.
-  advanceCompensationState(connection, run.providerAccountKey, run.scanKind, now);
+  finishRun(connection, run, now, "COMPLETED", "ingest segment run completion");
 }
 
-function readCompensationState(
+const completeRun = statementFor(`
+  UPDATE ingest_runs SET status = ?, completed_at = ?
+   WHERE ingest_run_id = ? AND status = 'RUNNING'
+`);
+
+function finishRun(
   connection: DatabaseSync,
-  providerAccountKey: string,
-): LedgerCompensationState | null {
-  const row = connection.prepare(
-    `SELECT provider_account_key, next_10m_at, next_1h_at,
-            next_1d_at, updated_at
-       FROM ledger_compensation_state
-      WHERE provider_account_key = ?`,
-  ).get(providerAccountKey) as CompensationStateRow | undefined;
-  return row ? mapCompensationState(row) : null;
+  run: IngestRun,
+  now: number,
+  status: "COMPLETED" | "PARTIAL",
+  label: string,
+): void {
+  const completed = completeRun(connection).run(status, now, run.ingestRunId);
+  assertChangedOnce(completed.changes, label);
+  // Advance sweep deadlines in the same transaction as the cursor and run.
+  if (status === "COMPLETED") {
+    advanceCompensationState(connection, run.providerAccountKey, run.scanKind, now);
+  }
 }
+
+const readCompensationState = readByKey(`
+  SELECT provider_account_key, next_10m_at, next_1h_at, next_1d_at, updated_at
+    FROM ledger_compensation_state WHERE provider_account_key = ?
+`, mapCompensationState);
 
 function mapCompensationState(row: CompensationStateRow): LedgerCompensationState {
   return {
@@ -3039,17 +2361,13 @@ function mapCompensationState(row: CompensationStateRow): LedgerCompensationStat
   };
 }
 
-function readIngestScheduleState(
-  connection: DatabaseSync,
-  providerAccountKey: string,
-): LedgerIngestScheduleState | null {
-  const row = connection.prepare(
-    `SELECT provider_account_key, consecutive_failures, cooldown_until,
-            last_error_code, retryable, updated_at
-       FROM ledger_ingest_schedule_state
-      WHERE provider_account_key = ?`,
-  ).get(providerAccountKey) as IngestScheduleStateRow | undefined;
-  if (!row) return null;
+const readIngestScheduleState = readByKey(`
+  SELECT provider_account_key, consecutive_failures, cooldown_until,
+         last_error_code, retryable, updated_at
+    FROM ledger_ingest_schedule_state WHERE provider_account_key = ?
+`, mapIngestScheduleState);
+
+function mapIngestScheduleState(row: IngestScheduleStateRow): LedgerIngestScheduleState {
   return {
     providerAccountKey: row.provider_account_key,
     consecutiveFailures: toSafeInteger(row.consecutive_failures, "ledger ingest consecutive failures"),
@@ -3060,69 +2378,103 @@ function readIngestScheduleState(
   };
 }
 
+const clearCooldown = statementFor("DELETE FROM ledger_ingest_schedule_state WHERE provider_account_key = ?");
+
 function clearIngestScheduleState(connection: DatabaseSync, providerAccountKey: string): void {
-  connection.prepare(
-    "DELETE FROM ledger_ingest_schedule_state WHERE provider_account_key = ?",
-  ).run(providerAccountKey);
+  clearCooldown(connection).run(providerAccountKey);
 }
 
-function recordIngestScheduleFailure(
+const insertIngestError = statementFor(`
+  INSERT INTO ingest_errors(
+    ingest_error_id, ingest_run_id, provider_account_key, page_no,
+    error_kind, error_code, retryable, http_status,
+    response_fingerprint, trace_id, signature_verified,
+    details_json, occurred_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`);
+
+const setIngestCooldown = statementFor(`
+  INSERT INTO ledger_ingest_schedule_state(
+    provider_account_key, consecutive_failures, cooldown_until,
+    last_error_code, retryable, updated_at
+  ) VALUES (?, ?, ?, ?, ?, ?)
+  ON CONFLICT(provider_account_key) DO UPDATE SET
+    consecutive_failures = excluded.consecutive_failures,
+    cooldown_until = excluded.cooldown_until,
+    last_error_code = excluded.last_error_code,
+    retryable = excluded.retryable,
+    updated_at = excluded.updated_at
+`);
+
+function writeIngestError(
   connection: DatabaseSync,
-  input: {
-    readonly providerAccountKey: string;
+  run: IngestRun,
+  occurredAt: number,
+  error: {
+    readonly pageNo: number | null;
+    readonly errorKind: string;
     readonly errorCode: string;
     readonly retryable: boolean;
-    readonly intervalMilliseconds: number;
-    readonly retryAfterSeconds: number | null;
-    readonly now: number;
+    readonly detailsJson: string;
+    readonly evidence?: PreparedErrorEvidence | null;
+    readonly intervalMilliseconds: number | null;
+    readonly retryAfterSeconds?: number | null;
   },
-): LedgerIngestScheduleState {
-  const existing = readIngestScheduleState(connection, input.providerAccountKey);
-  const now = Math.max(input.now, existing?.updatedAt ?? 0);
-  const consecutiveFailures = Math.min(
-    Number.MAX_SAFE_INTEGER,
-    (existing?.consecutiveFailures ?? 0) + 1,
+  label: string,
+): void {
+  const { providerAccountKey } = run;
+  const { evidence, errorCode, intervalMilliseconds, retryable } = error;
+  const inserted = insertIngestError(connection).run(
+    randomUUID(),
+    run.ingestRunId,
+    providerAccountKey,
+    error.pageNo,
+    error.errorKind,
+    errorCode,
+    retryable ? 1 : 0,
+    evidence?.httpStatus ?? null,
+    evidence?.responseFingerprint ?? null,
+    evidence?.traceId ?? null,
+    !evidence || evidence.signatureVerified === null ? null : evidence.signatureVerified ? 1 : 0,
+    error.detailsJson,
+    occurredAt,
   );
-  const baseDelay = input.retryable
-    ? input.intervalMilliseconds
+  assertChangedOnce(inserted.changes, `${label} error insert`);
+  if (intervalMilliseconds === null) return;
+
+  const existing = readIngestScheduleState(connection, providerAccountKey);
+  const now = Math.max(occurredAt, existing?.updatedAt ?? 0);
+  const failures = Math.min(Number.MAX_SAFE_INTEGER, (existing?.consecutiveFailures ?? 0) + 1);
+  const backoff = retryable
+    ? intervalMilliseconds * 2 ** Math.min(30, failures - 1)
     : NON_RETRYABLE_COOLDOWN_MILLISECONDS;
-  const exponentialDelay = input.retryable
-    ? Math.min(
-        MAXIMUM_RETRY_DELAY_MILLISECONDS,
-        baseDelay * 2 ** Math.min(30, consecutiveFailures - 1),
-      )
-    : baseDelay;
-  const retryAfterDelay = input.retryAfterSeconds === null
-    ? 0
-    : input.retryAfterSeconds * 1_000;
   const delay = Math.min(
     MAXIMUM_RETRY_DELAY_MILLISECONDS,
-    Math.max(baseDelay, exponentialDelay, retryAfterDelay),
+    Math.max(backoff, (error.retryAfterSeconds ?? 0) * 1_000),
   );
-  const cooldownUntil = Math.min(Number.MAX_SAFE_INTEGER, now + delay);
-  connection.prepare(
-    `INSERT INTO ledger_ingest_schedule_state(
-       provider_account_key, consecutive_failures, cooldown_until,
-       last_error_code, retryable, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?)
-     ON CONFLICT(provider_account_key) DO UPDATE SET
-       consecutive_failures = excluded.consecutive_failures,
-       cooldown_until = excluded.cooldown_until,
-       last_error_code = excluded.last_error_code,
-       retryable = excluded.retryable,
-       updated_at = excluded.updated_at`,
-  ).run(
-    input.providerAccountKey,
-    consecutiveFailures,
-    cooldownUntil,
-    input.errorCode,
-    input.retryable ? 1 : 0,
+  const result = setIngestCooldown(connection).run(
+    providerAccountKey,
+    failures,
+    Math.min(Number.MAX_SAFE_INTEGER, now + delay),
+    errorCode,
+    retryable ? 1 : 0,
     now,
   );
-  const state = readIngestScheduleState(connection, input.providerAccountKey);
-  if (!state) throw new Error("ledger ingest schedule state was not persisted");
-  return state;
+  const state = readIngestScheduleState(connection, providerAccountKey);
+  if (Number(result.changes) !== 1 || !state) {
+    throw new Error("ledger ingest schedule state was not persisted");
+  }
 }
+
+const createCompensation = statementFor(`
+  INSERT INTO ledger_compensation_state(provider_account_key, next_10m_at, next_1h_at, next_1d_at, updated_at)
+  VALUES ($providerAccountKey, $next10mAt, $next1hAt, $next1dAt, $updatedAt)
+`);
+const updateCompensation = statementFor(`
+  UPDATE ledger_compensation_state
+     SET next_10m_at = $next10mAt, next_1h_at = $next1hAt, next_1d_at = $next1dAt, updated_at = $updatedAt
+   WHERE provider_account_key = $providerAccountKey
+`);
 
 function advanceCompensationState(
   connection: DatabaseSync,
@@ -3131,61 +2483,27 @@ function advanceCompensationState(
   now: number,
 ): void {
   const existing = readCompensationState(connection, providerAccountKey);
-  if (existing === null) {
-    const inserted = connection.prepare(
-      `INSERT INTO ledger_compensation_state(
-         provider_account_key, next_10m_at, next_1h_at, next_1d_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?)`,
-    ).run(
-      providerAccountKey,
-      nextCompensationDueAt(now, COMPENSATION_10M_INTERVAL_MILLISECONDS),
-      nextCompensationDueAt(now, COMPENSATION_1H_INTERVAL_MILLISECONDS),
-      nextCompensationDueAt(now, COMPENSATION_1D_INTERVAL_MILLISECONDS),
-      now,
-    );
-    assertChangedOnce(inserted.changes, "ledger compensation state insert");
-    return;
+  const next = {
+    providerAccountKey,
+    updatedAt: Math.max(now, existing?.updatedAt ?? now),
+    next10mAt: existing?.next10mAt ?? 0,
+    next1hAt: existing?.next1hAt ?? 0,
+    next1dAt: existing?.next1dAt ?? 0,
+  };
+  // The first completed run initializes every tier. Subsequent normal runs
+  // must leave even overdue sweeps untouched.
+  let covered = existing === null;
+  for (const tier of COMPENSATION_TIERS) {
+    covered ||= scanKind === tier.kind;
+    if (!covered) continue;
+    if (now > Number.MAX_SAFE_INTEGER - tier.interval) {
+      throw new RangeError("ledger compensation due time exceeds the safe integer range");
+    }
+    next[tier.dueKey] = now + tier.interval;
   }
-
-  let next10mAt = existing.next10mAt;
-  let next1hAt = existing.next1hAt;
-  let next1dAt = existing.next1dAt;
-  switch (scanKind) {
-    case "COMPENSATION_10M":
-      next10mAt = nextCompensationDueAt(now, COMPENSATION_10M_INTERVAL_MILLISECONDS);
-      break;
-    case "COMPENSATION_1H":
-      // The hourly sweep contains the entire ten-minute sweep window, so one
-      // successful transaction proves both layers for their next intervals.
-      next1hAt = nextCompensationDueAt(now, COMPENSATION_1H_INTERVAL_MILLISECONDS);
-      next10mAt = nextCompensationDueAt(now, COMPENSATION_10M_INTERVAL_MILLISECONDS);
-      break;
-    case "COMPENSATION_1D":
-      // The daily sweep contains both shorter windows. Consume all three
-      // deadlines atomically, otherwise the scheduler would immediately run
-      // redundant 6-hour and 10-minute sweeps after a 7-day pass.
-      next1dAt = nextCompensationDueAt(now, COMPENSATION_1D_INTERVAL_MILLISECONDS);
-      next1hAt = nextCompensationDueAt(now, COMPENSATION_1H_INTERVAL_MILLISECONDS);
-      next10mAt = nextCompensationDueAt(now, COMPENSATION_10M_INTERVAL_MILLISECONDS);
-      break;
-    case "NORMAL":
-      // Normal scans do not consume compensation due times. In particular,
-      // a long catch-up must leave overdue sweeps due immediately afterwards.
-      break;
-  }
-  const updated = connection.prepare(
-    `UPDATE ledger_compensation_state
-        SET next_10m_at = ?, next_1h_at = ?, next_1d_at = ?, updated_at = ?
-      WHERE provider_account_key = ?`,
-  ).run(next10mAt, next1hAt, next1dAt, Math.max(existing.updatedAt, now), providerAccountKey);
-  assertChangedOnce(updated.changes, "ledger compensation state update");
-}
-
-function nextCompensationDueAt(now: number, interval: number): number {
-  if (now > Number.MAX_SAFE_INTEGER - interval) {
-    throw new RangeError("ledger compensation due time exceeds the safe integer range");
-  }
-  return now + interval;
+  const statement = existing ? updateCompensation : createCompensation;
+  const result = statement(connection).run(next);
+  assertChangedOnce(result.changes, existing ? "ledger compensation state update" : "ledger compensation state insert");
 }
 
 function scanLaneForKind(scanKind: IngestScanKind): IngestScanLane {
@@ -3284,23 +2602,6 @@ function parseJsonObject(value: string, label: string): Record<string, unknown> 
     throw new Error(`${label} is invalid`);
   }
   return parsed as Record<string, unknown>;
-}
-
-function blankToNull(value: unknown): unknown {
-  if (typeof value === "string" && !value.includes("\0") && value.trim().length === 0) return null;
-  return value;
-}
-
-function boundedString(value: unknown, maximum: number): string | null {
-  if (value === null || value === undefined) return null;
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  if (trimmed.length < 1 || trimmed.length > maximum || trimmed.includes("\0")) return null;
-  return trimmed;
-}
-
-function invalidBoundedValue(original: unknown, normalized: string | null): boolean {
-  return original !== null && original !== undefined && normalized === null;
 }
 
 function validateErrorLabel(value: string, label: string, maximum: number): void {

@@ -4,14 +4,15 @@ import {
   AlipayProviderError,
 } from "./errors.ts";
 import { normalizeV3Headers } from "./headers.ts";
+import { providerSecond } from "../../shared/ledger-values.ts";
 import {
   MAX_ACCOUNT_LOG_PAGE_SIZE,
   MAX_PROVIDER_RESPONSE_BYTES,
   type AccountLogDetail,
   type AccountLogPage,
   type AccountLogPageRequest,
+  type RawResponseEvidence,
   type RawV3Response,
-  type VerifiedV3Response,
 } from "./types.ts";
 
 const UNSUPPORTED_PAGE_FIELD_REPRESENTATIONS = [
@@ -34,10 +35,10 @@ const UNSUPPORTED_DETAIL_FIELD_REPRESENTATIONS = [
 export function parseAccountLogPage(
   value: unknown,
   input: AccountLogPageRequest,
-  verified: VerifiedV3Response,
+  verified: RawResponseEvidence,
 ): AccountLogPage {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw invalidShape("response root must be an object", verified);
+    throw pageError("response root must be an object", verified);
   }
   const record = value as Record<string, unknown>;
   rejectUnsupportedRepresentations(
@@ -58,7 +59,7 @@ export function parseAccountLogPage(
     totalSize === null ||
     !Array.isArray(detailsValue)
   ) {
-    throw invalidShape("response does not contain a valid account log page", verified);
+    throw pageError("response does not contain a valid account log page", verified);
   }
   const pageNo = returnedPageNo === 0 &&
       input.pageNo === 1 &&
@@ -73,18 +74,18 @@ export function parseAccountLogPage(
     pageSize > MAX_ACCOUNT_LOG_PAGE_SIZE ||
     totalSize < 0
   ) {
-    throw invalidShape("response page metadata is outside the supported range", verified);
+    throw pageError("response page metadata is outside the supported range", verified);
   }
   if (detailsValue.length > pageSize) {
-    throw invalidShape("response contains more details than page_size", verified);
+    throw pageError("response contains more details than page_size", verified);
   }
   const pageOffset = (pageNo - 1) * pageSize;
   if (!Number.isSafeInteger(pageOffset) || totalSize < pageOffset + detailsValue.length) {
-    throw invalidShape("response total_size is inconsistent with the returned page", verified);
+    throw pageError("response total_size is inconsistent with the returned page", verified);
   }
   const expectedDetails = Math.min(pageSize, totalSize - pageOffset);
   if (expectedDetails < 0 || detailsValue.length !== expectedDetails) {
-    throw paginationResponseError("provider returned an incomplete page for its declared total", verified);
+    throw pageError("provider returned an incomplete page for its declared total", verified, "inconsistent_page");
   }
   const hasMore = pageNo * pageSize < totalSize;
   const details = detailsValue.map((detail) => normalizeDetail(detail, verified));
@@ -107,27 +108,13 @@ export function parseAccountLogPage(
 
 function normalizeDetail(
   value: unknown,
-  verified: VerifiedV3Response,
+  verified: RawResponseEvidence,
 ): AccountLogDetail {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return {
-      raw: value,
-      accountLogId: null,
-      occurredAt: null,
-      amount: null,
-      direction: null,
-      alipayOrderNo: null,
-      merchantOrderNo: null,
-      transMemo: null,
-      otherAccount: null,
-    };
-  }
-  const record = value as Record<string, unknown>;
-  rejectUnsupportedRepresentations(
-    record,
-    UNSUPPORTED_DETAIL_FIELD_REPRESENTATIONS,
-    verified,
-  );
+  // Keep malformed details as raw evidence so the ledger can isolate each one.
+  const record: Record<string, unknown> = value && typeof value === "object" && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : Object.create(null);
+  rejectUnsupportedRepresentations(record, UNSUPPORTED_DETAIL_FIELD_REPRESENTATIONS, verified);
   return {
     raw: value,
     accountLogId: identifierField(ownField(record, "account_log_id")),
@@ -168,10 +155,10 @@ function ownField(record: Record<string, unknown>, key: string): unknown {
 function rejectUnsupportedRepresentations(
   record: Record<string, unknown>,
   keys: readonly string[],
-  verified: VerifiedV3Response,
+  verified: RawResponseEvidence,
 ): void {
-  if (keys.some((key) => Object.hasOwn(record, key))) {
-    throw invalidShape("response contains unsupported field representations", verified);
+  for (const key of keys) {
+    if (Object.hasOwn(record, key)) throw pageError("response contains unsupported field representations", verified);
   }
 }
 
@@ -193,7 +180,7 @@ export function validatePageRequest(input: AccountLogPageRequest, defaultPageSiz
 
 function validateWindow(startTime: string, endTime: string): void {
   for (const [name, value] of [["startTime", startTime], ["endTime", endTime]] as const) {
-    if (!isProviderTimestamp(value)) {
+    if (!Number.isFinite(providerSecond(value))) {
       throw paginationError(`${name} must use YYYY-MM-DD HH:mm:ss and contain a real date`);
     }
   }
@@ -215,7 +202,7 @@ export function validateRawResponse(response: RawV3Response): RawV3Response {
       message: "transport returned an invalid response body",
     });
   }
-  const bytes = Buffer.from(response.body);
+  const bytes = new Uint8Array(response.body);
   let headers;
   try {
     headers = normalizeV3Headers(response.headers);
@@ -230,75 +217,32 @@ export function validateRawResponse(response: RawV3Response): RawV3Response {
       cause: error,
     });
   }
-  if (bytes.byteLength > MAX_PROVIDER_RESPONSE_BYTES) {
+  const oversized = bytes.byteLength > MAX_PROVIDER_RESPONSE_BYTES;
+  if (oversized || !isUtf8(bytes)) {
     throw new AlipayProviderError({
       kind: "invalid_response",
-      code: "response_body_too_large",
-      message: "provider response body exceeds the configured limit",
+      code: oversized ? "response_body_too_large" : "response_invalid_utf8",
+      message: oversized
+        ? "provider response body exceeds the configured limit"
+        : "provider response body is not valid UTF-8",
       status: response.status,
-      responseHeaders: response.headers,
+      responseHeaders: headers,
       rawBody: bytes,
     });
   }
-  if (!isUtf8(bytes)) {
-    throw new AlipayProviderError({
-      kind: "invalid_response",
-      code: "response_invalid_utf8",
-      message: "provider response body is not valid UTF-8",
-      status: response.status,
-      responseHeaders: response.headers,
-      rawBody: bytes,
-    });
-  }
-  return Object.freeze({
-    status: response.status,
-    headers,
-    body: new Uint8Array(bytes),
-  });
+  return Object.freeze({ status: response.status, headers, body: bytes });
 }
 
-function isProviderTimestamp(value: string): boolean {
-  const match = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(value);
-  if (!match) return false;
-  const [, yearText, monthText, dayText, hourText, minuteText, secondText] = match;
-  const year = Number(yearText);
-  const month = Number(monthText);
-  const day = Number(dayText);
-  const hour = Number(hourText);
-  const minute = Number(minuteText);
-  const second = Number(secondText);
-  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return false;
-  const calendar = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
-  return calendar.getUTCFullYear() === year &&
-    calendar.getUTCMonth() === month - 1 &&
-    calendar.getUTCDate() === day &&
-    calendar.getUTCHours() === hour &&
-    calendar.getUTCMinutes() === minute &&
-    calendar.getUTCSeconds() === second;
-}
-
-function invalidShape(message: string, verified: VerifiedV3Response): AlipayProviderError {
-  return new AlipayProviderError({
-    kind: "invalid_response",
-    code: "response_invalid_shape",
-    validationReason: "invalid_page_shape",
-    message,
-    status: verified.status,
-    traceId: verified.traceId,
-    rawBody: verified.body,
-    responseHeaders: verified.headers,
-    signatureVerified: true,
-  });
-}
-
-function paginationResponseError(
+function pageError(
   message: string,
-  verified: VerifiedV3Response,
+  verified: RawResponseEvidence,
+  validationReason: "invalid_page_shape" | "inconsistent_page" = "invalid_page_shape",
 ): AlipayProviderError {
+  const retryable = validationReason === "inconsistent_page";
   return new AlipayProviderError({
-    kind: "transient",
-    code: "pagination_invalid",
-    validationReason: "inconsistent_page",
+    kind: retryable ? "transient" : "invalid_response",
+    code: retryable ? "pagination_invalid" : "response_invalid_shape",
+    validationReason,
     message,
     status: verified.status,
     traceId: verified.traceId,

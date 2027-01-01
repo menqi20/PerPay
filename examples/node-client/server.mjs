@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { DemoError, MERCHANT_NO, UUID, PerPayClient, decodeKey, orderSnapshot, perpayOrigin, validateClientId, verifyWebhook } from './perpay.mjs';
+import { DemoError, MERCHANT_NO, PerPayClient, checkKey, validateKeyId, validateSiteId, orderSnapshot, readBytes, perpayOrigin, needsPaymentReview, validateClientId, verifyWebhook } from './perpay.mjs';
 import { DemoStore } from './store.mjs';
 import { EpayClient, readEpayConfig, verifyEpayNotification } from './epay.mjs';
 
@@ -26,27 +26,14 @@ export function readConfig(env = process.env) {
   }
   const url = perpayOrigin(env.PERPAY_URL ?? 'http://localhost:6190');
   const clientId = validateClientId(env.PERPAY_CLIENT_ID);
-  const secret = env.PERPAY_API_SECRET ?? '';
-  decodeKey(secret, 'PERPAY_API_SECRET');
+  const siteId = validateSiteId(env.PERPAY_SITE_ID);
+  const keyId = validateKeyId(env.PERPAY_API_KEY_ID);
+  const secret = checkKey(env.PERPAY_API_SECRET, 'PERPAY_API_SECRET');
   const notifyUrl = env.DEMO_NOTIFY_URL;
-  if (!notifyUrl || (!env.PERPAY_WEBHOOK_SECRET && !env.PERPAY_WEBHOOK_KEYS)) throw new Error('Demo 默认使用回调通知，请在 .env 填写 DEMO_NOTIFY_URL 和 PERPAY_WEBHOOK_SECRET（或 PERPAY_WEBHOOK_KEYS），并在 PerPay 启用业务通知。');
-  if (env.PERPAY_WEBHOOK_SECRET && env.PERPAY_WEBHOOK_KEYS) throw new Error('PERPAY_WEBHOOK_SECRET 与 PERPAY_WEBHOOK_KEYS 必须二选一。');
-  let webhookSecret, webhookKeys;
-  if (env.PERPAY_WEBHOOK_KEYS) {
-    let values;
-    try { values = JSON.parse(env.PERPAY_WEBHOOK_KEYS); } catch { throw new Error('PERPAY_WEBHOOK_KEYS 必须是 key-id 到签名密钥的 JSON 对象。'); }
-    if (!values || typeof values !== 'object' || Array.isArray(values)) throw new Error('PERPAY_WEBHOOK_KEYS 必须是 key-id 到签名密钥的 JSON 对象。');
-    const entries = Object.entries(values);
-    if (entries.length < 1 || entries.length > 2) throw new Error('PERPAY_WEBHOOK_KEYS 必须配置一把或两把通知密钥。');
-    webhookKeys = new Map(entries.map(([id, value]) => {
-      if (!UUID.test(id)) throw new Error('PERPAY_WEBHOOK_KEYS 的 key-id 必须是 PerPay 通知密钥的 UUID。');
-      return [id, decodeKey(value, 'PERPAY_WEBHOOK_KEYS')];
-    }));
-  } else {
-    webhookSecret = decodeKey(env.PERPAY_WEBHOOK_SECRET, 'PERPAY_WEBHOOK_SECRET');
-  }
   demoEndpoint(notifyUrl, '/webhooks/perpay', 'DEMO_NOTIFY_URL', true);
-  return { protocol, port, url, clientId, secret, notifyUrl, returnUrl, webhookSecret, webhookKeys, database: join(resolve(directory, env.DEMO_DATA_DIR ?? 'data'), 'demo.sqlite3') };
+  const webhookSecret = checkKey(env.PERPAY_WEBHOOK_SECRET, 'PERPAY_WEBHOOK_SECRET');
+  return { protocol, port, url, clientId, siteId, keyId, secret, notifyUrl, returnUrl, webhookSecret,
+    database: join(resolve(directory, env.DEMO_DATA_DIR ?? 'data'), 'demo.sqlite3') };
 }
 function demoEndpoint(value, path, label, required) {
   if (!value && !required) return undefined;
@@ -77,14 +64,9 @@ function json(response, status, data) {
 async function bodyBytes(request, maxBytes = 65536) {
   if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) throw new DemoError(415, '请求必须使用 application/json。');
   if (request.headers['content-encoding'] && request.headers['content-encoding'] !== 'identity') throw new DemoError(415, '请发送未压缩的原始 JSON。');
-  if (Number(request.headers['content-length'] ?? 0) > maxBytes) throw new DemoError(413, '请求体过大。');
-  const chunks = []; let bytes = 0;
-  for await (const chunk of request) {
-    bytes += chunk.length;
-    if (bytes > maxBytes) throw new DemoError(413, '请求体过大。');
-    chunks.push(chunk);
-  }
-  return Buffer.concat(chunks);
+  const length = Number(request.headers['content-length'] ?? 0);
+  if (length > maxBytes) throw new DemoError(413, '请求体过大。');
+  return readBytes(request, maxBytes, 413, '请求体过大。', length);
 }
 function parseJson(bytes) {
   try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); }
@@ -105,9 +87,9 @@ export function orderPayload(input, config) {
 }
 async function checkConnection(config, client) {
   if (config.protocol && config.protocol !== 'native') return client.status();
-  const status = await client.request('GET', '/api/v1/system/status');
-  if (status.client_id !== config.clientId) throw new DemoError(502, 'PerPay 返回的网站身份与接入配置不一致。');
-  const siteId = validateClientId(status.site_id ?? status.client_id);
+  const status = await client.status();
+  if (status.client_id !== config.clientId || status.site_id !== config.siteId) throw new DemoError(502, 'PerPay 返回的网站身份与接入配置不一致。');
+  const siteId = status.site_id;
   return { siteId, accepting: status.status === 'ready' ? status.accepting_orders !== false : status.status === 'not_ready' ? false : null,
     notifications: status.notifications_enabled ?? null, code: status.code ?? null };
 }
@@ -120,6 +102,7 @@ export async function openDemoStore(config, client) {
 
 function describeFailure(error) {
   const parts = [error.message];
+  if (error.errorCode === 'no_eligible_amount') parts.push('仅减价时原价至少为 0.02 元。修改原价后请更换商户单号。');
   if (error.upstreamStatus && !error.errorCode) parts.push('HTTP ' + error.upstreamStatus);
   if (error.retryAfter) parts.push(/^\d+$/.test(error.retryAfter) ? '请在 ' + error.retryAfter + ' 秒后重试' : 'Retry-After ' + error.retryAfter);
   if (error.requestId) parts.push('请求编号 ' + error.requestId);
@@ -129,7 +112,7 @@ function describeFailure(error) {
   return parts.join(' · ').slice(0, 500);
 }
 
-export function createDemoServer({ config, client = createDemoClient(config), store = new DemoStore(config.database, config.url, config.clientId, config.protocol) }) {
+export function createDemoServer({ config, client = createDemoClient(config), store = new DemoStore(config.database, config.url, config.siteId ?? config.clientId, config.protocol) }) {
   const csrf = randomBytes(32).toString('base64url');
   const epay = config.protocol && config.protocol !== 'native';
   const pending = new Map();
@@ -147,65 +130,76 @@ export function createDemoServer({ config, client = createDemoClient(config), st
     }
     return confirmations.get(tradeNo);
   }
-  async function perform(no, action, form) {
-    if (pending.has(no)) return pending.get(no).operation;
+  function perform(no, action, form, prepared) {
+    const running = pending.get(no);
+    if (running) return running.operation;
+    const row = prepared ?? store.get(no);
+    if (!row) throw new DemoError(404, '本地没有这个业务订单。');
     const context = { superseded: false };
-    context.operation = (async () => {
-      const row = store.get(no);
-      if (!row) throw new DemoError(404, '本地没有这个业务订单。');
-      try {
-        const savedUrl = row.checkout_url ?? row.snapshot?.checkout_url;
-        // A lost post-create lookup can resume directly from the durable checkout.
-        const create = action !== 'refresh' && !(epay && savedUrl);
-        const recovery = epay && action !== 'create' && !savedUrl
-          ? await client.queryWithParam(row.order_id ? { trade_no: row.order_id } : { out_trade_no: no },
-            { allowMissing: create && !row.order_id })
-          : null;
-        if (context.superseded) return { merchant_order_no: no, disposition: 'ignored_older_version' };
-        const apply = async (result, initial) => {
-          const snapshot = epay ? result : orderSnapshot(result, config.url);
-          if (snapshot.merchant_order_no !== no) throw new DemoError(502, 'PerPay 返回了另一笔业务订单。');
-          if (context.superseded) return 'ignored_older_version';
-          const url = savedUrl ?? snapshot.checkout_url;
-          if ((!create || recovery) && epay && snapshot.payment_status === 'UNPAID' && url &&
-              !['CONFIRMED', 'DISPUTED'].includes(initial.snapshot?.payment_status)) {
-            Object.assign(snapshot, await client.checkoutState(url, snapshot));
-            if (context.superseded) return 'ignored_older_version';
-          }
-          return store.apply(snapshot, 'api', initial.snapshot?.version ?? 0);
-        };
-        const createRemote = prepared => client.createOrder(row.request, epay ? created => store.saveCheckout(no, created) : undefined, prepared);
-        const result = recovery?.snapshot ?? (create ? await createRemote(form)
-          : row.order_id ? await client.getOrder(row.order_id) : await client.getByMerchantNo(no));
-        const disposition = await apply(result, row);
-        const current = store.get(no);
-        if (recovery && !context.superseded && current.snapshot.payment_status === 'UNPAID' &&
-            !['CLOSED', 'EXPIRED'].includes(current.snapshot.checkout_status)) {
-          // Older demos sent the note as param. Replay only the value verified by this lookup.
-          try {
-            const { param } = recovery;
-            if (typeof param !== 'string' || (param && param !== row.request.note)) {
-              throw new DemoError(409, '无法核对原下单参数，请在 PerPay 后台查看该订单。');
-            }
-            await apply(await createRemote(client.prepareOrder(row.request, param)), current);
-          } catch (error) {
-            if (context.superseded) return { merchant_order_no: no, disposition: 'ignored_older_version' };
-            const warning = '已查到订单，但未能恢复收银台链接。' +
-              (error instanceof DemoError ? describeFailure(error) : '请稍后手动查单。');
-            store.failure(no, warning);
-            return { merchant_order_no: no, disposition, checkout_warning: warning };
-          }
-        }
-        return { merchant_order_no: no, disposition };
-      } catch (error) {
-        if (context.superseded) return { merchant_order_no: no, disposition: 'ignored_older_version' };
-        const failure = error instanceof DemoError ? error : new DemoError(502, '订单处理失败，请保留原业务单号重试。');
-        store.failure(no, describeFailure(failure));
-        throw failure;
-      }
-    })();
+    context.operation = updateOrder(row, action, form, context).finally(() => pending.delete(no));
     pending.set(no, context);
-    try { return await context.operation; } finally { pending.delete(no); }
+    return context.operation;
+  }
+  async function updateOrder(row, action, form, context) {
+    const no = row.merchant_order_no;
+    const superseded = { merchant_order_no: no, disposition: 'ignored_older_version' };
+    try {
+      const savedUrl = row.checkout_url ?? row.snapshot?.checkout_url;
+      // A lost post-create lookup can resume directly from the durable checkout.
+      const create = action !== 'refresh' && !(epay && savedUrl);
+      const recovery = epay && action !== 'create' && !savedUrl
+        ? await client.queryWithParam(row.order_id ? { trade_no: row.order_id } : { out_trade_no: no },
+          { allowMissing: create && !row.order_id })
+        : null;
+      if (context.superseded) return superseded;
+      const apply = async (result, initial) => {
+        if (!epay && needsPaymentReview(result)) {
+          if (result.merchant_order_no !== no || result.payment_channel !== 'alipay' || result.currency !== 'CNY') {
+            throw new DemoError(502, '无法核对订单、支付渠道或币种。');
+          }
+          return store.transaction(() => store.reviewInsideTransaction(result));
+        }
+        const snapshot = epay ? result : orderSnapshot(result, config.url, config.siteId);
+        if (snapshot.merchant_order_no !== no) throw new DemoError(502, 'PerPay 返回了另一笔业务订单。');
+        if (context.superseded) return 'ignored_older_version';
+        if (!epay) return store.apply(snapshot, 'api', undefined, create ? null : initial.review_version);
+        const url = savedUrl ?? snapshot.checkout_url;
+        if ((!create || recovery) && snapshot.payment_status === 'UNPAID' && url &&
+            !['CONFIRMED', 'DISPUTED'].includes(initial.snapshot?.payment_status)) {
+          Object.assign(snapshot, await client.checkoutState(url, snapshot));
+          if (context.superseded) return 'ignored_older_version';
+        }
+        return store.apply(snapshot, 'api', initial.snapshot?.version ?? 0);
+      };
+      const createRemote = prepared => client.createOrder(row.request, epay ? created => store.saveCheckout(no, created) : undefined, prepared);
+      const result = recovery?.snapshot ?? (create ? await createRemote(form)
+        : row.order_id ? await client.getOrder(row.order_id) : await client.getByMerchantNo(no));
+      const disposition = await apply(result, row);
+      const current = recovery && !context.superseded ? store.get(no) : null;
+      if (current && current.snapshot.payment_status === 'UNPAID' &&
+          !['CLOSED', 'EXPIRED'].includes(current.snapshot.checkout_status)) {
+        // Older demos sent the note as param. Replay only the value verified by this lookup.
+        try {
+          const { param } = recovery;
+          if (typeof param !== 'string' || (param && param !== row.request.note)) {
+            throw new DemoError(409, '无法核对原下单参数，请在 PerPay 后台查看该订单。');
+          }
+          await apply(await createRemote(client.prepareOrder(row.request, param)), current);
+        } catch (error) {
+          if (context.superseded) return superseded;
+          const warning = '已查到订单，但未能恢复收银台链接。' +
+            (error instanceof DemoError ? describeFailure(error) : '请稍后手动查单。');
+          store.failure(no, warning);
+          return { merchant_order_no: no, disposition, checkout_warning: warning };
+        }
+      }
+      return { merchant_order_no: no, disposition };
+    } catch (error) {
+      if (context.superseded) return superseded;
+      const failure = error instanceof DemoError ? error : new DemoError(502, '订单处理失败，请保留原业务单号重试。');
+      store.failure(no, describeFailure(failure));
+      throw failure;
+    }
   }
   const server = createServer(async (request, response) => {
     response.setHeader('cache-control', 'no-store');
@@ -229,11 +223,17 @@ export function createDemoServer({ config, client = createDemoClient(config), st
         if (local.request.amount_cents !== verified.moneyCents || (local.order_id && local.order_id !== tradeNo)) throw new DemoError(409, '通知与本机业务订单不一致。');
         const { snapshot, version } = await verifyTrade(tradeNo, local.snapshot?.version ?? 0);
         if (snapshot.order_id !== tradeNo || snapshot.merchant_order_no !== no || snapshot.payment_status !== 'CONFIRMED' || snapshot.requested_amount_cents !== verified.moneyCents) throw new DemoError(409, '服务端查询未确认这笔付款。');
-        const latest = store.get(no).snapshot;
-        if ((latest?.version ?? 0) !== version && latest?.payment_status !== 'CONFIRMED') throw new DemoError(503, '核实期间订单状态已变化，请稍后重试。');
-        if (returnEndpoint) store.apply(snapshot, 'return');
-        else store.receive({ digest: verified.digest, snapshot,
-          event: { event_id: verified.eventId, event_type: 'PAYMENT_CONFIRMED' } });
+        store.transaction(() => {
+          const latest = store.get(no).snapshot;
+          if ((latest?.version ?? 0) !== version && latest?.payment_status !== 'CONFIRMED') {
+            throw new DemoError(503, '核实期间订单状态已变化，请稍后重试。');
+          }
+          if (returnEndpoint) store.applyInsideTransaction(snapshot, 'return');
+          else store.receiveInsideTransaction({
+            digest: verified.digest, snapshot,
+            event: { event_id: verified.eventId, event_type: 'PAYMENT_CONFIRMED' },
+          }, 'webhook');
+        });
         // Even a repeated success can supersede a slow status=0 projection
         // when a reversal and reconfirmation occurred between manual reads.
         const manual = pending.get(no);
@@ -246,14 +246,14 @@ export function createDemoServer({ config, client = createDemoClient(config), st
         response.end('已返回业务网站。请在本机 Demo 页面查看已验签通知或手动查单。'); return;
       }
       if (!epay && notificationEndpoint && request.method === 'POST') {
-        const keys = config.webhookKeys ?? config.webhookSecret;
+        const keys = config.webhookSecret;
         if (!keys) throw new DemoError(404, '通知接收未启用。');
         const bytes = await bodyBytes(request, 256 * 1024);
         const headers = new Headers();
         for (const [key, value] of Object.entries(request.headers)) if (value !== undefined) headers.set(key, Array.isArray(value) ? value.join(',') : value);
-        const verified = verifyWebhook(headers, bytes, keys);
-        store.receive(verified);
-        json(response, 200, { schema: 'perpay:webhook-ack:v1', ack: true, event_id: verified.event.event_id, delivery_id: verified.deliveryId });
+        const verified = verifyWebhook(headers, bytes, keys, config.siteId);
+        if (!verified.test) store.receive(verified);
+        json(response, 200, { ack: true });
         return;
       }
       const port = request.socket.localPort;
@@ -267,7 +267,9 @@ export function createDemoServer({ config, client = createDemoClient(config), st
         response.writeHead(200, { 'content-type': type }); response.end(bytes); return;
       }
       if (request.method === 'GET' && request.url === '/demo/state') {
-        json(response, 200, { csrf, perpay_url: config.url, protocol: config.protocol ?? 'native', readiness: store.readiness, notifications: Boolean(config.notifyUrl), orders: store.list(), events: store.events() }); return;
+        json(response, 200, { csrf, perpay_url: config.url, protocol: config.protocol ?? 'native', readiness: store.readiness,
+          recovering: !epay && Boolean(store.recovery()), pulling: !epay && store.pulling(),
+          notifications: Boolean(config.notifyUrl), orders: store.list(), events: store.events() }); return;
       }
       if (request.method === 'POST' && request.url === '/demo/status') {
         const readiness = await checkConnection(config, client);
@@ -275,15 +277,29 @@ export function createDemoServer({ config, client = createDemoClient(config), st
         store.readiness = readiness;
         json(response, 200, { readiness }); return;
       }
+      if (!epay && request.method === 'POST' && request.url === '/demo/events') {
+        const cursor = store.cursor();
+        try {
+          const anchor = store.recovery() === 'start' ? (await client.listEvents({ start: 'now' })).page.next_cursor : null;
+          const page = await client.listEvents({ cursor });
+          json(response, 200, store.receivePage(page, cursor, anchor));
+        } catch (error) {
+          if (!cursor || error.upstreamStatus !== 410 || error.errorCode !== 'cursor_expired') throw error;
+          store.expireCursor(cursor);
+          throw new DemoError(410, '同步进度已失效。请点「恢复同步」核对历史收款，已完成的任务会保留。');
+        }
+        return;
+      }
       if (request.method === 'POST' && request.url === '/demo/orders') {
         const payload = orderPayload(parseJson(await bodyBytes(request)), config);
         const form = epay ? client.prepareOrder(payload) : undefined;
         if (store.readiness?.accepting === false || store.readiness?.notifications === false) {
           throw new DemoError(409, '网站暂未就绪，请核对接单和通知配置后重新检查接口。');
         }
-        const retry = epay && store.get(payload.merchant_order_no);
-        store.prepare(payload); // Persist immutable parameters BEFORE a network request.
-        json(response, 200, await perform(payload.merchant_order_no, retry ? 'retry' : 'create', form)); return;
+        // Bind the parameters and decide whether this is a retry under the same write lock.
+        const { row, retry } = store.reserve(payload);
+        json(response, 200, await perform(payload.merchant_order_no, epay && retry ? 'retry' : 'create', form, row));
+        return;
       }
       const action = /^\/demo\/orders\/([A-Za-z0-9._-]+)\/(retry|refresh)$/.exec(request.url ?? '');
       if (request.method === 'POST' && action) {

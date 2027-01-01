@@ -12,7 +12,8 @@ import type { ReconciliationStore } from "../src/reconciliation/store.ts";
 import type { SettingsAuditContext } from "../src/settings/store.ts";
 import type { SiteSnapshot } from "../src/sites/model.ts";
 import type { SiteStore } from "../src/sites/store.ts";
-import { previewDescription, previewLedgerNumber, previewOrderNumber, previewPayer, previewProductName, previewTradeNumber } from "./preview-identities.ts";
+import { recordPreviewCredit } from "./preview-ledger-scenarios.ts";
+import { previewDescription, previewOrderNumber, previewProductName } from "./preview-identities.ts";
 
 export interface NotificationScenarioContext {
   readonly orders: OrderService;
@@ -46,7 +47,6 @@ const ORDER_PRICES_CENTS = [
 ] as const;
 const DEMO_ADDRESS = "203.0.113.10";
 const fingerprint = (value: string | Uint8Array) => createHash("sha256").update(value).digest("hex");
-const beijing = (now: number) => new Date(now + 8 * 3_600_000).toISOString().slice(0, 19).replace("T", " ");
 
 /** Finalize only after other fixture deliveries have been claimed and completed. */
 export function seedNotificationScenarios(context: NotificationScenarioContext): {
@@ -98,40 +98,15 @@ export function seedNotificationScenarios(context: NotificationScenarioContext):
     })).order;
     scenarioOrders[key] = order.orderId;
     advance(8_000);
-    const now = context.getNow();
-    const occurredAt = beijing(now);
-    const amount = (order.payableAmountCents / 100).toFixed(2);
-    const id = previewLedgerNumber(now, number, 30);
-    const tradeNumber = previewTradeNumber(now, number, 30);
-    const payer = previewPayer(number);
-    const run = ledger.startIngestRun({ providerAccountKey, start: beijing(now - MINUTE), end: beijing(now + 1_000), pageSize: 1, now });
-    const recorded = ledger.recordPage({
-      ingestRunId: run.ingestRunId,
-      page: { pageNo: 1, pageSize: 1, totalSize: 1, hasMore: false, details: [{
-        raw: {
-          account_log_id: id, amount, direction: "CREDIT", occurred_at: occurredAt,
-          alipay_order_no: tradeNumber, merchant_order_no: order.merchantOrderNo,
-          trans_memo: order.productName, other_account: payer, synthetic: true,
-        },
-        accountLogId: id, occurredAt, amount, direction: "CREDIT",
-        alipayOrderNo: tradeNumber, merchantOrderNo: order.merchantOrderNo,
-        transMemo: order.productName, otherAccount: payer,
-      }] },
-      evidence: {
-        httpStatus: 200, headers: { "alipay-request-id": id },
-        body: JSON.stringify({ id, amount, occurredAt, synthetic: true }),
-        traceId: id, signatureVerified: true,
-      },
-      now: advance(10),
+    const entry = recordPreviewCredit(ledger, providerAccountKey, order, context.getNow(), {
+      series: 30, sequence: number, advance,
     });
-    const entry = recorded.normalized[0];
-    assert.ok(entry?.kind === "created", "Notification scenario must have its own receipt");
-    assert.equal(reconciliation.reconcileEntry(entry.entry.ledgerEntryId, advance(10)).kind, "auto_settled");
+    assert.equal(reconciliation.reconcileEntry(entry.ledgerEntryId, advance(10)).kind, "auto_settled");
     return order;
   }
 
   function materialize(key: string, order: OrderProjection): WebhookDelivery {
-    assert.equal(webhooks.materialize(100, context.getNow(), clientId), 1, "Only the next scenario should be awaiting materialization");
+
     const detail = webhooks.listDeliveriesForOrder({ orderId: order.orderId, limit: 10 }).deliveries[0];
     assert.ok(detail);
     scenarioDeliveries[key] = detail.delivery.deliveryId;
@@ -158,10 +133,7 @@ export function seedNotificationScenarios(context: NotificationScenarioContext):
     if (result.kind === "transport") {
       return webhooks.completeAttempt({ ...input, outcome: result.outcome, errorCode: result.errorCode });
     }
-    const body = Buffer.from(JSON.stringify(result.kind === "ack" ? {
-      schema: "perpay:webhook-ack:v1", ack: true,
-      event_id: claimed.event.eventId, delivery_id: claimed.delivery.deliveryId,
-    } : result.invalidAck ? { success: true, message: "示例付款状态已更新" } : { error: "synthetic_receiver_failure" }));
+    const body = Buffer.from(JSON.stringify(result.kind === "ack" ? { ack: true } : result.invalidAck ? { success: true, message: "示例付款状态已更新" } : { error: "synthetic_receiver_failure" }));
     const httpStatus = result.kind === "ack" ? 200 : result.status;
     const ack = assessWebhookAck({
       status: httpStatus, contentType: "application/json; charset=utf-8",
@@ -246,13 +218,12 @@ export function seedNotificationScenarios(context: NotificationScenarioContext):
   paidOrder("disabled", "生活记账模板", "购买年度记账模板，付款后由客服发送下载方式。", false);
 
   // Build every order before the caller creates its latest complete example.
-  // Preserve this queue order for finalize; no later materialization is allowed
-  // for this site, so the final unmaterialized example keeps its empty history.
+  // Keep this order so the last delivery remains pending with no attempts.
   const retrying = begin("retrying", "设计资源年度会员", "年度素材会员升级，包含图标和幻灯片模板。");
   const dnsRetry = begin("dnsRetry", "播客剪辑音效包", "播客后期剪辑使用，包含商用音效授权。");
   const leased = begin("leased", "剪辑工具个人授权", "剪辑工具个人授权，绑定当前账号。");
   begin("pending", "团队知识库季度订阅", "团队知识库续费三个月，保留原有空间。");
-  paidOrder("unmaterialized", "设计工具专业版年度订阅", "设计工具年度续费，使用当前专业版账号。");
+  paidOrder("justQueued", "设计工具专业版年度订阅", "设计工具年度续费，使用当前专业版账号。");
   assert.ok(context.getNow() <= context.capturedAt - 20 * MINUTE, "Notification history must leave time for the remaining fixtures");
 
   function finalize() {

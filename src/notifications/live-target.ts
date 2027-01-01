@@ -1,5 +1,12 @@
+import { randomUUID } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+import { statementFor } from "../database/statement.ts";
 import { SANDBOX_PROVIDER_ENDPOINT } from "../settings/model.ts";
-import { queueIndex } from "../database/queue-index.ts";
+import {
+  WEBHOOK_DELIVERY_REQUEST_FINGERPRINT_VERSION,
+  webhookDeliveryRequestFingerprint,
+  type WebhookDeliveryRequest,
+} from "./model.ts";
 
 // Callers alias webhook_targets as target. Follow the original order's
 // immutable source; an account's current environment must not relabel history.
@@ -13,27 +20,43 @@ export const LIVE_NOTIFICATION_TARGET = `NOT EXISTS (
      AND source.provider_endpoint = '${SANDBOX_PROVIDER_ENDPOINT}'
 )`;
 
-// Keep paused sites and previous origins in the index. They may resume, but
-// the current site settings must still allow the target before it is sent.
-export const indexPendingWebhooks = queueIndex("outbox_events", `
-  CREATE TEMP TABLE pending_webhooks (
-    outbox_event_id TEXT PRIMARY KEY, target_id TEXT NOT NULL,
-    client_id TEXT NOT NULL, allowed_origin TEXT NOT NULL, created_at INTEGER NOT NULL
-  ) WITHOUT ROWID;
-  CREATE INDEX temp.pending_webhooks_site
-    ON pending_webhooks(client_id, allowed_origin, created_at, outbox_event_id);
-  CREATE INDEX temp.pending_webhooks_time
-    ON pending_webhooks(created_at, outbox_event_id);
-  CREATE TEMP TRIGGER retire_pending_webhook AFTER INSERT ON main.webhook_deliveries
-    WHEN NEW.generation = 1 BEGIN
-      DELETE FROM pending_webhooks WHERE outbox_event_id = NEW.outbox_event_id;
-    END;
-`, `
-  INSERT INTO pending_webhooks
-    SELECT event.outbox_event_id, target.target_id, target.api_client_id, target.allowed_origin, event.created_at
-      FROM outbox_events AS event CROSS JOIN webhook_targets AS target
-     WHERE event.rowid > ? AND event.rowid <= ? AND target.order_id = event.aggregate_id
-       AND NOT EXISTS (SELECT 1 FROM webhook_deliveries WHERE request_key = event.outbox_event_id AND generation = 1)
-       AND (target.target_format = 'NATIVE_JSON_V1' OR event.event_type = 'PAYMENT_CONFIRMED')
-       AND ${LIVE_NOTIFICATION_TARGET}
+const liveTarget = statementFor(`
+  SELECT target_id, created_at FROM webhook_targets AS target
+   WHERE target.order_id = ? AND (? OR target.target_format = 'NATIVE_JSON_V2')
+     AND ${LIVE_NOTIFICATION_TARGET}
 `);
+const addDelivery = statementFor(`
+  INSERT INTO webhook_deliveries(
+    delivery_id, outbox_event_id, target_id, generation, predecessor_delivery_id,
+    request_key, request_fingerprint, request_fingerprint_version,
+    requested_by_type, requested_by_actor_id, reason, status,
+    attempt_count, next_attempt_at, created_at, updated_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, ?, ?)
+`);
+
+/** Called inside the settlement transaction. Delivery itself runs after commit. */
+export function enqueueFirstDelivery(db: DatabaseSync, orderId: string, eventId: string, confirmed: boolean, now: number): void {
+  const target = liveTarget(db).get(orderId, confirmed ? 1 : 0) as
+    { target_id: string; created_at: number | bigint } | undefined;
+  if (!target) return;
+  const createdAt = Math.max(now, Number(target.created_at));
+  enqueueDelivery(db, {
+    eventId, targetId: target.target_id, generation: 1, predecessorDeliveryId: null,
+    requestedByType: "SYSTEM", requestedByActorId: null, reason: null,
+  }, eventId, createdAt);
+}
+
+export function enqueueDelivery(db: DatabaseSync, request: WebhookDeliveryRequest, requestKey: string, now: number): string {
+  const id = randomUUID();
+  const result = addDelivery(db).run(
+    id, request.eventId, request.targetId, request.generation, request.predecessorDeliveryId,
+    requestKey, webhookDeliveryRequestFingerprint(request), WEBHOOK_DELIVERY_REQUEST_FINGERPRINT_VERSION,
+    request.requestedByType, request.requestedByActorId, request.reason, now, now, now,
+  );
+  if (Number(result.changes) !== 1) {
+    throw new Error(request.predecessorDeliveryId === null
+      ? "initial notification was not enqueued"
+      : "webhook replay delivery insert changed an unexpected number of rows");
+  }
+  return id;
+}

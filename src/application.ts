@@ -1,11 +1,9 @@
 import { AlipayAccountService } from "./alipay-accounts/service.ts";
-import { AlipayAccountStore } from "./alipay-accounts/store.ts";
 import { ActivityRecorder } from "./audit/activity.ts";
 import { createAsyncBackupHealthProvider } from "./backup/health.ts";
 import { CheckoutThemeStore } from "./checkout-themes/index.ts";
 import type { AppConfig } from "./config.ts";
 import { AppDatabase } from "./database/database.ts";
-import { EpayStore } from "./epay/store.ts";
 import { createApp } from "./http/app.ts";
 import { IdentityService } from "./identity/service.ts";
 import { LedgerStore } from "./ledger/index.ts";
@@ -35,6 +33,7 @@ export async function startApplication(
 ): Promise<RunningApplication> {
   const startedAt = new Date();
   const database = await AppDatabase.open(config.databasePath, { masterKey: config.masterKey, onLeaseLost });
+  const closeReader = database.retainReader();
   let activity: ActivityRecorder | undefined;
   let runtime: RuntimeController | undefined;
   let backupHealth: ReturnType<typeof createAsyncBackupHealthProvider> | undefined;
@@ -43,6 +42,7 @@ export async function startApplication(
     const results = await Promise.allSettled([
       runtime?.stop(),
       backupHealth?.stop(),
+      closeReader(),
     ]);
     const failures = results
       .filter((result): result is PromiseRejectedResult => result.status === "rejected")
@@ -65,19 +65,17 @@ export async function startApplication(
     const reconciliation = new ReconciliationStore(database);
     const webhooks = new WebhookStore(database);
     const settingsStore = new RuntimeSettingsStore(database, config.masterKey);
-    const accountStore = settingsStore.accountStore() ?? new AlipayAccountStore(database, config.masterKey);
+    const accountStore = settingsStore.accountStore();
     const sites = settingsStore.siteStore();
-    if (!sites) throw new Error("schema 34 website configuration is required");
     const checkoutThemes = new CheckoutThemeStore(database);
-    let settings!: RuntimeSettingsService;
-    const orders: OrderService = new OrderService(database, () => settings.instanceSnapshot(), undefined, sites, undefined, {
+    const orders: OrderService = new OrderService(database, () => settingsStore.instanceSnapshot(), undefined, sites, undefined, {
       accounts: () => accountStore.snapshots(),
       accountNames: () => accountStore.accountNames(),
       available: (id, snapshot) =>
         (snapshot ? controller.accountHealthForSnapshot(snapshot) : controller.accountHealth(id)).collectionReady,
     }, checkoutThemes);
     const controller = new RuntimeController({
-      epay: settingsStore.epayStore() ?? new EpayStore(database, config.masterKey),
+      epay: settingsStore.epayStore(),
       database,
       activity: recorder,
       orders,
@@ -95,7 +93,7 @@ export async function startApplication(
       onApplied: id => controller.applyAccounts(id),
       guardProviderSwitch: ({ current }) => controller.assertAccountProviderSwitchAllowed(current),
     });
-    settings = new RuntimeSettingsService({
+    const settings = new RuntimeSettingsService({
       store: settingsStore,
       alipayAccounts,
       onPaymentMutationStarted: () => controller.beginPaymentTransition(),
@@ -103,10 +101,10 @@ export async function startApplication(
     });
 
     await identity.initialize();
-    settings.initialize();
+    const initial = settings.initialize();
     // Build the connection-local counters before accepting requests or starting dispatch.
     webhooks.detailedCounts({ activePendingOnly: true });
-    await controller.start(settingsStore.instanceSnapshot());
+    await controller.start(initial);
     recorder.prune();
     recorder.start();
     health.start(error => logError("backup_health_check_failed", error));
@@ -126,7 +124,7 @@ export async function startApplication(
       accountHealthMap: () => controller.accountHealthMap(),
       sites,
       checkoutThemes,
-      runtimeStatus: () => controller.status(),
+      runtimeStatus: includeAccounts => controller.status(includeAccounts),
       orders,
       ledger,
       reconciliation,
@@ -140,6 +138,7 @@ export async function startApplication(
       webhookStore: webhooks,
       webhookHealth: () => controller.webhookHealth(),
       onWebhookAvailable: () => controller.triggerWebhook("http"),
+      testSiteWebhook: input => controller.testSiteWebhook(input),
       retryWebhookDelivery: input => controller.retryWebhookDelivery(input),
       retryWebhookDeliveriesBatch: input => controller.retryWebhookDeliveriesBatch(input),
       checkoutVerification: orderId => controller.checkoutVerification(orderId),

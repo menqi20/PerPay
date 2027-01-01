@@ -1,18 +1,17 @@
 import * as React from "react"
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog"
 import { cn } from "cn"
+import { primitiveSlot } from "./styled-slot"
 
+import { useDialogRoot } from "@/hooks/use-dialog-root"
 import { Button } from "@/components/ui/button"
 import { XIcon } from "lucide-react"
 
 const DialogHasCloseContext = React.createContext(false)
 
-function Dialog({ ...props }: DialogPrimitive.Root.Props) {
-  return <DialogPrimitive.Root data-slot="dialog" {...props} />
-}
-
-function DialogTrigger({ ...props }: DialogPrimitive.Trigger.Props) {
-  return <DialogPrimitive.Trigger data-slot="dialog-trigger" {...props} />
+function Dialog(props: DialogPrimitive.Root.Props) {
+  const root = useDialogRoot(props, DialogContent)
+  return root && <DialogPrimitive.Root data-slot="dialog" {...root} />
 }
 
 function DialogPortal({ ...props }: DialogPrimitive.Portal.Props) {
@@ -122,34 +121,17 @@ function DialogFooter({
   )
 }
 
-function DialogTitle({ className, ...props }: DialogPrimitive.Title.Props) {
-  return (
-    <DialogPrimitive.Title
-      data-slot="dialog-title"
-      className={cn(
-        "text-base leading-none font-medium",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const DialogTitle = primitiveSlot<DialogPrimitive.Title.Props>(
+  () => DialogPrimitive.Title,
+  "dialog-title",
+  "text-base leading-none font-medium"
+)
 
-function DialogDescription({
-  className,
-  ...props
-}: DialogPrimitive.Description.Props) {
-  return (
-    <DialogPrimitive.Description
-      data-slot="dialog-description"
-      className={cn(
-        "text-sm text-muted-foreground *:[a]:underline *:[a]:underline-offset-3 *:[a]:hover:text-foreground",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const DialogDescription = primitiveSlot<DialogPrimitive.Description.Props>(
+  () => DialogPrimitive.Description,
+  "dialog-description",
+  "text-sm text-muted-foreground *:[a]:underline *:[a]:underline-offset-3 *:[a]:hover:text-foreground"
+)
 
 export {
   Dialog,
@@ -161,5 +143,4 @@ export {
   DialogOverlay,
   DialogPortal,
   DialogTitle,
-  DialogTrigger,
 }

@@ -1,12 +1,9 @@
 import { configureTestSiteNotifications } from "./site-notification-fixture.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
 
 import type { AppDatabase } from "../src/database/database.ts";
 import { createApp } from "../src/http/app.ts";
-import type { AccountLogDetail } from "../src/infrastructure/alipay/types.ts";
+import { createdEntry, formatProviderTimestamp, ledgerPage } from "./ledger-page-fixture.ts";
 import type { LedgerEntry } from "../src/ledger/model.ts";
 import { LedgerStore } from "../src/ledger/store.ts";
 import { createOrderRequestSchema, type OrderProjection } from "../src/orders/model.ts";
@@ -15,17 +12,29 @@ import {
   ReconciliationStore,
   type ReconcileEntryResult,
 } from "../src/reconciliation/index.ts";
-import { createConfiguredHttpServices, HTTP_TEST_ADMIN_PASSWORD } from "./http-fixture.ts";
+import {
+  adminHeaders,
+  configuredHttpScenario,
+  type createConfiguredHttpServices,
+  readyPaymentRuntime,
+  type SessionAuth,
+} from "./http-fixture.ts";
 
-const ADMIN_PASSWORD = HTTP_TEST_ADMIN_PASSWORD;
-export const PUBLIC_ORIGIN = "http://localhost:6190";
+export {
+  adminHeaders as financialHeaders,
+  login,
+  PUBLIC_ORIGIN,
+  responseData,
+  responseErrorCode,
+  type SessionAuth,
+} from "./http-fixture.ts";
+
 export const API_SECRET = Buffer.alloc(32, 13).toString("base64url");
-const COLLECTION_CODE = "https://qr.alipay.com/fkx-http-contract-2026";
-
-export interface SessionAuth {
-  cookie: string;
-  csrfToken: string;
-}
+const financialScenario = configuredHttpScenario({
+  apiSecret: API_SECRET,
+  freezeIdentityClock: true,
+  collectionCodePayload: "https://qr.alipay.com/fkx-http-contract-2026",
+});
 
 export interface SettlementFixture {
   readonly order: OrderProjection;
@@ -52,15 +61,7 @@ export interface ReconciliationHttpFixture {
 export async function withHttpFixture(
   operation: (fixture: ReconciliationHttpFixture) => Promise<void>,
 ): Promise<void> {
-  const directory = mkdtempSync(join(tmpdir(), "perpay-reconciliation-http-"));
-  const baseTime = Date.now();
-  const services = await createConfiguredHttpServices({
-    directory,
-    apiSecret: API_SECRET,
-    collectionCodePayload: COLLECTION_CODE,
-    publicUrl: PUBLIC_ORIGIN,
-    identityClock: () => baseTime,
-  });
+  const { services, directory, close, baseTime } = await financialScenario();
   const { config, database, identity, settings, orders } = services;
   try {
     const ledger = new LedgerStore(database);
@@ -114,26 +115,7 @@ export async function withHttpFixture(
         reconciliation, ledger, webhookStore: webhooks,
         startedAt: new Date(0),
         clock: () => baseTime,
-        ledgerHealth: () => ({
-          enabled: true,
-          state: "healthy" as const,
-          inFlight: false,
-          lastAttemptAt: baseTime,
-          lastSuccessAt: baseTime,
-          lastErrorCode: null,
-          consecutiveFailures: 0,
-        }),
-        reconciliationHealth: () => ({
-          enabled: true,
-          state: "healthy" as const,
-          inFlight: false,
-          lastAttemptAt: baseTime,
-          lastSuccessAt: baseTime,
-          lastErrorCode: null,
-          consecutiveFailures: 0,
-          pendingOrders: 0,
-          continuationPending: false,
-        }),
+        ...readyPaymentRuntime(baseTime),
       }),
       database,
       reconciliation,
@@ -165,30 +147,8 @@ export async function withHttpFixture(
     };
     await operation(fixture);
   } finally {
-    database.close();
-    assert.equal(dirname(resolve(directory)), resolve(tmpdir()));
-    assert.ok(basename(directory).startsWith("perpay-reconciliation-http-"));
-    rmSync(directory, { recursive: true, force: true });
+    close();
   }
-}
-
-export async function login(app: ReturnType<typeof createApp>): Promise<SessionAuth> {
-  const response = await app.request("/api/admin/v1/session/login", {
-    method: "POST",
-    headers: { "content-type": "application/json", origin: PUBLIC_ORIGIN },
-    body: JSON.stringify({ password: ADMIN_PASSWORD }),
-  });
-  assert.equal(response.status, 200);
-  const cookies = response.headers.getSetCookie();
-  const sessionCookie = cookies.find((value) => value.startsWith("perpay_session="));
-  const csrfCookie = cookies.find((value) => value.startsWith("perpay_csrf="));
-  assert.ok(sessionCookie);
-  assert.ok(csrfCookie);
-  const body = await responseData<{ csrf_token: string }>(response);
-  return {
-    cookie: [sessionCookie, csrfCookie].map((value) => value.split(";", 1)[0]).join("; "),
-    csrfToken: body.csrf_token,
-  };
 }
 
 export async function postFinancial(
@@ -199,26 +159,9 @@ export async function postFinancial(
 ): Promise<Response> {
   return await app.request(path, {
     method: "POST",
-    headers: financialHeaders(auth),
+    headers: adminHeaders(auth),
     body: JSON.stringify(body),
   });
-}
-
-export function financialHeaders(auth: SessionAuth): Record<string, string> {
-  return {
-    "content-type": "application/json",
-    cookie: auth.cookie,
-    origin: PUBLIC_ORIGIN,
-    "x-csrf-token": auth.csrfToken,
-  };
-}
-
-export async function responseData<T>(response: Response): Promise<T> {
-  return ((await response.json()) as { data: T }).data;
-}
-
-export async function responseErrorCode(response: Response): Promise<string> {
-  return ((await response.json()) as { error: { code: string } }).error.code;
 }
 
 export function recordLedgerEntry(
@@ -231,60 +174,15 @@ export function recordLedgerEntry(
   direction: "CREDIT" | "DEBIT",
   providerAccountKey: string,
 ): LedgerEntry {
-  const occurredAtText = formatProviderTimestamp(occurredAt);
-  const amount = (amountCents / 100).toFixed(2);
-  const detail: AccountLogDetail = {
-    raw: {
-      account_log_id: externalEventId,
-      amount,
-      direction,
-      occurred_at: occurredAtText,
-    },
-    accountLogId: externalEventId,
-    occurredAt: occurredAtText,
-    amount,
-    direction,
-    alipayOrderNo: `platform-${externalEventId}`,
-    merchantOrderNo: null,
-    transMemo: null,
-    otherAccount: null,
-  };
-  const record = (runStartedAt: number, observedAt: number) => {
-    const run = store.startIngestRun({
-      ...window,
-      providerAccountKey,
-      pageSize: 1,
-      now: runStartedAt,
-    });
-    return store.recordPage({
-      ingestRunId: run.ingestRunId,
-      page: {
-        pageNo: 1,
-        pageSize: 1,
-        totalSize: 1,
-        hasMore: false,
-        details: [detail],
-      },
-      evidence: {
-        httpStatus: 200,
-        headers: { "alipay-request-id": `trace-${externalEventId}` },
-        body: JSON.stringify({ external_event_id: externalEventId, amount, direction }),
-        traceId: `trace-${externalEventId}`,
-        signatureVerified: true,
-      },
-      now: observedAt,
-    });
-  };
+  const record = ledgerPage(store, { ...window, providerAccountKey }, {
+    externalEventId, amountCents, occurredAt, direction, includeDirectionInEvidence: true,
+  });
   let recorded = record(startedAt, startedAt + 1);
   if (recorded.kind === "variant") {
     recorded = record(startedAt + 2, startedAt + 3);
     assert.equal(recorded.kind, "confirmed_variant");
   }
-  const normalized = recorded.normalized[0];
-  if (!normalized || normalized.kind !== "created") {
-    throw new Error(`expected a created ledger entry, received ${normalized?.kind ?? "missing"}`);
-  }
-  return normalized.entry;
+  return createdEntry(recorded);
 }
 
 export function readCount(connection: import("node:sqlite").DatabaseSync, table: string): number {
@@ -314,13 +212,6 @@ export function readText(
   const value = Object.values(row)[0];
   if (value === undefined) throw new Error("expected a text value");
   return value;
-}
-
-function formatProviderTimestamp(milliseconds: number): string {
-  const local = new Date(milliseconds + 8 * 60 * 60 * 1_000);
-  const pad = (value: number): string => String(value).padStart(2, "0");
-  return `${local.getUTCFullYear()}-${pad(local.getUTCMonth() + 1)}-${pad(local.getUTCDate())} ` +
-    `${pad(local.getUTCHours())}:${pad(local.getUTCMinutes())}:${pad(local.getUTCSeconds())}`;
 }
 
 /** All destinations are synthetic; store tests never open a network connection. */

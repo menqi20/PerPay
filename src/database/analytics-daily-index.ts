@@ -1,51 +1,22 @@
-import type { DatabaseSync, StatementSync } from "node:sqlite";
-import { setImmediate } from "node:timers/promises";
-
-import type { AppDatabase } from "./database.ts";
+import { indexRequirement, indexSavepoint, prepareRowidScan, triggerIndex } from "./index-build.ts";
 
 const DAY_MILLISECONDS = 86_400_000;
 const CHINA_OFFSET_MILLISECONDS = 8 * 3_600_000;
-const CHUNK_SIZE = 512n;
 const CURSOR_CAUGHT_UP = 9223372036854775807n;
 
-type AnalyticsBuildPhase = "orders" | "deliveries" | "ready";
-
-interface AnalyticsDailyIndexState {
-  phase: AnalyticsBuildPhase;
-  ordersLast: bigint;
-  deliveriesLast: bigint;
-  readonly maxOrderRowid: StatementSync;
-  readonly maxDeliveryRowid: StatementSync;
-  readonly appendOrders: StatementSync;
-  readonly appendDeliveries: StatementSync;
-  readonly updateCursor: StatementSync;
-}
-
-const supportCache = new WeakMap<DatabaseSync, boolean>();
-const indexStates = new WeakMap<DatabaseSync, AnalyticsDailyIndexState>();
-
 /**
- * True on real application databases (v51-v54) whose immutability triggers guarantee
+ * True on application databases whose immutability triggers guarantee
  * payment_orders.(created_at, api_client_id) and webhook_deliveries.(created_at, target_id)
  * never mutate and rows are never deleted.
  */
-export function supportsAnalyticsDailyIndex(connection: DatabaseSync): boolean {
-  const cached = supportCache.get(connection);
-  if (cached !== undefined) return cached;
-  const row = connection.prepare(`
-    SELECT (
-      EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'payment_orders_no_delete')
-      AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'payment_orders_snapshot_immutable')
-      AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'webhook_deliveries_no_delete')
-      AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'webhook_deliveries_valid_update')
-      AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'webhook_targets_no_update')
-      AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'webhook_targets_no_delete')
-    ) AS supported
-  `).get() as { supported?: number | bigint } | undefined;
-  const supported = Number(row?.supported ?? 0) === 1;
-  if (supported) supportCache.set(connection, true);
-  return supported;
-}
+const analyticsRequirement = indexRequirement(`
+  EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'payment_orders_no_delete')
+  AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'payment_orders_snapshot_immutable')
+  AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'webhook_deliveries_no_delete')
+  AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'webhook_deliveries_valid_update')
+  AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'webhook_targets_no_update')
+  AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'trigger' AND name = 'webhook_targets_no_delete')
+`);
 
 function createSchemaAndTriggersSql(): string {
   const dayExpr = (column: string) => `(${column} + ${CHINA_OFFSET_MILLISECONDS}) / ${DAY_MILLISECONDS}`;
@@ -162,165 +133,72 @@ function createSchemaAndTriggersSql(): string {
   `;
 }
 
-function getOrInitializeState(connection: DatabaseSync): AnalyticsDailyIndexState {
-  let state = indexStates.get(connection);
-  if (state) return state;
-  connection.exec("SAVEPOINT initialize_analytics_daily");
-  try {
-    connection.exec(createSchemaAndTriggersSql());
-    const maxOrderRowid = connection.prepare("SELECT COALESCE(MAX(rowid), 0) AS last FROM main.payment_orders");
-    maxOrderRowid.setReadBigInts(true);
-    const maxDeliveryRowid = connection.prepare("SELECT COALESCE(MAX(rowid), 0) AS last FROM main.webhook_deliveries");
-    maxDeliveryRowid.setReadBigInts(true);
-    const appendOrders = connection.prepare(`
-      INSERT INTO order_daily_totals (
-        day_index, api_client_id, orders_created, orders_unpaid, orders_confirmed,
-        orders_disputed, orders_ever_confirmed, current_received_amount_cents
-      )
-      SELECT (created_at + ${CHINA_OFFSET_MILLISECONDS}) / ${DAY_MILLISECONDS},
-             api_client_id,
-             COUNT(*),
-             SUM(CASE WHEN payment_status = 'UNPAID' THEN 1 ELSE 0 END),
-             SUM(CASE WHEN payment_status = 'CONFIRMED' THEN 1 ELSE 0 END),
-             SUM(CASE WHEN payment_status = 'DISPUTED' THEN 1 ELSE 0 END),
-             SUM(CASE WHEN payment_status IN ('CONFIRMED', 'DISPUTED') THEN 1 ELSE 0 END),
-             COALESCE(SUM(CASE WHEN payment_status = 'CONFIRMED' THEN received_amount_cents ELSE 0 END), 0)
-        FROM main.payment_orders NOT INDEXED
-       WHERE rowid > ? AND rowid <= ?
-       GROUP BY (created_at + ${CHINA_OFFSET_MILLISECONDS}) / ${DAY_MILLISECONDS}, api_client_id
-      ON CONFLICT(day_index, api_client_id) DO UPDATE SET
-        orders_created = orders_created + excluded.orders_created,
-        orders_unpaid = orders_unpaid + excluded.orders_unpaid,
-        orders_confirmed = orders_confirmed + excluded.orders_confirmed,
-        orders_disputed = orders_disputed + excluded.orders_disputed,
-        orders_ever_confirmed = orders_ever_confirmed + excluded.orders_ever_confirmed,
-        current_received_amount_cents = current_received_amount_cents + excluded.current_received_amount_cents
-    `);
-    const appendDeliveries = connection.prepare(`
-      INSERT INTO notification_daily_totals (
-        day_index, api_client_id, notifications_acknowledged, notifications_failed, notifications_pending
-      )
-      SELECT (delivery.created_at + ${CHINA_OFFSET_MILLISECONDS}) / ${DAY_MILLISECONDS},
-             target.api_client_id,
-             SUM(CASE WHEN delivery.status = 'ACKNOWLEDGED' THEN 1 ELSE 0 END),
-             SUM(CASE WHEN delivery.status = 'DEAD_LETTER' THEN 1 ELSE 0 END),
-             SUM(CASE WHEN delivery.status IN ('PENDING', 'LEASED', 'RETRY_WAIT') THEN 1 ELSE 0 END)
-        FROM main.webhook_deliveries AS delivery NOT INDEXED
-        CROSS JOIN main.webhook_targets AS target ON target.target_id = delivery.target_id
-       WHERE delivery.rowid > ? AND delivery.rowid <= ?
-       GROUP BY (delivery.created_at + ${CHINA_OFFSET_MILLISECONDS}) / ${DAY_MILLISECONDS}, target.api_client_id
-      ON CONFLICT(day_index, api_client_id) DO UPDATE SET
-        notifications_acknowledged = notifications_acknowledged + excluded.notifications_acknowledged,
-        notifications_failed = notifications_failed + excluded.notifications_failed,
-        notifications_pending = notifications_pending + excluded.notifications_pending
-    `);
-    const updateCursor = connection.prepare(
-      "UPDATE analytics_daily_cursor SET last_rowid = ? WHERE table_name = ?",
-    );
-    state = {
-      phase: "orders",
-      ordersLast: 0n,
-      deliveriesLast: 0n,
-      maxOrderRowid,
-      maxDeliveryRowid,
-      appendOrders,
-      appendDeliveries,
-      updateCursor,
+export const {
+  advance: indexAnalyticsDaily,
+  ensure: ensureAnalyticsDailyIndex,
+  warm: warmAnalyticsDailyIndex,
+} = triggerIndex(analyticsRequirement, connection => {
+  connection.exec(createSchemaAndTriggersSql());
+  const orders = prepareRowidScan(connection, "payment_orders", `
+    INSERT INTO order_daily_totals (
+      day_index, api_client_id, orders_created, orders_unpaid, orders_confirmed,
+      orders_disputed, orders_ever_confirmed, current_received_amount_cents
+    )
+    SELECT (created_at + ${CHINA_OFFSET_MILLISECONDS}) / ${DAY_MILLISECONDS},
+           api_client_id,
+           COUNT(*),
+           SUM(CASE WHEN payment_status = 'UNPAID' THEN 1 ELSE 0 END),
+           SUM(CASE WHEN payment_status = 'CONFIRMED' THEN 1 ELSE 0 END),
+           SUM(CASE WHEN payment_status = 'DISPUTED' THEN 1 ELSE 0 END),
+           SUM(CASE WHEN payment_status IN ('CONFIRMED', 'DISPUTED') THEN 1 ELSE 0 END),
+           COALESCE(SUM(CASE WHEN payment_status = 'CONFIRMED' THEN received_amount_cents ELSE 0 END), 0)
+      FROM main.payment_orders NOT INDEXED
+     WHERE rowid > ? AND rowid <= ?
+     GROUP BY (created_at + ${CHINA_OFFSET_MILLISECONDS}) / ${DAY_MILLISECONDS}, api_client_id
+    ON CONFLICT(day_index, api_client_id) DO UPDATE SET
+      orders_created = orders_created + excluded.orders_created,
+      orders_unpaid = orders_unpaid + excluded.orders_unpaid,
+      orders_confirmed = orders_confirmed + excluded.orders_confirmed,
+      orders_disputed = orders_disputed + excluded.orders_disputed,
+      orders_ever_confirmed = orders_ever_confirmed + excluded.orders_ever_confirmed,
+      current_received_amount_cents = current_received_amount_cents + excluded.current_received_amount_cents
+  `);
+  const deliveries = prepareRowidScan(connection, "webhook_deliveries", `
+    INSERT INTO notification_daily_totals (
+      day_index, api_client_id, notifications_acknowledged, notifications_failed, notifications_pending
+    )
+    SELECT (delivery.created_at + ${CHINA_OFFSET_MILLISECONDS}) / ${DAY_MILLISECONDS},
+           target.api_client_id,
+           SUM(CASE WHEN delivery.status = 'ACKNOWLEDGED' THEN 1 ELSE 0 END),
+           SUM(CASE WHEN delivery.status = 'DEAD_LETTER' THEN 1 ELSE 0 END),
+           SUM(CASE WHEN delivery.status IN ('PENDING', 'LEASED', 'RETRY_WAIT') THEN 1 ELSE 0 END)
+      FROM main.webhook_deliveries AS delivery NOT INDEXED
+      CROSS JOIN main.webhook_targets AS target ON target.target_id = delivery.target_id
+     WHERE delivery.rowid > ? AND delivery.rowid <= ?
+     GROUP BY (delivery.created_at + ${CHINA_OFFSET_MILLISECONDS}) / ${DAY_MILLISECONDS}, target.api_client_id
+    ON CONFLICT(day_index, api_client_id) DO UPDATE SET
+      notifications_acknowledged = notifications_acknowledged + excluded.notifications_acknowledged,
+      notifications_failed = notifications_failed + excluded.notifications_failed,
+      notifications_pending = notifications_pending + excluded.notifications_pending
+  `);
+  const updateCursor = connection.prepare(
+    "UPDATE analytics_daily_cursor SET last_rowid = ? WHERE table_name = ?",
+  );
+  return [orders, deliveries].map(scan => {
+    let last = 0n;
+    return () => {
+      // Re-read the upper bound until the triggers take over. Only publish
+      // progress if the totals and the trigger cursor were committed together.
+      const next = indexSavepoint(connection, () => {
+        const maximum = scan.maximum();
+        const end = scan.append(last, maximum);
+        const finished = end >= maximum;
+        updateCursor.run(finished ? CURSOR_CAUGHT_UP : end, scan.table);
+        return finished ? null : end;
+      });
+      if (next === null) return false;
+      last = next;
+      return true;
     };
-    connection.exec("RELEASE initialize_analytics_daily");
-  } catch (error) {
-    if (connection.isTransaction) {
-      connection.exec("ROLLBACK TO initialize_analytics_daily; RELEASE initialize_analytics_daily");
-    }
-    throw error;
-  }
-  indexStates.set(connection, state);
-  return state;
-}
-
-function advanceOneStep(connection: DatabaseSync, state: AnalyticsDailyIndexState): boolean {
-  if (state.phase === "ready") return false;
-  if (state.phase === "orders") {
-    let nextOrdersLast = state.ordersLast;
-    let nextPhase: AnalyticsBuildPhase = state.phase;
-    connection.exec("SAVEPOINT analytics_orders_slice");
-    try {
-      const maxRowid = state.maxOrderRowid.get()!.last as bigint;
-      if (nextOrdersLast < maxRowid) {
-        const end = nextOrdersLast + CHUNK_SIZE < maxRowid ? nextOrdersLast + CHUNK_SIZE : maxRowid;
-        state.appendOrders.run(nextOrdersLast, end);
-        nextOrdersLast = end;
-      }
-      if (nextOrdersLast >= maxRowid) {
-        state.updateCursor.run(CURSOR_CAUGHT_UP, "payment_orders");
-        nextPhase = "deliveries";
-      } else {
-        state.updateCursor.run(nextOrdersLast, "payment_orders");
-      }
-      connection.exec("RELEASE analytics_orders_slice");
-    } catch (error) {
-      if (connection.isTransaction) {
-        connection.exec("ROLLBACK TO analytics_orders_slice; RELEASE analytics_orders_slice");
-      }
-      throw error;
-    }
-    state.ordersLast = nextOrdersLast;
-    state.phase = nextPhase;
-    return true;
-  }
-  if (state.phase === "deliveries") {
-    let nextDeliveriesLast = state.deliveriesLast;
-    let nextPhase: AnalyticsBuildPhase = state.phase;
-    connection.exec("SAVEPOINT analytics_deliveries_slice");
-    try {
-      const maxRowid = state.maxDeliveryRowid.get()!.last as bigint;
-      if (nextDeliveriesLast < maxRowid) {
-        const end = nextDeliveriesLast + CHUNK_SIZE < maxRowid ? nextDeliveriesLast + CHUNK_SIZE : maxRowid;
-        state.appendDeliveries.run(nextDeliveriesLast, end);
-        nextDeliveriesLast = end;
-      }
-      if (nextDeliveriesLast >= maxRowid) {
-        state.updateCursor.run(CURSOR_CAUGHT_UP, "webhook_deliveries");
-        nextPhase = "ready";
-      } else {
-        state.updateCursor.run(nextDeliveriesLast, "webhook_deliveries");
-      }
-      connection.exec("RELEASE analytics_deliveries_slice");
-    } catch (error) {
-      if (connection.isTransaction) {
-        connection.exec("ROLLBACK TO analytics_deliveries_slice; RELEASE analytics_deliveries_slice");
-      }
-      throw error;
-    }
-    state.deliveriesLast = nextDeliveriesLast;
-    state.phase = nextPhase;
-    return state.phase !== "ready";
-  }
-  return false;
-}
-
-export function indexAnalyticsDaily(connection: DatabaseSync, onePage = false): boolean {
-  const existing = indexStates.get(connection);
-  if (existing?.phase === "ready") return false;
-  if (connection.isTransaction || !supportsAnalyticsDailyIndex(connection)) return false;
-  const state = existing ?? getOrInitializeState(connection);
-  if (onePage) return advanceOneStep(connection, state);
-  while (advanceOneStep(connection, state)) {
-    // Drain synchronously for direct non-async callers.
-  }
-  return false;
-}
-
-export function ensureAnalyticsDailyIndex(connection: DatabaseSync): boolean {
-  const existing = indexStates.get(connection);
-  if (existing?.phase === "ready") return true;
-  if (connection.isTransaction || !supportsAnalyticsDailyIndex(connection)) return false;
-  indexAnalyticsDaily(connection, false);
-  return indexStates.get(connection)?.phase === "ready";
-}
-
-export async function warmAnalyticsDailyIndex(database: AppDatabase): Promise<void> {
-  while (database.read((connection) => indexAnalyticsDaily(connection, true))) {
-    await setImmediate();
-  }
-}
+  });
+});

@@ -1,8 +1,10 @@
-import { assertSiteOrder, assertSiteLedger } from "../sites/admin-scope.ts";
+import { encodeEvidence } from "../infrastructure/evidence.ts";
+import { assertSiteOrder, assertSiteLedger, siteOwnsOrder } from "../sites/admin-scope.ts";
 import { readManualCandidates, type ManualCandidateQuery, type ManualCandidatePage } from "./manual-candidates.ts";
 import {
   hasOpenLedgerConflictIdentity,
   hasSettledPaymentIdentity,
+  identityStatement,
   openLedgerConflictIdentitySql,
   readPaymentHistory,
   settledPaymentIdentitySql,
@@ -11,43 +13,57 @@ import { manualLedgerBlocked, manualOrderEligibilitySql, manualProviderAccountEl
 import { normalizeListQuery, MATCH_SORT_FIELDS, EXCEPTION_SORT_FIELDS, type MatchSort, type ExceptionSort, type ListQuery, type ListPosition } from "../shared/list-query.ts";
 import { listKeyset, listSearch } from "../database/list-query.ts";
 import { randomUUID } from "node:crypto";
-import { auditContextAvailable, auditSiteContext } from "../audit/context.ts";
+import {
+  adminTransition, automaticConfirmation, checkAutomaticOrder, checkReplay, checkReversible, checkReview,
+  manualConfirmation, ReconciliationError, reverseConfirmation, toSafeInteger,
+  type FinancialDecisionInput, type ManualSettlementInput, type OperationRequest, type OrderDecisionRow,
+  type PaymentDecision,
+} from "./settlement-decision.ts";
+import { setLedgerState, writePayment } from "./payment-write.ts";
+import { orderPageReader } from "../database/order-selection.ts";
+import { assertChangedOnce, readByKey, statementFor, type StoredColumns } from "../database/statement.ts";
+import { auditOrderSnapshot } from "../audit/context.ts";
 import { appendAuditEvent } from "../database/identity-store.ts";
 import type { DatabaseSync } from "node:sqlite";
 
 import type { AppDatabase } from "../database/database.ts";
-import { queueIndex } from "../database/queue-index.ts";
-import { OrderClockError, orderClockForDatabase, type OrderClock } from "../database/order-clock.ts";
-import { SANDBOX_PROVIDER_ENDPOINT } from "../settings/model.ts";
+import type { LedgerEntryRow as StoredEntry } from "../ledger/store.ts";
+import { queueIndex } from "../database/index-build.ts";
 import {
-  MAX_ORDER_CLOCK_AHEAD_MILLISECONDS,
-  orderEventDetailsFingerprint,
-} from "../orders/model.ts";
+  advanceOrderTime,
+  CHECKOUT_DEADLINE_SQL,
+  OrderClockError,
+  orderClockForDatabase,
+  storedOrderTime,
+  type OrderTimeSource,
+} from "../database/order-clock.ts";
+import { SANDBOX_PROVIDER_ENDPOINT } from "../settings/model.ts";
+import { MAX_ORDER_CLOCK_AHEAD_MILLISECONDS } from "../orders/model.ts";
 import {
   MAX_RECONCILIATION_BATCH_SIZE,
   MAX_FINANCIAL_REASON_BYTES,
   MAX_LATE_PAYMENT_ATTRIBUTION_MILLISECONDS,
   RECONCILIATION_RULE_VERSION,
   candidateEvidence,
-  candidateFingerprint,
   financialExceptionDetailsFingerprint,
   financialOperationEvidence,
   financialExceptionFingerprint,
   financialExceptionResolutionFingerprint,
-  financialOperationFingerprint,
-  manualSettlementEvidence,
   optionalManualSettlementReasonSchema,
-  outboxPayloadFingerprint,
   type CandidateFingerprintInput,
   type FinancialException,
+  type FinancialExceptionFingerprintInput,
   type FinancialExceptionType,
   type FinancialOperation,
-  type FinancialOperationFingerprintInput,
-  type FinancialOperationType,
   type MatchCandidate,
   type PaymentMatch,
+  PAYMENT_MATCH_STATUSES,
   type PaymentMatchStatus,
 } from "./model.ts";
+
+export {
+  ReconciliationError, type ReconciliationErrorCode, type FinancialDecisionInput, type ManualSettlementInput,
+} from "./settlement-decision.ts";
 
 type DatabaseOwner = Pick<AppDatabase, "read" | "write">;
 
@@ -104,47 +120,9 @@ export interface FinancialExceptionSummary {
   readonly total: number;
 }
 
-export interface ReconciliationLedgerProjection {
-  readonly alipayAccountId?: string | null;
-  readonly alipayAccountName?: string | null;
-  readonly ledgerEntryId: string;
-  readonly externalEventId: string;
-  readonly semanticFingerprint: string;
-  readonly occurredAt: number;
-  readonly occurredAtPrecisionMilliseconds: 1 | 10 | 100 | 1_000;
-  readonly occurredAtIntervalEndExclusive: number;
-  readonly amountCents: number;
-  readonly direction: "CREDIT" | "DEBIT";
-  readonly currency: "CNY";
-  readonly alipayOrderNo: string | null;
-  readonly merchantOrderNo: string | null;
-  readonly transMemo: string | null;
-  readonly otherAccount: string | null;
-  readonly state: LedgerEntryRow["state"];
-  readonly createdAt: number;
-  readonly updatedAt: number;
-}
+export type ReconciliationLedgerProjection = ReturnType<typeof mapReviewLedger>;
 
-export interface ReconciliationOrderProjection {
-  readonly orderId: string;
-  readonly merchantOrderNo: string;
-  readonly requestedAmountCents: number;
-  readonly payableAmountCents: number;
-  readonly receivedAmountCents: number | null;
-  readonly currency: "CNY";
-  readonly productName: string;
-  readonly note: string | null;
-  readonly checkoutStatus: "OPEN" | "EXPIRED" | "CLOSED";
-  readonly paymentStatus: OrderDecisionRow["payment_status"];
-  readonly paymentBasis: OrderDecisionRow["payment_basis"];
-  readonly refundStatus: OrderDecisionRow["refund_status"];
-  readonly eligibleFrom: number;
-  readonly createdAt: number;
-  readonly expiresAt: number;
-  readonly closedAt: number | null;
-  readonly updatedAt: number;
-  readonly version: number;
-}
+export type ReconciliationOrderProjection = ReturnType<typeof mapReviewOrder>;
 
 export interface PaymentMatchDetail {
   readonly paymentMatch: PaymentMatch;
@@ -165,30 +143,6 @@ export interface PaymentMatchHistoryPage {
   readonly nextCursor: PaymentMatchHistoryCursor | null;
 }
 
-export interface FinancialDecisionInput {
-  readonly expectedClientId?: string | undefined;
-  readonly financialOperationId: string;
-  readonly paymentMatchId: string;
-  readonly actorId: string;
-  readonly reason: string;
-  readonly now?: number | undefined;
-}
-
-export interface ManualSettlementInput {
-  readonly expectedClientId?: string | undefined;
-  readonly reviewed?: {
-    readonly orderVersion: number;
-    readonly ledgerMatchCount: number;
-    readonly previousRefundOrderIds: readonly string[];
-  };
-  readonly financialOperationId: string;
-  readonly orderId: string;
-  readonly ledgerEntryId: string;
-  readonly actorId: string;
-  readonly reason?: string | null;
-  readonly now?: number | undefined;
-}
-
 export interface FinancialDecisionResult {
   readonly operation: FinancialOperation;
   readonly paymentMatch: PaymentMatch;
@@ -198,35 +152,21 @@ export interface FinancialDecisionResult {
   readonly replayed: boolean;
 }
 
-export type ReconciliationErrorCode =
-  | "candidate_not_found"
-  | "match_not_found"
-  | "match_state_conflict"
-  | "candidate_set_changed"
-  | "operation_conflict"
-  | "financial_clock_unavailable";
-
-export class ReconciliationError extends Error {
-  readonly code: ReconciliationErrorCode;
-
-  constructor(code: ReconciliationErrorCode, message: string) {
-    super(message);
-    this.name = "ReconciliationError";
-    this.code = code;
-  }
-}
-
-interface LedgerEntryRow {
-  readonly ledger_entry_id: string;
-  readonly provider_account_key: string;
-  readonly semantic_fingerprint: string;
-  readonly occurred_at: bigint | number;
-  readonly occurred_at_precision_ms: bigint | number;
-  readonly amount_cents: bigint | number;
-  readonly direction: "CREDIT" | "DEBIT";
-  readonly currency: "CNY";
-  readonly state: "UNALLOCATED" | "CANDIDATE" | "ALLOCATED" | "CONFLICT" | "ISOLATED" | "IGNORED";
-}
+// Decisions need the provider key. The review screens need the receipt details instead.
+const ledgerFacts = [
+  "ledger_entry_id", "semantic_fingerprint", "occurred_at", "occurred_at_precision_ms",
+  "amount_cents", "direction", "currency", "state",
+] as const;
+const decisionLedgerFields = [...ledgerFacts, "provider_account_key"] as const;
+const reviewLedgerFields = [
+  ...ledgerFacts, "external_event_id", "alipay_order_no", "merchant_order_no",
+  "trans_memo", "other_account", "created_at", "updated_at",
+] as const;
+type LedgerEntryRow = Pick<StoredEntry, typeof decisionLedgerFields[number]>;
+type ReviewLedgerRow = Pick<StoredEntry, typeof reviewLedgerFields[number]> & {
+  account_id?: string | null;
+  account_name?: string | null;
+};
 
 interface CandidateFactRow {
   readonly order_id: string;
@@ -238,128 +178,84 @@ interface CandidateFactRow {
   readonly payment_status: "UNPAID" | "CONFIRMED" | "DISPUTED";
 }
 
-interface CandidateRow {
-  readonly candidate_id: string;
-  readonly ledger_entry_id: string;
-  readonly order_id: string;
-  readonly slot_id: string;
-  readonly evidence_type: "AMOUNT_INFERRED";
-  readonly rule_version: bigint | number;
+type CandidateRow = StoredColumns<Omit<MatchCandidate, "evidence">> & {
   readonly evidence_json: string;
-  readonly candidate_fingerprint: string;
-  readonly status: MatchCandidate["status"];
-  readonly decided_by_operation_id: string | null;
-  readonly created_at: bigint | number;
-  readonly updated_at: bigint | number;
-  readonly decided_at: bigint | number | null;
-}
+};
 
-interface PaymentMatchRow {
-  readonly payment_match_id: string;
-  readonly ledger_entry_id: string;
-  readonly order_id: string;
-  readonly candidate_id: string | null;
-  readonly evidence_type: "AMOUNT_INFERRED" | "MANUAL";
+type PaymentMatchRow = StoredColumns<Omit<PaymentMatch, "evidence">> & {
   readonly evidence_json: string;
-  readonly status: PaymentMatch["status"];
-  readonly created_by_operation_id: string;
-  readonly resolved_by_operation_id: string | null;
-  readonly created_at: bigint | number;
-  readonly updated_at: bigint | number;
-  readonly resolved_at: bigint | number | null;
-}
+};
 
 interface PaymentMatchHistoryPageRow extends PaymentMatchRow {
   readonly list_sort_value: number | bigint;
   readonly event_sequence: bigint | number;
 }
 
-interface FinancialOperationRow {
-  readonly financial_operation_id: string;
-  readonly operation_key: string;
-  readonly request_fingerprint: string;
-  readonly operation_type: FinancialOperationType;
-  readonly actor_type: "SYSTEM" | "ADMIN";
-  readonly actor_id: string | null;
-  readonly order_id: string | null;
-  readonly ledger_entry_id: string | null;
-  readonly reverses_operation_id: string | null;
-  readonly reason: string | null;
-  readonly created_at: bigint | number;
-}
+type FinancialOperationRow = StoredColumns<FinancialOperation>;
 
-interface ExceptionRow {
-  readonly exception_id: string;
-  readonly provider_account_key: string;
-  readonly exception_type: FinancialExceptionType;
-  readonly ledger_entry_id: string | null;
-  readonly order_id: string | null;
-  readonly candidate_id: string | null;
-  readonly context_key: string;
+type ExceptionRow = StoredColumns<Omit<FinancialException, "details" | "resolution">> & {
   readonly details_json: string;
   readonly details_fingerprint: string;
-  readonly exception_fingerprint: string;
-  readonly status: "OPEN" | "RESOLVED";
-  readonly resolution_operation_id: string | null;
   readonly resolution_json: string | null;
   readonly resolution_fingerprint: string | null;
-  readonly created_at: bigint | number;
-  readonly resolved_at: bigint | number | null;
-}
+};
 
-interface OrderDecisionRow {
-  readonly order_id: string;
-  readonly merchant_order_no: string;
-  readonly product_name: string;
-  readonly note: string | null;
-  readonly requested_amount_cents: bigint | number;
-  readonly payable_amount_cents: bigint | number;
-  readonly received_amount_cents: bigint | number | null;
-  readonly currency: "CNY";
-  readonly payment_status: "UNPAID" | "CONFIRMED" | "DISPUTED";
-  readonly payment_basis: "NONE" | "INFERRED" | "MANUAL";
-  readonly refund_status: "NONE" | "PARTIAL" | "FULL";
-  readonly updated_at: bigint | number;
-  readonly version: bigint | number;
-}
-
-interface ReviewLedgerRow {
-  readonly ledger_entry_id: string;
-  readonly external_event_id: string;
-  readonly semantic_fingerprint: string;
-  readonly occurred_at: bigint | number;
-  readonly occurred_at_precision_ms: bigint | number;
-  readonly amount_cents: bigint | number;
-  readonly direction: "CREDIT" | "DEBIT";
-  readonly currency: "CNY";
-  readonly alipay_order_no: string | null;
-  readonly merchant_order_no: string | null;
-  readonly trans_memo: string | null;
-  readonly other_account: string | null;
-  readonly state: LedgerEntryRow["state"];
-  readonly created_at: bigint | number;
-  readonly updated_at: bigint | number;
-}
-
-interface ReviewOrderRow {
-  readonly order_id: string;
-  readonly merchant_order_no: string;
-  readonly requested_amount_cents: bigint | number;
-  readonly payable_amount_cents: bigint | number;
-  readonly received_amount_cents: bigint | number | null;
-  readonly currency: "CNY";
-  readonly product_name: string;
-  readonly note: string | null;
+interface ReviewOrderRow extends OrderDecisionRow {
+  readonly api_client_id: string;
+  readonly site_name: string | null;
+  readonly confirmed_at: bigint | number | null;
   readonly checkout_status: "OPEN" | "EXPIRED" | "CLOSED";
-  readonly payment_status: OrderDecisionRow["payment_status"];
-  readonly payment_basis: OrderDecisionRow["payment_basis"];
-  readonly refund_status: OrderDecisionRow["refund_status"];
   readonly eligible_from: bigint | number;
   readonly created_at: bigint | number;
   readonly expires_at: bigint | number;
   readonly closed_at: bigint | number | null;
-  readonly updated_at: bigint | number;
-  readonly version: bigint | number;
+}
+
+// All three half-open intervals must overlap. In particular, a timestamp
+// whose precision ends exactly at the slot start does not occupy that slot.
+function overlapsSlot(source: "entry" | "ledger_entries" | "bound"): string {
+  const at = source === "bound" ? "$at" : `${source}.occurred_at`;
+  const precision = source === "bound" ? "$precision" : `${source}.occurred_at_precision_ms`;
+  return `orders.eligible_from < orders.expires_at
+    AND slot.occupied_from < orders.expires_at
+    AND (slot.released_at IS NULL OR (
+      orders.eligible_from < slot.released_at AND slot.occupied_from < slot.released_at
+    ))
+    AND ${at} + ${precision} > orders.eligible_from
+    AND ${at} + ${precision} > slot.occupied_from
+    AND ${at} < orders.expires_at
+    AND (slot.released_at IS NULL OR ${at} < slot.released_at)`;
+}
+
+// A bounded index probe chooses the starting table, never a limit on matches.
+// Rare amounts are cheapest by order. For popular amounts avoid unrelated sites.
+const repeatedAmount = (amount: "?" | "ledger_entries.amount_cents") =>
+  `SELECT 1 FROM payment_orders WHERE payable_amount_cents = ${amount} LIMIT 1 OFFSET 8`;
+
+type SlotPlan = "provider" | "amount";
+function receiptSlots(plan: SlotPlan, source: "ledger_entries" | "bound") {
+  const providers = "collection_profile_provider_accounts AS profile_provider";
+  const orders = "payment_orders AS orders";
+  const bound = source === "bound";
+  return `
+    FROM ${plan === "provider" ? providers : orders}
+    CROSS JOIN amount_slots AS slot
+    CROSS JOIN ${plan === "provider" ? orders : providers}
+   WHERE profile_provider.provider_account_key = ${bound ? "$provider" : "ledger_entries.provider_account_key"}
+     AND slot.payable_amount_cents = ${bound ? "$amount" : "ledger_entries.amount_cents"}
+     AND orders.currency = ${bound ? "$currency" : "ledger_entries.currency"}
+     AND slot.collection_profile_id = profile_provider.profile_id
+     AND orders.order_id = slot.order_id
+     AND orders.collection_profile_id = slot.collection_profile_id
+     AND orders.payable_amount_cents = slot.payable_amount_cents`;
+}
+
+// IS keeps the partial unpaid-deadline index from replacing an exact order lookup.
+const unpaidOverlap = (source: "ledger_entries" | "bound") =>
+  `orders.payment_status IS 'UNPAID' AND ${overlapsSlot(source)}`;
+
+function hasMatchingSlot(plan: SlotPlan) {
+  return `EXISTS (SELECT 1 ${receiptSlots(plan, "ledger_entries")} AND ${unpaidOverlap("ledger_entries")})`;
 }
 
 // An open exception with no candidate normally waits for the administrator.
@@ -381,24 +277,10 @@ const requiresReconciliation = `
          WHERE active_candidate.ledger_entry_id = ledger_entries.ledger_entry_id
            AND active_candidate.status = 'ELIGIBLE'
       )
-      AND NOT EXISTS (
-        SELECT 1
-          FROM payment_orders AS orders
-          JOIN collection_profile_provider_accounts AS profile_provider
-            ON profile_provider.profile_id = orders.collection_profile_id
-          JOIN amount_slots AS slot ON slot.order_id = orders.order_id
-         WHERE profile_provider.provider_account_key = ledger_entries.provider_account_key
-           AND orders.currency = ledger_entries.currency
-           AND orders.payable_amount_cents = ledger_entries.amount_cents
-           AND orders.eligible_from < orders.expires_at
-           AND slot.occupied_from < orders.expires_at
-           AND (slot.released_at IS NULL OR (orders.eligible_from < slot.released_at AND slot.occupied_from < slot.released_at))
-           AND ledger_entries.occurred_at + ledger_entries.occurred_at_precision_ms > orders.eligible_from
-           AND ledger_entries.occurred_at + ledger_entries.occurred_at_precision_ms > slot.occupied_from
-           AND ledger_entries.occurred_at < orders.expires_at
-           AND (slot.released_at IS NULL OR ledger_entries.occurred_at < slot.released_at)
-           AND orders.payment_status = 'UNPAID'
-      )
+      AND NOT CASE WHEN EXISTS (${repeatedAmount("ledger_entries.amount_cents")})
+        THEN ${hasMatchingSlot("provider")}
+        ELSE ${hasMatchingSlot("amount")}
+      END
     )`;
 
 const indexPendingLedger = queueIndex("ledger_entries", `
@@ -442,622 +324,100 @@ const indexPendingLedger = queueIndex("ledger_entries", `
    WHERE rowid > ? AND rowid <= ? AND ${requiresReconciliation} ON CONFLICT DO NOTHING
 `);
 
-/** Each decision owns a short BEGIN IMMEDIATE transaction through AppDatabase.write(). */
-export class ReconciliationStore {
-  readonly #database: DatabaseOwner;
-  readonly #clock: OrderClock;
+const ordersWithSlots = `
+  FROM payment_orders AS orders
+  JOIN collection_profiles AS profile ON profile.profile_id = orders.collection_profile_id
+  JOIN collection_profile_provider_accounts AS profile_provider ON profile_provider.profile_id = profile.profile_id
+  JOIN amount_slots AS slot ON slot.order_id = orders.order_id
+`;
 
-  constructor(database: DatabaseOwner) {
-    this.#database = database;
-    this.#clock = orderClockForDatabase(database);
+interface PendingRow {
+  ledger_entry_id: string;
+  occurred_at: number | bigint;
+}
+
+function pendingReader(source: "pending" | "entry", from: string) {
+  // Keep separate plans for the first page and a range seek. The sweep uses
+  // the queue index, while order review seeks directly in the account ledger.
+  const orderedBy = `${source}.occurred_at, ${source}.ledger_entry_id`;
+  const plan = (after: boolean) => identityStatement(db => `
+    SELECT ${source}.ledger_entry_id, ${source}.occurred_at
+    ${from}
+      ${after ? `AND (${orderedBy}) > (?, ?)` : ""}
+      AND NOT ${settledPaymentIdentitySql(db, "entry", "automatic")}
+      AND NOT EXISTS (
+        SELECT 1 FROM provider_account_bindings AS source
+         WHERE source.provider_account_key = entry.provider_account_key AND source.provider_endpoint = ?
+      )
+      AND NOT ${openLedgerConflictIdentitySql(db, "entry")}
+    ORDER BY ${orderedBy}
+    LIMIT ?
+  `);
+  const first = plan(false);
+  const next = plan(true);
+  return (db: DatabaseSync, cursor: ReconciliationSweepCursor | null, limit: number, orderId?: string) => {
+    const query = cursor ? next(db) : first(db);
+    return query.all(
+      ...(orderId === undefined ? [] : [orderId]),
+      ...(cursor ? [cursor.occurredAt, cursor.ledgerEntryId] : []),
+      SANDBOX_PROVIDER_ENDPOINT,
+      limit + 1,
+    ) as unknown as PendingRow[];
+  };
+}
+
+const readPendingPage = pendingReader("pending", `
+  FROM pending_ledger AS pending CROSS JOIN ledger_entries AS entry
+ WHERE entry.ledger_entry_id = pending.ledger_entry_id
+`);
+
+const readOrderPage = pendingReader("entry", `${ordersWithSlots}
+  JOIN ledger_entries AS entry
+    ON entry.provider_account_key = profile_provider.provider_account_key
+   AND entry.direction = 'CREDIT'
+   AND entry.currency = orders.currency
+   AND entry.amount_cents = orders.payable_amount_cents
+   AND entry.occurred_at > orders.eligible_from - 1000
+   AND ${overlapsSlot("entry")}
+ WHERE orders.order_id = ? AND entry.state IN ('UNALLOCATED', 'CANDIDATE')
+`);
+
+/** Discovery and history can run against a single read-only snapshot. */
+export class ReconciliationPages {
+  readonly #reader: Pick<AppDatabase, "read">;
+
+  constructor(reader: Pick<AppDatabase, "read">) {
+    this.#reader = reader;
   }
-
-  reconcileEntry(ledgerEntryId: string, nowInput?: number): ReconcileEntryResult {
-    requireIdentifier(ledgerEntryId, "ledger entry ID");
-    const preflight = this.#database.read<ReconcileEntryResult | null>((connection) => {
-      const entry = readLedgerEntry(connection, ledgerEntryId);
-      // A new credit requires a decision. Check its source, matches and
-      // conflicts once inside the write transaction, not twice per receipt.
-      const existingOpen = entry?.state === "UNALLOCATED" && entry.direction === "CREDIT"
-        ? findOpenExceptionForLedgerEntry(connection, ledgerEntryId)
-        : null;
-      if (entry?.state === "UNALLOCATED" && entry.direction === "CREDIT" && !existingOpen) return null;
-      if (entry && connection.prepare(
-        "SELECT 1 FROM provider_account_bindings WHERE provider_account_key = ? AND provider_endpoint = ?",
-      ).get(entry.provider_account_key, SANDBOX_PROVIDER_ENDPOINT)) {
-        return { kind: "ignored", ledgerEntryId };
-      }
-      if (
-        !entry ||
-        entry.state === "CONFLICT" ||
-        entry.state === "ISOLATED" ||
-        entry.state === "IGNORED" ||
-        hasOpenLedgerConflict(connection, ledgerEntryId) ||
-        entry.direction === "DEBIT"
-      ) {
-        return { kind: "ignored", ledgerEntryId };
-      }
-      const activeMatch = readActiveMatchForEntry(connection, ledgerEntryId);
-      if (activeMatch) {
-        return { kind: "allocated", ledgerEntryId, paymentMatchId: activeMatch.paymentMatchId };
-      }
-      if (entry.state === "ALLOCATED") return null;
-      if (hasSettledPaymentIdentity(connection, ledgerEntryId, "automatic")) {
-        return { kind: "ignored", ledgerEntryId };
-      }
-      if (existingOpen) {
-        const hasEligibleCandidate = connection.prepare(
-          "SELECT 1 FROM match_candidates WHERE ledger_entry_id = ? AND status = 'ELIGIBLE' LIMIT 1",
-        ).get(ledgerEntryId) !== undefined;
-        if (!hasEligibleCandidate && readCandidateFacts(connection, entry).length === 0) {
-          return { kind: "unmatched", ledgerEntryId, exceptionId: existingOpen.exceptionId };
-        }
-      }
-      return null;
-    });
-    if (preflight !== null) return preflight;
-    return this.#database.write((connection) => {
-      const entry = readLedgerEntry(connection, ledgerEntryId);
-      // Historical identity belongs to the immutable source binding, even if
-      // the owning account has since switched to a production application.
-      if (entry && connection.prepare(
-        "SELECT 1 FROM provider_account_bindings WHERE provider_account_key = ? AND provider_endpoint = ?",
-      ).get(entry.provider_account_key, SANDBOX_PROVIDER_ENDPOINT)) {
-        return { kind: "ignored", ledgerEntryId };
-      }
-      if (
-        !entry ||
-        entry.state === "CONFLICT" ||
-        entry.state === "ISOLATED" ||
-        entry.state === "IGNORED" ||
-        hasOpenLedgerConflict(connection, ledgerEntryId)
-      ) {
-        return { kind: "ignored", ledgerEntryId };
-      }
-
-      // Outgoing funds are retained as ledger evidence, not payment-match work.
-      // This also leaves previously allocated legacy refund debits untouched.
-      if (entry.direction === "DEBIT") return { kind: "ignored", ledgerEntryId };
-
-      const activeMatch = readActiveMatchForEntry(connection, ledgerEntryId);
-      if (activeMatch) {
-        return { kind: "allocated", ledgerEntryId, paymentMatchId: activeMatch.paymentMatchId };
-      }
-      if (entry.state === "ALLOCATED") {
-        throw new ReconciliationError("match_state_conflict", "allocated ledger entry has no active match");
-      }
-      // A different source copy already represents this payment. Keep its
-      // immutable evidence, but never create a second settlement or candidate.
-      if (hasSettledPaymentIdentity(connection, ledgerEntryId, "automatic")) return { kind: "ignored", ledgerEntryId };
-
-      const now = financialNow(connection, nowInput, this.#clock);
-      const settledOrderOverlap = readSettledOrderOverlap(connection, entry);
-      const facts = readCandidateFacts(connection, entry);
-      const candidates = facts
-        .map((fact) => ensureCandidate(connection, entry, fact, now))
-        .filter((candidate) => candidate.status === "ELIGIBLE");
-      supersedeStaleEligibleCandidates(connection, entry, new Set(candidates.map((item) => item.candidateId)), now);
-
-      if (candidates.length === 0) {
-        setLedgerState(connection, entry, "UNALLOCATED", now);
-        const existingOpen = findOpenExceptionForLedgerEntry(connection, ledgerEntryId);
-        if (existingOpen) {
-          return { kind: "unmatched", ledgerEntryId, exceptionId: existingOpen.exceptionId };
-        }
-        const classification = classifyUnmatchedCredit(connection, entry, settledOrderOverlap);
-        const exception = ensureException(connection, {
-          providerAccountKey: entry.provider_account_key,
-          exceptionType: classification.exceptionType,
-          ledgerEntryId,
-          orderId: classification.orderId,
-          candidateId: null,
-          contextKey: classification.contextKey,
-          details: classification.details,
-          now,
-        });
-        return { kind: "unmatched", ledgerEntryId, exceptionId: exception.exceptionId };
-      }
-
-      if (candidates.length > 1) {
-        setLedgerState(connection, entry, "CANDIDATE", now);
-        const existingOpen = findOpenExceptionForLedgerEntry(connection, ledgerEntryId);
-        if (existingOpen) {
-          return {
-            kind: "ambiguous",
-            ledgerEntryId,
-            candidateIds: Object.freeze(candidates.map((candidate) => candidate.candidateId)),
-            exceptionId: existingOpen.exceptionId,
-          };
-        }
-        const exception = ensureException(connection, {
-          providerAccountKey: entry.provider_account_key,
-          exceptionType: "AMBIGUOUS_MATCH",
-          ledgerEntryId,
-          orderId: null,
-          candidateId: null,
-          contextKey: `rule:${RECONCILIATION_RULE_VERSION}`,
-          details: { candidate_count: candidates.length },
-          now,
-        });
-        return {
-          kind: "ambiguous",
-          ledgerEntryId,
-          candidateIds: Object.freeze(candidates.map((candidate) => candidate.candidateId)),
-          exceptionId: exception.exceptionId,
-        };
-      }
-
-      const candidate = candidates[0];
-      if (!candidate) throw new Error("candidate disappeared");
-      if (settledOrderOverlap.count > 0) {
-        setLedgerState(connection, entry, "UNALLOCATED", now);
-        const existingOpen = findOpenExceptionForLedgerEntry(connection, ledgerEntryId);
-        if (existingOpen) {
-          return { kind: "unmatched", ledgerEntryId, exceptionId: existingOpen.exceptionId };
-        }
-        const classification = duplicatePaymentClassification(settledOrderOverlap);
-        const exception = ensureException(connection, {
-          providerAccountKey: entry.provider_account_key,
-          exceptionType: classification.exceptionType,
-          ledgerEntryId,
-          orderId: classification.orderId,
-          candidateId: null,
-          contextKey: classification.contextKey,
-          details: classification.details,
-          now,
-        });
-        return { kind: "unmatched", ledgerEntryId, exceptionId: exception.exceptionId };
-      }
-      return autoSettleCandidate(connection, entry, candidate, now);
-    });
-  }
-
-  reconcilePending(limit = MAX_RECONCILIATION_BATCH_SIZE, nowInput?: number): ReconciliationBatchResult {
-    validateBatchLimit(limit);
-    const page = this.pendingLedgerPage(null, limit);
-    const results = page.ledgerEntryIds.map((ledgerEntryId) => this.reconcileEntry(ledgerEntryId, nowInput));
-    return Object.freeze({
-      processed: results.length,
-      results: Object.freeze(results),
-      hasMore: page.hasMore,
-    });
-  }
-
-  indexPendingPage(): boolean {
-    return this.#database.read((connection) => indexPendingLedger(connection, true));
-  }
-
-  pendingLedgerPage(
-    cursor: ReconciliationSweepCursor | null,
-    limit = MAX_RECONCILIATION_BATCH_SIZE,
-  ): PendingLedgerPage {
-    validateBatchLimit(limit);
-    if (cursor !== null) {
-      requireIdentifier(cursor.ledgerEntryId, "reconciliation cursor ledger entry ID");
-      if (!Number.isSafeInteger(cursor.occurredAt) || cursor.occurredAt < 0) {
-        throw new RangeError("reconciliation cursor occurrence is invalid");
-      }
-    }
-    const rows = this.#database.read((connection) => {
-      indexPendingLedger(connection);
-      return connection.prepare(
-        `SELECT pending.ledger_entry_id, pending.occurred_at
-           FROM pending_ledger AS pending CROSS JOIN ledger_entries
-          WHERE ledger_entries.ledger_entry_id = pending.ledger_entry_id
-            ${cursor ? "AND (pending.occurred_at, pending.ledger_entry_id) > (?, ?)" : ""}
-            AND NOT ${settledPaymentIdentitySql(connection, "ledger_entries", "automatic")}
-            AND NOT EXISTS (
-              SELECT 1 FROM provider_account_bindings AS source
-               WHERE source.provider_account_key = ledger_entries.provider_account_key
-                 AND source.provider_endpoint = ?
-            )
-            AND NOT ${openLedgerConflictIdentitySql(connection, "ledger_entries")}
-          ORDER BY pending.occurred_at, pending.ledger_entry_id
-          LIMIT ?`,
-      ).all(
-        ...(cursor ? [cursor.occurredAt, cursor.ledgerEntryId] : []),
-        SANDBOX_PROVIDER_ENDPOINT,
-        limit + 1,
-      ) as unknown as Array<{ ledger_entry_id: string; occurred_at: bigint | number }>;
-    });
-    const selected = rows.slice(0, limit);
-    const last = selected.at(-1);
-    return Object.freeze({
-      ledgerEntryIds: Object.freeze(selected.map((row) => row.ledger_entry_id)),
-      nextCursor: last
-        ? Object.freeze({
-          occurredAt: toSafeInteger(last.occurred_at, "reconciliation cursor occurrence"),
-          ledgerEntryId: last.ledger_entry_id,
-        })
-        : null,
-      hasMore: rows.length > limit,
-    });
-  }
-
-  reconcileOrder(
-    orderId: string,
-    limit = MAX_RECONCILIATION_BATCH_SIZE,
-    nowInput?: number,
-    cursor: ReconciliationSweepCursor | null = null,
-    deadline = Infinity,
-  ): ReconciliationBatchResult & { readonly nextCursor: ReconciliationSweepCursor | null } {
-    requireIdentifier(orderId, "order ID");
-    validateBatchLimit(limit);
-    const rows = this.#database.read((connection) =>
-      (connection
-        .prepare(
-          `SELECT entry.ledger_entry_id, entry.occurred_at
-             FROM payment_orders AS orders
-             JOIN collection_profiles AS profile
-               ON profile.profile_id = orders.collection_profile_id
-             JOIN collection_profile_provider_accounts AS profile_provider
-               ON profile_provider.profile_id = profile.profile_id
-             JOIN amount_slots AS slot ON slot.order_id = orders.order_id
-             JOIN ledger_entries AS entry
-               ON entry.provider_account_key = profile_provider.provider_account_key
-              AND entry.direction = 'CREDIT'
-              AND entry.currency = orders.currency
-              AND entry.amount_cents = orders.payable_amount_cents
-              AND entry.occurred_at > orders.eligible_from - 1000
-              AND orders.eligible_from < orders.expires_at
-              AND slot.occupied_from < orders.expires_at
-              AND (slot.released_at IS NULL OR (orders.eligible_from < slot.released_at AND slot.occupied_from < slot.released_at))
-              AND entry.occurred_at + entry.occurred_at_precision_ms > orders.eligible_from
-              AND entry.occurred_at + entry.occurred_at_precision_ms > slot.occupied_from
-              AND entry.occurred_at < orders.expires_at
-              AND (slot.released_at IS NULL OR entry.occurred_at < slot.released_at)
-            WHERE orders.order_id = ?
-              ${cursor ? "AND (entry.occurred_at, entry.ledger_entry_id) > (?, ?)" : ""}
-              AND entry.state IN ('UNALLOCATED', 'CANDIDATE')
-              AND NOT ${settledPaymentIdentitySql(connection, "entry", "automatic")}
-              AND NOT EXISTS (
-                SELECT 1 FROM provider_account_bindings AS source
-                 WHERE source.provider_account_key = entry.provider_account_key
-                   AND source.provider_endpoint = ?
-              )
-              AND NOT ${openLedgerConflictIdentitySql(connection, "entry")}
-            ORDER BY entry.occurred_at, entry.ledger_entry_id
-            LIMIT ?`,
-        )
-        .all(orderId, ...(cursor ? [cursor.occurredAt, cursor.ledgerEntryId] : []), SANDBOX_PROVIDER_ENDPOINT, limit + 1) as
-          Array<{ ledger_entry_id: string; occurred_at: number | bigint }>),
-    );
-    const results: ReconcileEntryResult[] = [];
-    for (const row of rows) {
-      results.push(this.reconcileEntry(row.ledger_entry_id, nowInput));
-      if (results.length === limit || performance.now() >= deadline) break;
-    }
-    const last = rows[results.length - 1];
-    const hasMore = results.length < rows.length;
-    return Object.freeze({
-      processed: results.length,
-      results: Object.freeze(results),
-      hasMore,
-      nextCursor: hasMore && last ? {
-        occurredAt: toSafeInteger(last.occurred_at, "order reconciliation cursor occurrence"),
-        ledgerEntryId: last.ledger_entry_id,
-      } : null,
-    });
-  }
-
 
   manualOrderPage(query: ManualCandidateQuery, now = Date.now()): ManualCandidatePage<ReconciliationOrderProjection> | null {
-    return this.#database.read(connection => {
+    return this.#reader.read(connection => {
       const page = readManualCandidates(connection, "orders", query);
       if (!page) return null;
-      const rows = connection.prepare(REVIEW_ORDER_COLUMNS + " WHERE order_id IN (SELECT value FROM json_each(?))")
-        .all(JSON.stringify(page.selections.map(item => item.id))) as unknown as ReviewOrderRow[];
-      const records = new Map(rows.map(row => {
-        const order = mapReviewOrder(row);
-        return [row.order_id, order.checkoutStatus === "OPEN" && order.expiresAt <= now
-          ? { ...order, checkoutStatus: "EXPIRED" as const } : order] as const;
-      }));
-      return { items: page.selections.map(item => ({record: records.get(item.id)!, recommendation: item.recommendation})), nextPosition: page.nextPosition };
+      const orders = readReviewOrders(connection, page.selections.map(item => item.id));
+      const items = page.selections.map(({ id, recommendation }) => {
+        const order = orders.get(id) ?? invalidState("manual order is missing");
+        const record = order.checkout_status === "OPEN" && order.expires_at <= now
+          ? { ...order, checkout_status: "EXPIRED" as const } : order;
+        return { record, recommendation };
+      });
+      return { items, nextPosition: page.nextPosition };
     });
   }
+
   manualLedgerPage(query: ManualCandidateQuery): ManualCandidatePage<ReconciliationLedgerProjection> | null {
-    return this.#database.read(connection => {
+    return this.#reader.read(connection => {
+      if (query.siteClientId && query.contextId && !siteOwnsOrder(connection, query.siteClientId, query.contextId)) {
+        return null;
+      }
       const page = readManualCandidates(connection, "ledger-entries", query);
       if (!page) return null;
-      const rows = connection.prepare(`
-        SELECT entry.*, generation.account_id, account.name AS account_name
-          FROM ledger_entries entry
-          LEFT JOIN alipay_account_generations generation USING (provider_account_key)
-          LEFT JOIN alipay_accounts account ON account.account_id = generation.account_id
-         WHERE entry.ledger_entry_id IN (SELECT value FROM json_each(?))`)
-        .all(JSON.stringify(page.selections.map(item => item.id))) as unknown as
-          Array<ReviewLedgerRow & { account_id: string | null; account_name: string | null }>;
-      const records = new Map(rows.map(row => [row.ledger_entry_id, {
-        ...mapReviewLedger(row), alipayAccountId: row.account_id, alipayAccountName: row.account_name,
-      }]));
-      return { items: page.selections.map(item => ({record: records.get(item.id)!, recommendation: item.recommendation})), nextPosition: page.nextPosition };
-    });
-  }
-
-  settleManually(input: ManualSettlementInput): FinancialDecisionResult {
-    const reason = validateManualSettlementInput(input);
-    return this.#database.write((connection) => {
-      assertSiteOrder(connection, input.expectedClientId, input.orderId);
-      const now = financialNow(connection, input.now, this.#clock);
-      const existingOperation = readOperation(connection, input.financialOperationId);
-      const existingMatch = existingOperation?.operationType === "MANUAL_SETTLEMENT"
-        ? readPaymentMatchByCreationOperation(connection, existingOperation.financialOperationId)
-        : null;
-      const paymentMatchId = existingMatch?.paymentMatchId ?? randomUUID();
-      const operationInput: FinancialOperationFingerprintInput = {
-        operationType: "MANUAL_SETTLEMENT",
-        actorType: "ADMIN",
-        actorId: input.actorId,
-        orderId: input.orderId,
-        ledgerEntryId: input.ledgerEntryId,
-        candidateId: null,
-        paymentMatchId,
-        reversesOperationId: null,
-        reason,
-      };
-      const replay = readDecisionReplay(connection, input.financialOperationId, operationInput);
-      if (replay) return decisionResult(connection, replay, paymentMatchId, true);
-
-      assertSiteLedger(connection, input.expectedClientId, input.ledgerEntryId);
-      const entry = requireLedgerEntry(connection, input.ledgerEntryId);
-      const order = requireOrderDecision(connection, input.orderId);
-      const history = readPaymentHistory(connection, input.ledgerEntryId);
-      const reviewed = input.reviewed;
-      if (reviewed && (
-        reviewed.orderVersion !== Number(order.version) ||
-        reviewed.ledgerMatchCount !== history.ledgerMatchCount ||
-        reviewed.previousRefundOrderIds.length !== history.previousRefundOrderIds.length ||
-        history.previousRefundOrderIds.some((id) => !reviewed.previousRefundOrderIds.includes(id))
-      )) {
-        throw new ReconciliationError("match_state_conflict", "order or ledger association changed after review");
-      }
-      if (
-        entry.currency !== order.currency ||
-        manualLedgerBlocked(connection, entry.ledger_entry_id) ||
-        !connection.prepare(`SELECT 1 FROM payment_orders AS orders WHERE orders.order_id = ? AND ${manualOrderEligibilitySql("orders")}`).get(order.order_id) ||
-        ((order.payment_status === "DISPUTED" || history.previousRefundOrderIds.length > 0) && reason === null) ||
-        !manualOrderUsesProviderAccount(connection, order.order_id, entry.ledger_entry_id)
-      ) {
-        throw new ReconciliationError("match_state_conflict", "manual settlement facts are not eligible");
-      }
-
-      supersedeStaleEligibleCandidates(connection, entry, new Set(), now);
-      const operation = insertFinancialOperation(connection, {
-        financialOperationId: input.financialOperationId,
-        operationKey: `admin:${input.financialOperationId}`,
-        fingerprintInput: operationInput,
-        orderId: order.order_id,
-        ledgerEntryId: entry.ledger_entry_id,
-        reversesOperationId: null,
-        reason,
-        now,
-      });
-      const receivedAmountCents = toSafeInteger(entry.amount_cents, "ledger amount");
-      postAccountingTransaction(connection, {
-        operation,
-        orderId: order.order_id,
-        ledgerEntryId: entry.ledger_entry_id,
-        transactionType: "SETTLEMENT",
-        amountCents: receivedAmountCents,
-        debitAccount: "PROVIDER_CASH",
-        creditAccount: "ORDER_SETTLEMENT",
-        now,
-      });
-      const evidence = manualSettlementEvidence({
-        financialOperationId: operation.financialOperationId,
-        actorId: input.actorId,
-        reason,
-      });
-      assertChangedOnce(
-        connection
-          .prepare(
-            `INSERT INTO payment_matches(
-               payment_match_id, ledger_entry_id, order_id, candidate_id,
-               match_role, evidence_type, evidence_json, status,
-               created_by_operation_id, resolved_by_operation_id,
-               created_at, updated_at, resolved_at
-             ) VALUES (?, ?, ?, NULL, 'PRIMARY_SETTLEMENT', 'MANUAL', ?,
-                       'SETTLED', ?, ?, ?, ?, ?)`,
-          )
-          .run(
-            paymentMatchId,
-            entry.ledger_entry_id,
-            order.order_id,
-            JSON.stringify(evidence),
-            operation.financialOperationId,
-            operation.financialOperationId,
-            now,
-            now,
-            now,
-          ).changes,
-        "manual payment match insert",
-      );
-      setLedgerState(connection, entry, "ALLOCATED", now);
-      const nextVersion = updateOrderPayment(connection, {
-        order,
-        paymentStatus: "CONFIRMED",
-        paymentBasis: "MANUAL",
-        receivedAmountCents,
-        now,
-      });
-      insertOrderEvent(connection, {
-        orderId: order.order_id,
-        sequence: nextVersion,
-        type: "PAYMENT_CONFIRMED",
-        now,
-        details: {
-          financial_operation_id: operation.financialOperationId,
-          payment_match_id: paymentMatchId,
-          evidence_type: "MANUAL",
-        },
-      });
-      insertOutboxEvent(connection, {
-        operation,
-        order: {
-          ...order,
-          received_amount_cents: BigInt(receivedAmountCents),
-          payment_status: "CONFIRMED",
-          payment_basis: "MANUAL",
-          version: nextVersion,
-        },
-        eventType: "PAYMENT_CONFIRMED",
-        eventDetails: {
-          payment_match_id: paymentMatchId,
-          evidence_type: "MANUAL",
-        },
-        now,
-      });
-      resolveEntryExceptions(
-        connection,
-        entry.ledger_entry_id,
-        operation,
-        "manually_settled",
-        paymentMatchId,
-        now,
-      );
-      if (order.payment_status === "DISPUTED") {
-        resolveOrderDisputes(connection, operation, paymentMatchId, now);
-      }
-      return decisionResult(connection, operation, paymentMatchId, false);
-    });
-  }
-
-  reverseSettlement(input: FinancialDecisionInput): FinancialDecisionResult {
-    validateDecisionInput(input);
-    return this.#database.write((connection) => {
-      const now = financialNow(connection, input.now, this.#clock);
-      const match = readPaymentMatch(connection, input.paymentMatchId);
-      if (!match) throw new ReconciliationError("match_not_found", "payment match does not exist");
-      assertSiteOrder(connection, input.expectedClientId, match.orderId);
-      const existingOperation = readOperation(connection, input.financialOperationId);
-      const reversesOperationId = existingOperation?.operationType === "REVERSE_SETTLEMENT"
-        ? existingOperation.reversesOperationId
-        : match.resolvedByOperationId;
-      const operationInput: FinancialOperationFingerprintInput = {
-        operationType: "REVERSE_SETTLEMENT",
-        actorType: "ADMIN",
-        actorId: input.actorId,
-        orderId: match.orderId,
-        ledgerEntryId: match.ledgerEntryId,
-        candidateId: match.candidateId,
-        paymentMatchId: match.paymentMatchId,
-        reversesOperationId,
-        reason: input.reason,
-      };
-      const replay = readDecisionReplay(connection, input.financialOperationId, operationInput);
-      if (replay) return decisionResult(connection, replay, match.paymentMatchId, true);
-      if (match.status !== "SETTLED" || match.resolvedByOperationId === null) {
-        throw new ReconciliationError("match_state_conflict", "only a settled match can be reversed");
-      }
-      const entry = requireLedgerEntry(connection, match.ledgerEntryId);
-      assertSiteLedger(connection, input.expectedClientId, match.ledgerEntryId);
-      const order = requireOrderDecision(connection, match.orderId);
-      if (entry.state !== "ALLOCATED" || order.payment_status !== "CONFIRMED") {
-        throw new ReconciliationError("match_state_conflict", "settlement facts have changed");
-      }
-
-      const operation = insertFinancialOperation(connection, {
-        financialOperationId: input.financialOperationId,
-        operationKey: `admin:${input.financialOperationId}`,
-        fingerprintInput: operationInput,
-        orderId: match.orderId,
-        ledgerEntryId: match.ledgerEntryId,
-        reversesOperationId: match.resolvedByOperationId,
-        reason: input.reason,
-        now,
-      });
-      postAccountingTransaction(connection, {
-        operation,
-        orderId: match.orderId,
-        ledgerEntryId: match.ledgerEntryId,
-        transactionType: "REVERSAL",
-        amountCents: toSafeInteger(order.received_amount_cents, "received amount"),
-        debitAccount: "ORDER_SETTLEMENT",
-        creditAccount: "PROVIDER_CASH",
-        now,
-      });
-      assertChangedOnce(
-        connection
-          .prepare(
-            `UPDATE payment_matches
-                SET status = 'REVERSED', resolved_by_operation_id = ?,
-                    updated_at = ?, resolved_at = ?
-              WHERE payment_match_id = ? AND status = 'SETTLED'`,
-          )
-          .run(operation.financialOperationId, now, now, match.paymentMatchId).changes,
-        "payment match reversal",
-      );
-      setLedgerState(connection, entry, "CONFLICT", now);
-      const nextVersion = updateOrderPayment(connection, {
-        order,
-        paymentStatus: "DISPUTED",
-        paymentBasis: order.payment_basis,
-        receivedAmountCents: toSafeInteger(order.received_amount_cents, "received amount"),
-        now,
-      });
-      insertOrderEvent(connection, {
-        orderId: order.order_id,
-        sequence: nextVersion,
-        type: "PAYMENT_DISPUTED",
-        now,
-        details: {
-          financial_operation_id: operation.financialOperationId,
-          payment_match_id: match.paymentMatchId,
-        },
-      });
-      insertOutboxEvent(connection, {
-        operation,
-        order: { ...order, payment_status: "DISPUTED", payment_basis: order.payment_basis, version: nextVersion },
-        eventType: "PAYMENT_DISPUTED",
-        eventDetails: { payment_match_id: match.paymentMatchId },
-        now,
-      });
-      ensureException(connection, {
-        providerAccountKey: entry.provider_account_key,
-        exceptionType: "RECONCILIATION_CONFLICT",
-        ledgerEntryId: entry.ledger_entry_id,
-        orderId: order.order_id,
-        candidateId: match.candidateId,
-        contextKey: operation.financialOperationId,
-        details: { reason: "settlement_reversed", payment_match_id: match.paymentMatchId },
-        now,
-      });
-      return decisionResult(connection, operation, match.paymentMatchId, false);
-    });
-  }
-
-  candidate(candidateId: string): MatchCandidate | null {
-    requireIdentifier(candidateId, "candidate ID");
-    return this.#database.read((connection) => readCandidate(connection, candidateId));
-  }
-
-  paymentMatch(paymentMatchId: string): PaymentMatch | null {
-    requireIdentifier(paymentMatchId, "payment match ID");
-    return this.#database.read((connection) => readPaymentMatch(connection, paymentMatchId));
-  }
-
-  paymentMatchDetail(paymentMatchId: string): PaymentMatchDetail | null {
-    requireIdentifier(paymentMatchId, "payment match ID");
-    return this.#database.read((connection) => {
-      const paymentMatch = readPaymentMatch(connection, paymentMatchId);
-      return paymentMatch ? requirePaymentMatchDetail(connection, paymentMatch) : null;
-    });
-  }
-
-  paymentMatchDetailsForOrder(orderId: string): readonly PaymentMatchDetail[] {
-    requireIdentifier(orderId, "order ID");
-    return this.#database.read((connection) => {
-      const rows = connection
-        .prepare(
-          `SELECT payment_match_id, ledger_entry_id, order_id, candidate_id,
-                  evidence_type, evidence_json, status, created_by_operation_id,
-                  resolved_by_operation_id, created_at, updated_at, resolved_at
-             FROM payment_matches
-            WHERE order_id = ?
-            ORDER BY created_at DESC, payment_match_id DESC`,
-        )
-        .all(orderId) as unknown as PaymentMatchRow[];
-      return readPaymentMatchDetails(connection, rows.map(mapPaymentMatch));
+      const records = readAccountLedgerEntries(connection, page.selections.map(item => item.id));
+      const items = page.selections.map(({ id, recommendation }) => ({
+        record: records.get(id) ?? invalidState("manual ledger entry is missing"),
+        recommendation,
+      }));
+      return { items, nextPosition: page.nextPosition };
     });
   }
 
@@ -1067,7 +427,7 @@ export class ReconciliationStore {
     limit = 100,
     requestedQuery?: ListQuery<MatchSort>,
   ): PaymentMatchHistoryPage {
-    if (!PAYMENT_MATCH_STATUSES.has(status)) {
+    if (!PAYMENT_MATCH_STATUSES.includes(status)) {
       throw new RangeError("payment match history status is invalid");
     }
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1_000) {
@@ -1079,7 +439,7 @@ export class ReconciliationStore {
       }
     }
     const query = normalizeListQuery(requestedQuery, MATCH_SORT_FIELDS, "event_sequence", "asc");
-    return this.#database.read((connection) => {
+    return this.#reader.read((connection) => {
       const columns = {event_sequence: "match_event.event_sequence", created_at: "payment_match.created_at", amount_cents: "entry.amount_cents"};
       const expression = columns[query.sortBy];
       const position = cursor?.position ?? (cursor ? {value: cursor.eventSequence, keys: ["\uffff"]} : null);
@@ -1127,6 +487,243 @@ export class ReconciliationStore {
       });
     });
   }
+}
+
+/** Each decision owns a short BEGIN IMMEDIATE transaction through AppDatabase.write(). */
+export class ReconciliationStore extends ReconciliationPages {
+  readonly #database: DatabaseOwner;
+  readonly #clock: OrderTimeSource;
+
+  constructor(database: DatabaseOwner, simulatedTime?: () => number) {
+    super(database);
+    this.#database = database;
+    this.#clock = orderClockForDatabase(database, simulatedTime);
+  }
+
+  reconcileEntry(ledgerEntryId: string, nowInput?: number): ReconcileEntryResult {
+    requireIdentifier(ledgerEntryId, "ledger entry ID");
+    const preflight = this.#database.read(db => reconciliationTarget(db, ledgerEntryId, "preflight"));
+    if ("kind" in preflight) return preflight;
+
+    return this.#database.write((connection) => {
+      // Re-read under the write lock. Another decision may have won since preflight.
+      const entry = reconciliationTarget(connection, ledgerEntryId, "write");
+      if ("kind" in entry) return entry;
+
+      const now = financialNow(connection, nowInput, this.#clock);
+      const slots = receiptReader(connection, entry);
+      const settledOrderOverlap = slots.settled();
+      const candidates = slots.candidates()
+        .map((fact) => ensureCandidate(connection, entry, fact, now))
+        .filter((candidate) => candidate.status === "ELIGIBLE");
+      const candidateIds = candidates.map(candidate => candidate.candidateId);
+      supersedeStaleEligibleCandidates(connection, entry, new Set(candidateIds), now);
+
+      if (candidates.length === 1) {
+        const candidate = candidates[0];
+        if (!candidate) throw new Error("candidate disappeared");
+        if (settledOrderOverlap.count === 0) return autoSettleCandidate(connection, entry, candidate, now, slots);
+      }
+
+      const ambiguous = candidates.length > 1;
+      setLedgerState(connection, entry, ambiguous ? "CANDIDATE" : "UNALLOCATED", now);
+      let exception = findOpenExceptionForLedgerEntry(connection, ledgerEntryId);
+      if (!exception) {
+        const classification = ambiguous ? {
+          exceptionType: "AMBIGUOUS_MATCH" as const,
+          orderId: null,
+          contextKey: `rule:${RECONCILIATION_RULE_VERSION}`,
+          details: { candidate_count: candidates.length },
+        } : classifyUnmatchedCredit(connection, entry, settledOrderOverlap, slots);
+        exception = ensureException(connection, {
+          providerAccountKey: entry.provider_account_key,
+          ledgerEntryId,
+          candidateId: null,
+          ...classification,
+          now,
+        });
+      }
+      const { exceptionId } = exception;
+      return ambiguous
+        ? { kind: "ambiguous", ledgerEntryId, candidateIds: Object.freeze(candidateIds), exceptionId }
+        : { kind: "unmatched", ledgerEntryId, exceptionId };
+    });
+  }
+
+  reconcilePending(limit = MAX_RECONCILIATION_BATCH_SIZE, nowInput?: number): ReconciliationBatchResult {
+    validateBatchLimit(limit);
+    const page = this.pendingLedgerPage(null, limit);
+    const results = page.ledgerEntryIds.map((ledgerEntryId) => this.reconcileEntry(ledgerEntryId, nowInput));
+    return Object.freeze({
+      processed: results.length,
+      results: Object.freeze(results),
+      hasMore: page.hasMore,
+    });
+  }
+
+  indexPendingPage(): boolean {
+    return this.#database.read((connection) => indexPendingLedger(connection, true));
+  }
+
+  pendingLedgerPage(
+    cursor: ReconciliationSweepCursor | null,
+    limit = MAX_RECONCILIATION_BATCH_SIZE,
+  ): PendingLedgerPage {
+    validateBatchLimit(limit);
+    if (cursor !== null) {
+      requireIdentifier(cursor.ledgerEntryId, "reconciliation cursor ledger entry ID");
+      if (!Number.isSafeInteger(cursor.occurredAt) || cursor.occurredAt < 0) {
+        throw new RangeError("reconciliation cursor occurrence is invalid");
+      }
+    }
+    const rows = this.#database.read((connection) => {
+      indexPendingLedger(connection);
+      return readPendingPage(connection, cursor, limit);
+    });
+    const selected = rows.slice(0, limit);
+    const last = selected.at(-1);
+    return Object.freeze({
+      ledgerEntryIds: Object.freeze(selected.map((row) => row.ledger_entry_id)),
+      nextCursor: last
+        ? Object.freeze({
+          occurredAt: toSafeInteger(last.occurred_at, "reconciliation cursor occurrence"),
+          ledgerEntryId: last.ledger_entry_id,
+        })
+        : null,
+      hasMore: rows.length > limit,
+    });
+  }
+
+  reconcileOrder(
+    orderId: string,
+    limit = MAX_RECONCILIATION_BATCH_SIZE,
+    nowInput?: number,
+    cursor: ReconciliationSweepCursor | null = null,
+    deadline = Infinity,
+  ): ReconciliationBatchResult & { readonly nextCursor: ReconciliationSweepCursor | null } {
+    requireIdentifier(orderId, "order ID");
+    validateBatchLimit(limit);
+    const rows = this.#database.read(db => readOrderPage(db, cursor, limit, orderId));
+    const results: ReconcileEntryResult[] = [];
+    for (const row of rows) {
+      results.push(this.reconcileEntry(row.ledger_entry_id, nowInput));
+      if (results.length === limit || performance.now() >= deadline) break;
+    }
+    const last = rows[results.length - 1];
+    const hasMore = results.length < rows.length;
+    return Object.freeze({
+      processed: results.length,
+      results: Object.freeze(results),
+      hasMore,
+      nextCursor: hasMore && last ? {
+        occurredAt: toSafeInteger(last.occurred_at, "order reconciliation cursor occurrence"),
+        ledgerEntryId: last.ledger_entry_id,
+      } : null,
+    });
+  }
+
+  settleManually(input: ManualSettlementInput): FinancialDecisionResult {
+    const reason = validateManualSettlementInput(input);
+    return this.#database.write((connection) => {
+      assertSiteOrder(connection, input.expectedClientId, input.orderId);
+      const now = financialNow(connection, input.now, this.#clock);
+      const existingOperation = readOperation(connection, input.financialOperationId);
+      const existingMatch = existingOperation?.operationType === "MANUAL_SETTLEMENT"
+        ? readPaymentMatchByCreationOperation(connection, existingOperation.financialOperationId)
+        : null;
+      const paymentMatchId = existingMatch?.paymentMatchId ?? randomUUID();
+      const request = {
+        financialOperationId: input.financialOperationId,
+        operationKey: `admin:${input.financialOperationId}`,
+        now,
+        operationType: "MANUAL_SETTLEMENT",
+        actorType: "ADMIN",
+        actorId: input.actorId,
+        orderId: input.orderId,
+        ledgerEntryId: input.ledgerEntryId,
+        candidateId: null,
+        paymentMatchId,
+        reversesOperationId: null,
+        reason,
+      } satisfies OperationRequest;
+      if (existingOperation) return decisionResult(connection, existingOperation, existingMatch, request);
+
+      assertSiteLedger(connection, input.expectedClientId, input.ledgerEntryId);
+      const entry = requireLedgerEntry(connection, input.ledgerEntryId);
+      const order = requireOrderDecision(connection, input.orderId);
+      const history = readPaymentHistory(connection, input.ledgerEntryId);
+      checkReview(input.reviewed, order, history);
+      const decision = manualConfirmation(
+        request, order, entry, history,
+        () => manualLedgerBlocked(connection, entry.ledger_entry_id),
+        () => Boolean(manualPair(connection).get(entry.ledger_entry_id, order.order_id)),
+      );
+      const operation = commitDecision(connection, order, entry, decision);
+      return decisionResult(connection, operation, readPaymentMatch(connection, paymentMatchId));
+    });
+  }
+
+  reverseSettlement(input: FinancialDecisionInput): FinancialDecisionResult {
+    validateDecisionInput(input);
+    return this.#database.write((connection) => {
+      const now = financialNow(connection, input.now, this.#clock);
+      const match = readPaymentMatch(connection, input.paymentMatchId);
+      if (!match) throw new ReconciliationError("match_not_found", "payment match does not exist");
+      assertSiteOrder(connection, input.expectedClientId, match.orderId);
+      const existingOperation = readOperation(connection, input.financialOperationId);
+      const reversesOperationId = existingOperation?.operationType === "REVERSE_SETTLEMENT"
+        ? existingOperation.reversesOperationId
+        : match.resolvedByOperationId;
+      const request = {
+        financialOperationId: input.financialOperationId,
+        operationKey: `admin:${input.financialOperationId}`,
+        now,
+        operationType: "REVERSE_SETTLEMENT",
+        actorType: "ADMIN",
+        actorId: input.actorId,
+        orderId: match.orderId,
+        ledgerEntryId: match.ledgerEntryId,
+        candidateId: match.candidateId,
+        paymentMatchId: match.paymentMatchId,
+        reversesOperationId,
+        reason: input.reason,
+      } satisfies OperationRequest;
+      if (existingOperation) return decisionResult(connection, existingOperation, match, request);
+      checkReversible(match);
+      const entry = requireLedgerEntry(connection, match.ledgerEntryId);
+      assertSiteLedger(connection, input.expectedClientId, match.ledgerEntryId);
+      const order = requireOrderDecision(connection, match.orderId);
+      const decision = reverseConfirmation(request, order, entry);
+      const operation = commitDecision(connection, order, entry, decision);
+      return decisionResult(connection, operation, readPaymentMatch(connection, match.paymentMatchId));
+    });
+  }
+
+  candidate(candidateId: string): MatchCandidate | null {
+    requireIdentifier(candidateId, "candidate ID");
+    return this.#database.read((connection) => readCandidate(connection, candidateId));
+  }
+
+  paymentMatch(paymentMatchId: string): PaymentMatch | null {
+    requireIdentifier(paymentMatchId, "payment match ID");
+    return this.#database.read((connection) => readPaymentMatch(connection, paymentMatchId));
+  }
+
+  paymentMatchDetail(paymentMatchId: string): PaymentMatchDetail | null {
+    requireIdentifier(paymentMatchId, "payment match ID");
+    return this.#database.read((connection) => {
+      const paymentMatch = readPaymentMatch(connection, paymentMatchId);
+      return paymentMatch ? requirePaymentMatchDetail(connection, paymentMatch) : null;
+    });
+  }
+
+  paymentMatchDetailsForOrder(orderId: string): readonly PaymentMatchDetail[] {
+    requireIdentifier(orderId, "order ID");
+    return this.#database.read((connection) => {
+      const rows = matchesForOrder(connection).all(orderId) as unknown as PaymentMatchRow[];
+      return readPaymentMatchDetails(connection, rows.map(mapPaymentMatch));
+    });
+  }
 
   ledgerEntry(ledgerEntryId: string): ReconciliationLedgerProjection | null {
     requireIdentifier(ledgerEntryId, "ledger entry ID");
@@ -1135,29 +732,20 @@ export class ReconciliationStore {
 
   exception(exceptionId: string): FinancialException | null {
     requireIdentifier(exceptionId, "financial exception ID");
-    return this.#database.read((connection) => {
-      const row = connection
-        .prepare(`${EXCEPTION_COLUMNS} WHERE exception_id = ?`)
-        .get(exceptionId) as unknown as ExceptionRow | undefined;
-      return row ? mapException(row) : null;
-    });
+    return this.#database.read(connection => readException(connection, exceptionId));
   }
 
   financialExceptionsForOrder(orderId: string): readonly FinancialException[] {
     requireIdentifier(orderId, "order ID");
     return this.#database.read((connection) => Object.freeze(
-      (connection
-        .prepare(`${EXCEPTION_COLUMNS} WHERE order_id = ? ORDER BY created_at DESC, exception_id DESC`)
-        .all(orderId) as unknown as ExceptionRow[]).map(mapException),
+      (exceptionsForOrder(connection).all(orderId) as unknown as ExceptionRow[]).map(mapException),
     ));
   }
 
   listCandidates(ledgerEntryId: string): readonly MatchCandidate[] {
     requireIdentifier(ledgerEntryId, "ledger entry ID");
     return this.#database.read((connection) => Object.freeze(
-      (connection
-        .prepare(`${CANDIDATE_COLUMNS} WHERE ledger_entry_id = ? ORDER BY created_at, candidate_id`)
-        .all(ledgerEntryId) as unknown as CandidateRow[]).map(mapCandidate),
+      (candidatesForEntry(connection).all(ledgerEntryId) as unknown as CandidateRow[]).map(mapCandidate),
     ));
   }
 
@@ -1268,20 +856,18 @@ const PAYMENT_MATCH_COLUMNS = `
          resolved_by_operation_id, created_at, updated_at, resolved_at
     FROM payment_matches`;
 
-const REVIEW_LEDGER_COLUMNS = `
-  SELECT ledger_entry_id, external_event_id, semantic_fingerprint,
-         occurred_at, occurred_at_precision_ms, amount_cents, direction, currency,
-         alipay_order_no, merchant_order_no, trans_memo, other_account,
-         state, created_at, updated_at
-    FROM ledger_entries`;
+const REVIEW_LEDGER_COLUMNS = `SELECT ${reviewLedgerFields.join(", ")} FROM ledger_entries`;
 
-const REVIEW_ORDER_COLUMNS = `
-  SELECT order_id, merchant_order_no, requested_amount_cents,
-         payable_amount_cents, received_amount_cents, currency,
-         product_name, note, checkout_status, payment_status, payment_basis,
-         refund_status, eligible_from, created_at, expires_at,
-         closed_at, updated_at, version
-    FROM payment_orders`;
+const DECISION_ORDER_FIELDS = `
+  order_id, merchant_order_no, product_name, note, requested_amount_cents,
+  payable_amount_cents, received_amount_cents, currency, payment_status,
+  payment_basis, refund_status, updated_at, version`;
+
+const readReviewOrders = orderPageReader(mapReviewOrder, {
+  columns: `orders.currency, orders.note, orders.checkout_status, orders.payment_status,
+    orders.payment_basis, orders.refund_status, orders.eligible_from, orders.created_at,
+    orders.expires_at, orders.closed_at, orders.updated_at, orders.version`,
+});
 
 const OPERATION_COLUMNS = `
   SELECT financial_operation_id, operation_key, request_fingerprint,
@@ -1296,56 +882,134 @@ const EXCEPTION_COLUMNS = `
          resolution_json, resolution_fingerprint, created_at, resolved_at
     FROM financial_exceptions`;
 
-const PAYMENT_MATCH_STATUSES = new Set<PaymentMatchStatus>(["SETTLED", "REVERSED"]);
+const ledgerById = statementFor(`
+  SELECT ${decisionLedgerFields.join(", ")}
+    FROM ledger_entries WHERE ledger_entry_id = ?
+`);
+const sandboxSource = statementFor(`
+  SELECT 1 FROM provider_account_bindings WHERE provider_account_key = ? AND provider_endpoint = ?
+`);
+const eligibleCandidate = statementFor(`
+  SELECT 1 FROM match_candidates WHERE ledger_entry_id = ? AND status = 'ELIGIBLE' LIMIT 1
+`);
 
 function readLedgerEntry(connection: DatabaseSync, ledgerEntryId: string): LedgerEntryRow | null {
-  return connection
-    .prepare(
-      `SELECT ledger_entry_id, provider_account_key, semantic_fingerprint,
-              occurred_at, occurred_at_precision_ms, amount_cents, direction, currency, state
-         FROM ledger_entries
-        WHERE ledger_entry_id = ?`,
-    )
-    .get(ledgerEntryId) as unknown as LedgerEntryRow | undefined ?? null;
+  const row = ledgerById(connection).get(ledgerEntryId) as LedgerEntryRow | undefined;
+  return row ?? null;
 }
 
-function hasOpenLedgerConflict(connection: DatabaseSync, ledgerEntryId: string): boolean {
-  return hasOpenLedgerConflictIdentity(connection, ledgerEntryId);
-}
-
-function readReviewLedgerEntry(
-  connection: DatabaseSync,
+// Return a final decision or the receipt that still needs work. A fresh credit
+// skips the expensive checks only during the read-only preflight.
+function reconciliationTarget(
+  db: DatabaseSync,
   ledgerEntryId: string,
-): ReconciliationLedgerProjection | null {
-  const row = connection
-    .prepare(`${REVIEW_LEDGER_COLUMNS} WHERE ledger_entry_id = ?`)
-    .get(ledgerEntryId) as unknown as ReviewLedgerRow | undefined;
-  return row ? mapReviewLedger(row) : null;
+  phase: "preflight" | "write",
+): LedgerEntryRow | ReconcileEntryResult {
+  const entry = readLedgerEntry(db, ledgerEntryId);
+  if (!entry) return { kind: "ignored", ledgerEntryId };
+
+  let open: FinancialException | null = null;
+  if (phase === "preflight" && entry.state === "UNALLOCATED" && entry.direction === "CREDIT") {
+    open = findOpenExceptionForLedgerEntry(db, ledgerEntryId);
+    if (!open) return entry;
+  }
+
+  // Use the source at ingestion, even if the account has since switched gateways.
+  if (
+    sandboxSource(db).get(entry.provider_account_key, SANDBOX_PROVIDER_ENDPOINT) ||
+    entry.state === "CONFLICT" ||
+    entry.state === "ISOLATED" ||
+    entry.state === "IGNORED" ||
+    hasOpenLedgerConflictIdentity(db, ledgerEntryId) ||
+    entry.direction === "DEBIT"
+  ) {
+    return { kind: "ignored", ledgerEntryId };
+  }
+  const active = readActiveMatchForEntry(db, ledgerEntryId);
+  if (active) return { kind: "allocated", ledgerEntryId, paymentMatchId: active.paymentMatchId };
+  if (entry.state === "ALLOCATED") {
+    if (phase === "preflight") return entry;
+    throw new ReconciliationError("match_state_conflict", "allocated ledger entry has no active match");
+  }
+  if (hasSettledPaymentIdentity(db, ledgerEntryId, "automatic")) {
+    return { kind: "ignored", ledgerEntryId };
+  }
+  if (open && !eligibleCandidate(db).get(ledgerEntryId) && !receiptReader(db, entry).candidates().length) {
+    return { kind: "unmatched", ledgerEntryId, exceptionId: open.exceptionId };
+  }
+  return entry;
 }
 
-function mapReviewLedger(row: ReviewLedgerRow): ReconciliationLedgerProjection {
+// Single details and list pages use the same projection. One key avoids a JSON
+// round trip, multiple keys are loaded together without changing display order.
+function byIds<Key extends string, Row extends Record<Key, string>, Value>(
+  select: string,
+  key: Key,
+  map: (row: Row) => Value,
+) {
+  const one = readByKey(`${select} WHERE ${key} = ?`, map);
+  const batch = statementFor(`${select} WHERE ${key} IN (SELECT value FROM json_each(?))`);
+  function many(db: DatabaseSync, ids: readonly string[]): Map<string, Value> {
+    const result = new Map<string, Value>();
+    if (ids.length === 1) {
+      const value = one(db, ids[0]!);
+      if (value !== null) result.set(ids[0]!, value);
+    } else if (ids.length) {
+      const rows = batch(db).all(JSON.stringify(ids)) as unknown as Row[];
+      for (const row of rows) result.set(row[key], map(row));
+    }
+    return result;
+  }
+  return { one, many };
+}
+
+const { one: readCandidate, many: readCandidates } = byIds(CANDIDATE_COLUMNS, "candidate_id", mapCandidate);
+const { one: readReviewLedgerEntry, many: readReviewEntries } =
+  byIds(REVIEW_LEDGER_COLUMNS, "ledger_entry_id", mapReviewLedger);
+const { one: readOperation, many: readOperations } = byIds(OPERATION_COLUMNS, "financial_operation_id", mapOperation);
+const readAccountLedgerEntries = byIds(`
+  SELECT ${reviewLedgerFields.map(field => "entry." + field).join(", ")},
+         generation.account_id, account.name AS account_name
+    FROM ledger_entries entry
+    LEFT JOIN alipay_account_generations generation USING (provider_account_key)
+    LEFT JOIN alipay_accounts account ON account.account_id = generation.account_id
+`, "ledger_entry_id", mapReviewLedger).many;
+
+const matchesForOrder = statementFor(`
+  ${PAYMENT_MATCH_COLUMNS} WHERE order_id = ? ORDER BY created_at DESC, payment_match_id DESC
+`);
+const exceptionsForOrder = statementFor(`
+  ${EXCEPTION_COLUMNS} WHERE order_id = ? ORDER BY created_at DESC, exception_id DESC
+`);
+const candidatesForEntry = statementFor(`
+  ${CANDIDATE_COLUMNS} WHERE ledger_entry_id = ? ORDER BY created_at, candidate_id
+`);
+
+function mapReviewLedger(row: ReviewLedgerRow) {
   const occurredAt = toSafeInteger(row.occurred_at, "ledger occurrence time");
   const occurredAtPrecisionMilliseconds = toTimestampPrecision(
     row.occurred_at_precision_ms,
     "ledger occurrence precision",
   );
   return Object.freeze({
-    ledgerEntryId: row.ledger_entry_id,
-    externalEventId: row.external_event_id,
-    semanticFingerprint: row.semantic_fingerprint,
-    occurredAt,
-    occurredAtPrecisionMilliseconds,
-    occurredAtIntervalEndExclusive: occurredAt + occurredAtPrecisionMilliseconds,
-    amountCents: toSafeInteger(row.amount_cents, "ledger amount"),
+    ledger_entry_id: row.ledger_entry_id,
+    alipay_account_id: row.account_id,
+    alipay_account_name: row.account_name,
+    external_event_id: row.external_event_id,
+    semantic_fingerprint: row.semantic_fingerprint,
+    occurred_at: occurredAt,
+    occurred_at_precision_milliseconds: occurredAtPrecisionMilliseconds,
+    occurred_at_interval_end_exclusive: occurredAt + occurredAtPrecisionMilliseconds,
+    amount_cents: toSafeInteger(row.amount_cents, "ledger amount"),
     direction: row.direction,
     currency: row.currency,
-    alipayOrderNo: row.alipay_order_no,
-    merchantOrderNo: row.merchant_order_no,
-    transMemo: row.trans_memo,
-    otherAccount: row.other_account,
+    provider_order_no: row.alipay_order_no,
+    merchant_order_no: row.merchant_order_no,
+    memo: row.trans_memo,
+    other_account: row.other_account,
     state: row.state,
-    createdAt: toSafeInteger(row.created_at, "ledger creation time"),
-    updatedAt: toSafeInteger(row.updated_at, "ledger update time"),
+    created_at: toSafeInteger(row.created_at, "ledger creation time"),
+    updated_at: toSafeInteger(row.updated_at, "ledger update time"),
   });
 }
 
@@ -1354,10 +1018,11 @@ function requirePaymentMatchDetail(
   paymentMatch: PaymentMatch,
 ): PaymentMatchDetail {
   const ledgerEntry = readReviewLedgerEntry(connection, paymentMatch.ledgerEntryId);
-  const order = readReviewOrder(connection, paymentMatch.orderId);
+  const order = readReviewOrders(connection, [paymentMatch.orderId]).get(paymentMatch.orderId);
   const creationOperation = readOperation(connection, paymentMatch.createdByOperationId);
-  const resolutionOperation = paymentMatch.resolvedByOperationId === null
-    ? null : readOperation(connection, paymentMatch.resolvedByOperationId);
+  const resolutionOperation = paymentMatch.resolvedByOperationId === paymentMatch.createdByOperationId
+    ? creationOperation
+    : paymentMatch.resolvedByOperationId === null ? null : readOperation(connection, paymentMatch.resolvedByOperationId);
   if (!ledgerEntry || !order || !creationOperation || (paymentMatch.resolvedByOperationId !== null && !resolutionOperation)) {
     throw new Error("payment match facts are incomplete");
   }
@@ -1381,46 +1046,13 @@ function readPaymentMatchDetails(
   const candidateIds = paymentMatches.flatMap((match) =>
     match.candidateId === null ? [] : [match.candidateId]
   );
-  const candidates = new Map(
-    (candidateIds.length === 0
-      ? []
-      : (connection
-          .prepare(`${CANDIDATE_COLUMNS} WHERE candidate_id IN (SELECT value FROM json_each(?))`)
-          .all(JSON.stringify(candidateIds)) as unknown as CandidateRow[])
-    ).map((row) => {
-      const candidate = mapCandidate(row);
-      return [candidate.candidateId, candidate] as const;
-    }),
-  );
-  const ledgerEntries = new Map(
-    (connection
-      .prepare(`${REVIEW_LEDGER_COLUMNS} WHERE ledger_entry_id IN (SELECT value FROM json_each(?))`)
-      .all(JSON.stringify(paymentMatches.map((match) => match.ledgerEntryId))) as unknown as ReviewLedgerRow[])
-      .map((row) => {
-        const entry = mapReviewLedger(row);
-        return [entry.ledgerEntryId, entry] as const;
-      }),
-  );
-  const orders = new Map(
-    (connection
-      .prepare(`${REVIEW_ORDER_COLUMNS} WHERE order_id IN (SELECT value FROM json_each(?))`)
-      .all(JSON.stringify(paymentMatches.map((match) => match.orderId))) as unknown as ReviewOrderRow[])
-      .map((row) => {
-        const order = mapReviewOrder(row);
-        return [order.orderId, order] as const;
-      }),
-  );
+  const candidates = readCandidates(connection, candidateIds);
+  const ledgerEntries = readReviewEntries(connection, paymentMatches.map(match => match.ledgerEntryId));
+  const orders = readReviewOrders(connection, paymentMatches.map(match => match.orderId));
   const operationIds = [...new Set(paymentMatches.flatMap((match) =>
     [match.createdByOperationId, ...(match.resolvedByOperationId ? [match.resolvedByOperationId] : [])]
   ))];
-  const operations = new Map(
-    (connection.prepare(
-      `${OPERATION_COLUMNS} WHERE financial_operation_id IN (SELECT value FROM json_each(?))`
-    ).all(JSON.stringify(operationIds)) as unknown as FinancialOperationRow[]).map((row) => {
-      const operation = mapOperation(row);
-      return [operation.financialOperationId, operation] as const;
-    }),
-  );
+  const operations = readOperations(connection, operationIds);
   return Object.freeze(paymentMatches.map((paymentMatch) => {
     const ledgerEntry = ledgerEntries.get(paymentMatch.ledgerEntryId);
     const order = orders.get(paymentMatch.orderId);
@@ -1436,35 +1068,27 @@ function readPaymentMatchDetails(
   }));
 }
 
-function readReviewOrder(
-  connection: DatabaseSync,
-  orderId: string,
-): ReconciliationOrderProjection | null {
-  const row = connection
-    .prepare(`${REVIEW_ORDER_COLUMNS} WHERE order_id = ?`)
-    .get(orderId) as unknown as ReviewOrderRow | undefined;
-  return row ? mapReviewOrder(row) : null;
-}
-
-function mapReviewOrder(row: ReviewOrderRow): ReconciliationOrderProjection {
+function mapReviewOrder(row: ReviewOrderRow) {
   return Object.freeze({
-    orderId: row.order_id,
-    merchantOrderNo: row.merchant_order_no,
-    requestedAmountCents: toSafeInteger(row.requested_amount_cents, "requested amount"),
-    payableAmountCents: toSafeInteger(row.payable_amount_cents, "payable amount"),
-    receivedAmountCents: nullableSafeInteger(row.received_amount_cents, "received amount"),
+    order_id: row.order_id,
+    api_client_id: row.api_client_id,
+    site_name: row.site_name,
+    merchant_order_no: row.merchant_order_no,
+    requested_amount_cents: toSafeInteger(row.requested_amount_cents, "requested amount"),
+    payable_amount_cents: toSafeInteger(row.payable_amount_cents, "payable amount"),
+    received_amount_cents: nullableSafeInteger(row.received_amount_cents, "received amount"),
     currency: row.currency,
-    productName: row.product_name,
+    product_name: row.product_name,
     note: row.note,
-    checkoutStatus: row.checkout_status,
-    paymentStatus: row.payment_status,
-    paymentBasis: row.payment_basis,
-    refundStatus: row.refund_status,
-    eligibleFrom: toSafeInteger(row.eligible_from, "order eligibility time"),
-    createdAt: toSafeInteger(row.created_at, "order creation time"),
-    expiresAt: toSafeInteger(row.expires_at, "order expiry time"),
-    closedAt: nullableSafeInteger(row.closed_at, "order close time"),
-    updatedAt: toSafeInteger(row.updated_at, "order update time"),
+    checkout_status: row.checkout_status,
+    payment_status: row.payment_status,
+    payment_basis: row.payment_basis,
+    refund_status: row.refund_status,
+    eligible_from: toSafeInteger(row.eligible_from, "order eligibility time"),
+    created_at: toSafeInteger(row.created_at, "order creation time"),
+    expires_at: toSafeInteger(row.expires_at, "order expiry time"),
+    closed_at: nullableSafeInteger(row.closed_at, "order close time"),
+    updated_at: toSafeInteger(row.updated_at, "order update time"),
     version: toSafeInteger(row.version, "order version"),
   });
 }
@@ -1475,103 +1099,50 @@ function requireLedgerEntry(connection: DatabaseSync, ledgerEntryId: string): Le
   return entry;
 }
 
-function readCandidateFacts(connection: DatabaseSync, entry: LedgerEntryRow): CandidateFactRow[] {
-  return connection
-    .prepare(
-      `SELECT orders.order_id, orders.collection_profile_id, slot.slot_id,
-              slot.generation, slot.occupied_from, slot.released_at,
-              orders.payment_status
-         FROM payment_orders AS orders
-         JOIN collection_profiles AS profile
-           ON profile.profile_id = orders.collection_profile_id
-         JOIN collection_profile_provider_accounts AS profile_provider
-           ON profile_provider.profile_id = profile.profile_id
-         JOIN amount_slots AS slot ON slot.order_id = orders.order_id
-        WHERE profile_provider.provider_account_key = ?
-          AND orders.currency = ?
-          AND orders.payable_amount_cents = ?
-          AND orders.eligible_from < orders.expires_at
-          AND slot.occupied_from < orders.expires_at
-          AND (slot.released_at IS NULL OR (orders.eligible_from < slot.released_at AND slot.occupied_from < slot.released_at))
-          AND ? + ? > orders.eligible_from
-          AND ? + ? > slot.occupied_from
-          AND ? < orders.expires_at
-          AND (slot.released_at IS NULL OR ? < slot.released_at)
-          AND orders.payment_status = 'UNPAID'
-        ORDER BY orders.eligible_from, orders.order_id`,
-    )
-    .all(
-      entry.provider_account_key,
-      entry.currency,
-      entry.amount_cents,
-      entry.occurred_at,
-      entry.occurred_at_precision_ms,
-      entry.occurred_at,
-      entry.occurred_at_precision_ms,
-      entry.occurred_at,
-      entry.occurred_at,
-    ) as unknown as CandidateFactRow[];
+const frequentAmount = statementFor(repeatedAmount("?"));
+
+function receiptQuery(select: (scope: string) => string) {
+  return {
+    provider: statementFor(select(receiptSlots("provider", "bound"))),
+    amount: statementFor(select(receiptSlots("amount", "bound"))),
+  };
 }
+
+const matchingSlots = receiptQuery(scope => `
+  SELECT orders.order_id, orders.collection_profile_id, slot.slot_id,
+         slot.generation, slot.occupied_from, slot.released_at, orders.payment_status
+  ${scope}
+   AND EXISTS (SELECT 1 FROM collection_profiles WHERE profile_id = slot.collection_profile_id)
+   AND ${unpaidOverlap("bound")}
+ ORDER BY orders.eligible_from, orders.order_id
+`);
+
+// Restrict the scan by the indexed deadline before checking the full slot
+// interval. A second possible order rules out attribution, regardless of order.
+const mismatchedSlots = statementFor(`
+  SELECT orders.order_id, orders.payable_amount_cents
+  ${ordersWithSlots}
+ WHERE profile_provider.provider_account_key = $provider
+   AND orders.currency = $currency AND orders.payment_status = 'UNPAID'
+   AND ${overlapsSlot("bound")}
+   AND ${CHECKOUT_DEADLINE_SQL} > $at
+   AND orders.payable_amount_cents != $amount
+ LIMIT 2
+`);
 
 interface SettledOrderOverlap {
   readonly count: number;
   readonly orderId: string | null;
 }
 
-function readSettledOrderOverlap(
-  connection: DatabaseSync,
-  entry: LedgerEntryRow,
-): SettledOrderOverlap {
-  const row = connection
-    .prepare(
-      `SELECT COUNT(*) AS overlap_count,
-              CASE
-                WHEN COUNT(*) = 1 THEN MIN(overlap.order_id)
-                ELSE NULL
-              END AS order_id
-         FROM (
-           SELECT orders.order_id
-            FROM amount_slots AS slot
-            JOIN payment_orders AS orders
-              ON orders.order_id = slot.order_id
-              AND orders.collection_profile_id = slot.collection_profile_id
-              AND orders.payable_amount_cents = slot.payable_amount_cents
-            JOIN collection_profile_provider_accounts AS profile_provider
-              ON profile_provider.profile_id = slot.collection_profile_id
-            WHERE slot.collection_profile_id IN (
-                    SELECT profile_id
-                      FROM collection_profile_provider_accounts
-                     WHERE provider_account_key = ?
-                  )
-              AND slot.payable_amount_cents = ?
-              AND orders.currency = ?
-              AND orders.eligible_from < orders.expires_at
-              AND slot.occupied_from < orders.expires_at
-              AND (slot.released_at IS NULL OR (orders.eligible_from < slot.released_at AND slot.occupied_from < slot.released_at))
-              AND ? + ? > orders.eligible_from
-              AND ? + ? > slot.occupied_from
-              AND ? < orders.expires_at
-              AND (slot.released_at IS NULL OR ? < slot.released_at)
-              AND orders.payment_status IN ('CONFIRMED', 'DISPUTED')
-            LIMIT 2
-         ) AS overlap`,
-    )
-    .get(
-      entry.provider_account_key,
-      entry.amount_cents,
-      entry.currency,
-      entry.occurred_at,
-      entry.occurred_at_precision_ms,
-      entry.occurred_at,
-      entry.occurred_at_precision_ms,
-      entry.occurred_at,
-      entry.occurred_at,
-    ) as { overlap_count: bigint | number; order_id: string | null };
-  return Object.freeze({
-    count: toSafeInteger(row.overlap_count, "settled order overlap count"),
-    orderId: row.order_id,
-  });
-}
+// Two rows already prove that no single order can own the duplicate.
+const settledSlots = receiptQuery(scope => `
+  SELECT orders.order_id
+  ${scope}
+     AND ${overlapsSlot("bound")}
+     AND orders.payment_status IN ('CONFIRMED', 'DISPUTED')
+   LIMIT 2
+`);
 
 interface UnmatchedCreditClassification {
   readonly exceptionType: Extract<
@@ -1583,59 +1154,56 @@ interface UnmatchedCreditClassification {
   readonly details: Readonly<Record<string, unknown>>;
 }
 
+const checkoutEnd = "min(orders.expires_at, coalesce(slot.released_at, orders.expires_at))";
+const endedSlots = receiptQuery(scope => `
+  SELECT orders.order_id,
+         CASE WHEN orders.checkout_status = 'OPEN' THEN 'EXPIRED' ELSE orders.checkout_status END AS checkout_status,
+         ${checkoutEnd} AS ended_at
+  ${scope}
+   AND EXISTS (SELECT 1 FROM collection_profiles WHERE profile_id = slot.collection_profile_id)
+   AND (slot.released_at IS NULL OR slot.released_at >= $at - $attribution)
+   AND $at >= ${checkoutEnd}
+   AND $at - ${checkoutEnd} <= $attribution
+ LIMIT 2
+`);
+
+// Choose the join order once per receipt. Bind values, never rows: automatic
+// settlement must re-read the current candidates after recording the evidence.
+function receiptReader(db: DatabaseSync, entry: LedgerEntryRow) {
+  const plan = frequentAmount(db).get(entry.amount_cents) ? "provider" : "amount";
+  const receipt = {
+    $provider: entry.provider_account_key,
+    $currency: entry.currency,
+    $amount: entry.amount_cents,
+    $at: entry.occurred_at,
+  };
+  const interval = { ...receipt, $precision: entry.occurred_at_precision_ms };
+  return {
+    candidates: () => matchingSlots[plan](db).all(interval) as unknown as CandidateFactRow[],
+    settled(): SettledOrderOverlap {
+      const rows = settledSlots[plan](db).all(interval) as { order_id: string }[];
+      return Object.freeze({ count: rows.length, orderId: rows.length === 1 ? rows[0]!.order_id : null });
+    },
+    ended: () => endedSlots[plan](db).all({ ...receipt, $attribution: MAX_LATE_PAYMENT_ATTRIBUTION_MILLISECONDS }),
+    mismatched: () => mismatchedSlots(db).all(interval),
+  };
+}
+
 function classifyUnmatchedCredit(
   connection: DatabaseSync,
   entry: LedgerEntryRow,
   settledOrderOverlap: SettledOrderOverlap,
+  slots: ReturnType<typeof receiptReader>,
 ): UnmatchedCreditClassification {
-  const previousContext = latestMatchContext(connection, entry.ledger_entry_id);
   if (settledOrderOverlap.count > 0) {
     return duplicatePaymentClassification(settledOrderOverlap);
   }
 
-  const ended = connection
-    .prepare(
-      `SELECT orders.order_id,
-              CASE
-                WHEN orders.checkout_status = 'OPEN' THEN 'EXPIRED'
-                ELSE orders.checkout_status
-              END AS checkout_status,
-              min(
-                orders.expires_at,
-                coalesce(slot.released_at, orders.expires_at)
-              ) AS ended_at
-         FROM payment_orders AS orders
-         JOIN collection_profiles AS profile
-           ON profile.profile_id = orders.collection_profile_id
-         JOIN collection_profile_provider_accounts AS profile_provider
-           ON profile_provider.profile_id = profile.profile_id
-         JOIN amount_slots AS slot ON slot.order_id = orders.order_id
-        WHERE profile_provider.provider_account_key = ?
-          AND orders.currency = ?
-          AND orders.payable_amount_cents = ?
-          AND ? >= min(
-            orders.expires_at,
-            coalesce(slot.released_at, orders.expires_at)
-          )
-          AND ? - min(
-            orders.expires_at,
-            coalesce(slot.released_at, orders.expires_at)
-          ) <= ?
-        ORDER BY ended_at DESC, orders.order_id
-        LIMIT 2`,
-    )
-    .all(
-      entry.provider_account_key,
-      entry.currency,
-      entry.amount_cents,
-      entry.occurred_at,
-      entry.occurred_at,
-      MAX_LATE_PAYMENT_ATTRIBUTION_MILLISECONDS,
-    ) as unknown as Array<{
-      order_id: string;
-      checkout_status: "CLOSED" | "EXPIRED";
-      ended_at: bigint | number;
-    }>;
+  const ended = slots.ended() as Array<{
+    order_id: string;
+    checkout_status: "CLOSED" | "EXPIRED";
+    ended_at: bigint | number;
+  }>;
   if (ended.length === 1 && ended[0]) {
     return {
       exceptionType: "CHECKOUT_ENDED_PAYMENT",
@@ -1650,40 +1218,10 @@ function classifyUnmatchedCredit(
     };
   }
 
-  const possibleMismatch = connection
-    .prepare(
-      `SELECT orders.order_id, orders.payable_amount_cents
-         FROM payment_orders AS orders
-         JOIN collection_profiles AS profile
-           ON profile.profile_id = orders.collection_profile_id
-         JOIN collection_profile_provider_accounts AS profile_provider
-           ON profile_provider.profile_id = profile.profile_id
-         JOIN amount_slots AS slot ON slot.order_id = orders.order_id
-        WHERE profile_provider.provider_account_key = ?
-          AND orders.currency = ?
-          AND orders.payable_amount_cents != ?
-          AND orders.payment_status = 'UNPAID'
-          AND orders.eligible_from < orders.expires_at
-          AND slot.occupied_from < orders.expires_at
-          AND (slot.released_at IS NULL OR (orders.eligible_from < slot.released_at AND slot.occupied_from < slot.released_at))
-          AND ? + ? > orders.eligible_from
-          AND ? + ? > slot.occupied_from
-          AND ? < orders.expires_at
-          AND (slot.released_at IS NULL OR ? < slot.released_at)
-        ORDER BY orders.eligible_from, orders.order_id
-        LIMIT 2`,
-    )
-    .all(
-      entry.provider_account_key,
-      entry.currency,
-      entry.amount_cents,
-      entry.occurred_at,
-      entry.occurred_at_precision_ms,
-      entry.occurred_at,
-      entry.occurred_at_precision_ms,
-      entry.occurred_at,
-      entry.occurred_at,
-    ) as unknown as Array<{ order_id: string; payable_amount_cents: bigint | number }>;
+  const possibleMismatch = slots.mismatched() as Array<{
+    order_id: string;
+    payable_amount_cents: bigint | number;
+  }>;
   if (possibleMismatch.length === 1 && possibleMismatch[0]) {
     const expectedAmountCents = toSafeInteger(
       possibleMismatch[0].payable_amount_cents,
@@ -1707,7 +1245,7 @@ function classifyUnmatchedCredit(
   return {
     exceptionType: "UNMATCHED_CREDIT",
     orderId: null,
-    contextKey: previousContext,
+    contextKey: latestMatchContext(connection, entry.ledger_entry_id),
     details: { reason: "no_exact_amount_slot_interval" },
   };
 }
@@ -1730,18 +1268,21 @@ function duplicatePaymentClassification(
   };
 }
 
+const addCandidate = statementFor(`
+  INSERT INTO match_candidates(
+    candidate_id, ledger_entry_id, order_id, slot_id, evidence_type,
+    rule_version, evidence_json, candidate_fingerprint, status,
+    decided_by_operation_id, created_at, updated_at, decided_at
+  ) VALUES (?, ?, ?, ?, 'AMOUNT_INFERRED', ?, ?, ?, 'ELIGIBLE', NULL, ?, ?, NULL)
+`);
+
 function ensureCandidate(
   connection: DatabaseSync,
   entry: LedgerEntryRow,
   fact: CandidateFactRow,
   now: number,
 ): MatchCandidate {
-  const existing = readCandidateByTuple(
-    connection,
-    entry.ledger_entry_id,
-    fact.order_id,
-    fact.slot_id,
-  );
+  const existing = readCandidateByTuple(connection, entry.ledger_entry_id, fact);
   if (existing) return existing;
   const fingerprintInput: CandidateFingerprintInput = {
     providerAccountKey: entry.provider_account_key,
@@ -1760,31 +1301,20 @@ function ensureCandidate(
     slotOccupiedFrom: toSafeInteger(fact.occupied_from, "slot occupied time"),
     slotReleasedAt: nullableSafeInteger(fact.released_at, "slot release time"),
   };
-  const evidence = candidateEvidence(fingerprintInput);
+  const evidence = encodeEvidence(candidateEvidence(fingerprintInput));
   const candidateId = randomUUID();
-  assertChangedOnce(
-    connection
-      .prepare(
-        `INSERT INTO match_candidates(
-           candidate_id, ledger_entry_id, order_id, slot_id, evidence_type,
-           rule_version, evidence_json, candidate_fingerprint, status,
-           decided_by_operation_id,
-           created_at, updated_at, decided_at
-         ) VALUES (?, ?, ?, ?, 'AMOUNT_INFERRED', ?, ?, ?, 'ELIGIBLE', NULL, ?, ?, NULL)`,
-      )
-      .run(
-        candidateId,
-        entry.ledger_entry_id,
-        fact.order_id,
-        fact.slot_id,
-        RECONCILIATION_RULE_VERSION,
-        JSON.stringify(evidence),
-        candidateFingerprint(fingerprintInput),
-        now,
-        now,
-      ).changes,
-    "match candidate insert",
+  const inserted = addCandidate(connection).run(
+    candidateId,
+    entry.ledger_entry_id,
+    fact.order_id,
+    fact.slot_id,
+    RECONCILIATION_RULE_VERSION,
+    evidence.json,
+    evidence.fingerprint,
+    now,
+    now,
   );
+  assertChangedOnce(inserted.changes, "match candidate insert");
   return readCandidate(connection, candidateId) ?? invalidState("inserted candidate cannot be read");
 }
 
@@ -1793,36 +1323,28 @@ function autoSettleCandidate(
   entry: LedgerEntryRow,
   candidate: MatchCandidate,
   now: number,
+  slots: ReturnType<typeof receiptReader>,
 ): ReconcileEntryResult {
-  if (hasOpenLedgerConflict(connection, entry.ledger_entry_id)) {
+  if (hasOpenLedgerConflictIdentity(connection, entry.ledger_entry_id)) {
     throw new ReconciliationError(
       "match_state_conflict",
       "ledger entry has unresolved provider evidence conflicts",
     );
   }
-  const currentFacts = readCandidateFacts(connection, entry)
-    .map((fact) => readCandidateByTuple(
-      connection,
-      entry.ledger_entry_id,
-      fact.order_id,
-      fact.slot_id,
-    ))
+  const currentFacts = slots.candidates()
+    .map((fact) => readCandidateByTuple(connection, entry.ledger_entry_id, fact))
     .filter((item) => item === null || item.status === "ELIGIBLE");
   if (currentFacts.length !== 1 || currentFacts[0]?.candidateId !== candidate.candidateId) {
     throw new ReconciliationError("candidate_set_changed", "candidate set is no longer unique");
   }
 
   const order = requireOrderDecision(connection, candidate.orderId);
-  if (
-    order.payment_status !== "UNPAID" ||
-    order.payment_basis !== "NONE" ||
-    order.received_amount_cents !== null ||
+  checkAutomaticOrder(order, () =>
     hasSettledPaymentIdentity(connection, entry.ledger_entry_id, "automatic") ||
-    readActiveMatchForOrder(connection, order.order_id) !== null
-  ) {
-    throw new ReconciliationError("match_state_conflict", "automatic settlement facts have changed");
-  }
+    readActiveMatchForOrder(connection, order.order_id) !== null,
+  );
 
+  let paymentMatchId: string;
   const operationKey = `auto-settlement:${candidate.candidateFingerprint}`;
   const existingOperation = readOperationByKey(connection, operationKey);
   if (existingOperation) {
@@ -1840,130 +1362,14 @@ function autoSettleCandidate(
     if (!existingMatch || existingMatch.status !== "SETTLED" || existingMatch.candidateId !== candidate.candidateId) {
       throw new ReconciliationError("match_state_conflict", "automatic settlement operation result is incomplete");
     }
-    return {
-      kind: "auto_settled",
-      ledgerEntryId: entry.ledger_entry_id,
-      candidateId: candidate.candidateId,
-      paymentMatchId: existingMatch.paymentMatchId,
-      orderId: candidate.orderId,
-    };
+    paymentMatchId = existingMatch.paymentMatchId;
+  } else {
+    paymentMatchId = randomUUID();
+    const decision = automaticConfirmation({
+      ...candidateOperation(candidate, now), operationType: "AUTO_SETTLEMENT", operationKey, paymentMatchId,
+    }, entry, candidate);
+    commitDecision(connection, order, entry, decision);
   }
-
-  const paymentMatchId = randomUUID();
-  const operationId = randomUUID();
-  const fingerprintInput: FinancialOperationFingerprintInput = {
-    operationType: "AUTO_SETTLEMENT",
-    actorType: "SYSTEM",
-    actorId: null,
-    orderId: candidate.orderId,
-    ledgerEntryId: entry.ledger_entry_id,
-    candidateId: candidate.candidateId,
-    paymentMatchId,
-    reversesOperationId: null,
-    reason: null,
-  };
-  const operation = insertFinancialOperation(connection, {
-    financialOperationId: operationId,
-    operationKey,
-    fingerprintInput,
-    orderId: candidate.orderId,
-    ledgerEntryId: entry.ledger_entry_id,
-    reversesOperationId: null,
-    reason: null,
-    now,
-  });
-  assertChangedOnce(
-    connection
-      .prepare(
-        `UPDATE match_candidates
-            SET status = 'SELECTED', decided_by_operation_id = ?,
-                updated_at = ?, decided_at = ?
-          WHERE candidate_id = ? AND status = 'ELIGIBLE'`,
-      )
-      .run(operation.financialOperationId, now, now, candidate.candidateId).changes,
-    "automatic candidate selection",
-  );
-  const receivedAmountCents = toSafeInteger(entry.amount_cents, "ledger amount");
-  postAccountingTransaction(connection, {
-    operation,
-    orderId: order.order_id,
-    ledgerEntryId: entry.ledger_entry_id,
-    transactionType: "SETTLEMENT",
-    amountCents: receivedAmountCents,
-    debitAccount: "PROVIDER_CASH",
-    creditAccount: "ORDER_SETTLEMENT",
-    now,
-  });
-  assertChangedOnce(
-    connection
-      .prepare(
-        `INSERT INTO payment_matches(
-           payment_match_id, ledger_entry_id, order_id, candidate_id,
-           match_role, evidence_type, evidence_json, status,
-           created_by_operation_id, resolved_by_operation_id,
-           created_at, updated_at, resolved_at
-         ) VALUES (?, ?, ?, ?, 'PRIMARY_SETTLEMENT', 'AMOUNT_INFERRED', ?,
-                   'SETTLED', ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        paymentMatchId,
-        entry.ledger_entry_id,
-        candidate.orderId,
-        candidate.candidateId,
-        JSON.stringify(candidate.evidence),
-        operation.financialOperationId,
-        operation.financialOperationId,
-        now,
-        now,
-        now,
-      ).changes,
-    "automatic payment match insert",
-  );
-  setLedgerState(connection, entry, "ALLOCATED", now);
-  const nextVersion = updateOrderPayment(connection, {
-    order,
-    paymentStatus: "CONFIRMED",
-    paymentBasis: "INFERRED",
-    receivedAmountCents,
-    now,
-  });
-  insertOrderEvent(connection, {
-    orderId: order.order_id,
-    sequence: nextVersion,
-    type: "PAYMENT_CONFIRMED",
-    now,
-    details: {
-      financial_operation_id: operation.financialOperationId,
-      payment_match_id: paymentMatchId,
-      candidate_id: candidate.candidateId,
-      evidence_type: "AMOUNT_INFERRED",
-    },
-  });
-  insertOutboxEvent(connection, {
-    operation,
-    order: {
-      ...order,
-      received_amount_cents: BigInt(receivedAmountCents),
-      payment_status: "CONFIRMED",
-      payment_basis: "INFERRED",
-      version: nextVersion,
-    },
-    eventType: "PAYMENT_CONFIRMED",
-    eventDetails: {
-      payment_match_id: paymentMatchId,
-      candidate_id: candidate.candidateId,
-      evidence_type: "AMOUNT_INFERRED",
-    },
-    now,
-  });
-  resolveEntryExceptions(
-    connection,
-    entry.ledger_entry_id,
-    operation,
-    "auto_settled",
-    paymentMatchId,
-    now,
-  );
   return {
     kind: "auto_settled",
     ledgerEntryId: entry.ledger_entry_id,
@@ -1973,698 +1379,384 @@ function autoSettleCandidate(
   };
 }
 
+const pendingCandidates = statementFor(`
+  ${CANDIDATE_COLUMNS} WHERE ledger_entry_id = ? AND status = 'ELIGIBLE'
+`);
+const finishCandidate = statementFor(`
+  UPDATE match_candidates
+     SET status = ?, decided_by_operation_id = ?, updated_at = ?, decided_at = ?
+   WHERE candidate_id = ? AND status = 'ELIGIBLE'
+`);
+
+function candidateOperation(candidate: MatchCandidate, now: number) {
+  return {
+    financialOperationId: randomUUID(),
+    actorType: "SYSTEM" as const,
+    actorId: null,
+    orderId: candidate.orderId,
+    ledgerEntryId: candidate.ledgerEntryId,
+    candidateId: candidate.candidateId,
+    reversesOperationId: null,
+    reason: null,
+    now,
+  };
+}
+
+function finishCandidateDecision(
+  connection: DatabaseSync, candidateId: string, operation: FinancialOperation, status: "SELECTED" | "SUPERSEDED",
+) {
+  const result = finishCandidate(connection).run(
+    status, operation.financialOperationId, operation.createdAt, operation.createdAt, candidateId,
+  );
+  assertChangedOnce(result.changes, status === "SELECTED" ? "automatic candidate selection" : "candidate supersede");
+}
+
 function supersedeStaleEligibleCandidates(
   connection: DatabaseSync,
   entry: LedgerEntryRow,
   activeCandidateIds: ReadonlySet<string>,
   now: number,
 ): void {
-  const stale = (connection
-    .prepare(`${CANDIDATE_COLUMNS} WHERE ledger_entry_id = ? AND status = 'ELIGIBLE'`)
-    .all(entry.ledger_entry_id) as unknown as CandidateRow[])
-    .map(mapCandidate)
-    .filter((candidate) => !activeCandidateIds.has(candidate.candidateId));
-  for (const candidate of stale) {
-    const operationId = randomUUID();
-    const input: FinancialOperationFingerprintInput = {
-      operationType: "SUPERSEDE_CANDIDATE",
-      actorType: "SYSTEM",
-      actorId: null,
-      orderId: candidate.orderId,
-      ledgerEntryId: candidate.ledgerEntryId,
-      candidateId: candidate.candidateId,
-      paymentMatchId: null,
-      reversesOperationId: null,
-      reason: null,
-    };
+  const rows = pendingCandidates(connection).all(entry.ledger_entry_id) as unknown as CandidateRow[];
+  for (const candidate of rows.map(mapCandidate)) {
+    if (activeCandidateIds.has(candidate.candidateId)) continue;
     const operation = insertFinancialOperation(connection, {
-      financialOperationId: operationId,
+      ...candidateOperation(candidate, now),
       operationKey: `supersede:${candidate.candidateId}`,
-      fingerprintInput: input,
-      orderId: candidate.orderId,
-      ledgerEntryId: candidate.ledgerEntryId,
-      reversesOperationId: null,
-      reason: null,
-      now,
+      operationType: "SUPERSEDE_CANDIDATE",
+      paymentMatchId: null,
     });
-    assertChangedOnce(
-      connection
-        .prepare(
-          `UPDATE match_candidates
-              SET status = 'SUPERSEDED', decided_by_operation_id = ?,
-                  updated_at = ?, decided_at = ?
-            WHERE candidate_id = ? AND status = 'ELIGIBLE'`,
-        )
-        .run(operation.financialOperationId, now, now, candidate.candidateId).changes,
-      "candidate supersede",
-    );
+    finishCandidateDecision(connection, candidate.candidateId, operation, "SUPERSEDED");
   }
 }
 
-function findOpenExceptionForLedgerEntry(
-  connection: DatabaseSync,
-  ledgerEntryId: string,
-): FinancialException | null {
-  const row = connection
-    .prepare(
-      `${EXCEPTION_COLUMNS}
-        WHERE ledger_entry_id = ? AND status = 'OPEN'
-        ORDER BY created_at DESC, exception_id DESC
-        LIMIT 1`,
-    )
-    .get(ledgerEntryId) as unknown as ExceptionRow | undefined;
-  return row ? mapException(row) : null;
-}
+const readException = readByKey(`${EXCEPTION_COLUMNS} WHERE exception_id = ?`, mapException);
+const findOpenExceptionForLedgerEntry = readByKey(`
+  ${EXCEPTION_COLUMNS}
+   WHERE ledger_entry_id = ? AND status = 'OPEN'
+   ORDER BY created_at DESC, exception_id DESC LIMIT 1
+`, mapException);
+
+const exceptionByFingerprint = statementFor(`
+  ${EXCEPTION_COLUMNS} WHERE exception_fingerprint = ?
+`);
+const latestClassification = statementFor(`
+  SELECT exception_id, COUNT(*) OVER () AS total FROM financial_exceptions
+   WHERE provider_account_key = ? AND exception_type = ?
+     AND ledger_entry_id IS ? AND order_id IS ? AND candidate_id IS ?
+   ORDER BY created_at DESC, exception_id DESC LIMIT 1
+`);
+const addException = statementFor(`
+  INSERT INTO financial_exceptions(
+    exception_id, provider_account_key, exception_type, ledger_entry_id,
+    order_id, candidate_id, context_key, details_json, details_fingerprint,
+    exception_fingerprint, status, resolution_operation_id,
+    resolution_json, resolution_fingerprint, created_at, resolved_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', NULL, NULL, NULL, ?, NULL)
+`);
 
 function ensureException(
   connection: DatabaseSync,
-  input: {
-    readonly providerAccountKey: string;
-    readonly exceptionType: FinancialExceptionType;
-    readonly ledgerEntryId: string | null;
-    readonly orderId: string | null;
-    readonly candidateId: string | null;
-    readonly contextKey: string;
+  input: FinancialExceptionFingerprintInput & {
     readonly details: Readonly<Record<string, unknown>>;
     readonly now: number;
   },
 ): FinancialException {
-  // Exception facts are immutable. When a classification returns after an
-  // earlier occurrence was resolved, derive a new bounded context key so the
-  // current occurrence can be represented without reopening history.
-  let candidateInput = input;
-  for (let attempt = 0; attempt < 64; attempt += 1) {
-    const fingerprint = financialExceptionFingerprint(candidateInput);
-    const existing = connection
-      .prepare(`${EXCEPTION_COLUMNS} WHERE exception_fingerprint = ?`)
-      .get(fingerprint) as unknown as ExceptionRow | undefined;
-    if (existing?.status === "OPEN") return mapException(existing);
-    if (!existing) {
-      const exceptionId = randomUUID();
-      const detailsJson = JSON.stringify(candidateInput.details);
-      assertChangedOnce(
-        connection
-          .prepare(
-            `INSERT INTO financial_exceptions(
-               exception_id, provider_account_key, exception_type, ledger_entry_id,
-               order_id, candidate_id, context_key, details_json, details_fingerprint,
-               exception_fingerprint, status, resolution_operation_id,
-               resolution_json, resolution_fingerprint, created_at, resolved_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OPEN', NULL, NULL, NULL, ?, NULL)`,
-          )
-          .run(
-            exceptionId,
-            candidateInput.providerAccountKey,
-            candidateInput.exceptionType,
-            candidateInput.ledgerEntryId,
-            candidateInput.orderId,
-            candidateInput.candidateId,
-            candidateInput.contextKey,
-            detailsJson,
-            financialExceptionDetailsFingerprint(detailsJson),
-            fingerprint,
-            candidateInput.now,
-          ).changes,
-        "financial exception insert",
-      );
-      return mapException(
-        connection
-          .prepare(`${EXCEPTION_COLUMNS} WHERE exception_id = ?`)
-          .get(exceptionId) as unknown as ExceptionRow,
-      );
-    }
+  const lookup = exceptionByFingerprint(connection);
+  let contextKey = input.contextKey;
+  let fingerprint = financialExceptionFingerprint(input);
+  let existing = lookup.get(fingerprint) as ExceptionRow | undefined;
 
-    const history = readExceptionClassificationHistory(connection, input);
-    const latest = history[0] ?? existing;
-    candidateInput = {
-      ...input,
-      contextKey: `reclassified:${history.length + 1}:${latest.exception_id}`,
-    };
-  }
-  throw new Error("financial exception classification history is exhausted");
-}
-
-function readExceptionClassificationHistory(
-  connection: DatabaseSync,
-  input: {
-    readonly providerAccountKey: string;
-    readonly exceptionType: FinancialExceptionType;
-    readonly ledgerEntryId: string | null;
-    readonly orderId: string | null;
-    readonly candidateId: string | null;
-  },
-): ExceptionRow[] {
-  return connection
-    .prepare(
-      `${EXCEPTION_COLUMNS}
-        WHERE provider_account_key = ?
-          AND exception_type = ?
-          AND ledger_entry_id IS ?
-          AND order_id IS ?
-          AND candidate_id IS ?
-        ORDER BY created_at DESC, exception_id DESC`,
-    )
-    .all(
+  // A resolved occurrence stays immutable. Its successor is fixed by the
+  // history in this write transaction, so retrying cannot produce another key.
+  if (existing && existing.status !== "OPEN") {
+    const latest = latestClassification(connection).get(
       input.providerAccountKey,
       input.exceptionType,
       input.ledgerEntryId,
       input.orderId,
       input.candidateId,
-    ) as unknown as ExceptionRow[];
-}
-
-function resolveOrderDisputes(
-  connection: DatabaseSync,
-  operation: FinancialOperation,
-  paymentMatchId: string,
-  now: number,
-): void {
-  const outstanding = connection.prepare(`SELECT DISTINCT ledger_entry_id FROM financial_exceptions
-    WHERE order_id = ? AND status = 'OPEN' AND exception_type = 'RECONCILIATION_CONFLICT'
-      AND json_extract(details_json, '$.reason') = 'settlement_reversed'`)
-    .all(operation.orderId) as { ledger_entry_id: string | null }[];
-  const resolution = JSON.stringify({ resolution: "dispute_reconfirmed", payment_match_id: paymentMatchId });
-  connection.prepare(`UPDATE financial_exceptions
-    SET status = 'RESOLVED', resolution_operation_id = ?, resolution_json = ?, resolution_fingerprint = ?, resolved_at = ?
-    WHERE order_id = ? AND status = 'OPEN' AND exception_type = 'RECONCILIATION_CONFLICT'
-      AND json_extract(details_json, '$.reason') = 'settlement_reversed'`)
-    .run(operation.financialOperationId, resolution, financialExceptionResolutionFingerprint(resolution), now, operation.orderId);
-  for (const previous of outstanding) {
-    if (!previous.ledger_entry_id || previous.ledger_entry_id === operation.ledgerEntryId || hasSettledPaymentIdentity(connection, previous.ledger_entry_id)) continue;
-    const entry = requireLedgerEntry(connection, previous.ledger_entry_id);
-    ensureException(connection, {
-      providerAccountKey: entry.provider_account_key, exceptionType: "UNMATCHED_CREDIT",
-      ledgerEntryId: entry.ledger_entry_id, orderId: null, candidateId: null,
-      contextKey: operation.financialOperationId,
-      details: { reason: "disputed_order_reconfirmed_with_another_payment" }, now,
-    });
+    ) as { exception_id: string; total: bigint | number } | undefined;
+    const count = toSafeInteger(latest?.total ?? 0, "exception classification count");
+    contextKey = `reclassified:${count + 1}:${latest?.exception_id ?? existing.exception_id}`;
+    fingerprint = financialExceptionFingerprint({ ...input, contextKey });
+    existing = lookup.get(fingerprint) as ExceptionRow | undefined;
   }
-}
+  if (existing?.status === "OPEN") return mapException(existing);
+  if (existing) throw new Error("financial exception classification history is exhausted");
 
-function resolveEntryExceptions(
-  connection: DatabaseSync,
-  ledgerEntryId: string,
-  operation: FinancialOperation,
-  resolution: string,
-  paymentMatchId: string,
-  now: number,
-): void {
-  const resolutionJson = JSON.stringify({ resolution, payment_match_id: paymentMatchId });
-  connection
-    .prepare(
-      `UPDATE financial_exceptions
-          SET status = 'RESOLVED', resolution_operation_id = ?,
-              resolution_json = ?, resolution_fingerprint = ?, resolved_at = ?
-        WHERE ledger_entry_id = ? AND status = 'OPEN'
-          AND (order_id IS NULL OR order_id = ?)`,
-    )
-    .run(
-      operation.financialOperationId,
-      resolutionJson,
-      financialExceptionResolutionFingerprint(resolutionJson),
-      now,
-      ledgerEntryId,
-      operation.orderId,
-    );
-
-  if (
-    operation.operationType !== "AUTO_SETTLEMENT" &&
-    operation.operationType !== "MANUAL_SETTLEMENT"
-  ) {
-    return;
-  }
-  if (operation.orderId === null || paymentMatchId === null) {
-    throw new ReconciliationError(
-      "match_state_conflict",
-      "settlement exception resolution has incomplete operation facts",
-    );
-  }
-  const supersededResolutionJson = JSON.stringify({
-    resolution: "superseded_by_settlement",
-    payment_match_id: paymentMatchId,
-  });
-  connection
-    .prepare(
-      `UPDATE financial_exceptions
-          SET status = 'RESOLVED', resolution_operation_id = ?,
-              resolution_json = ?, resolution_fingerprint = ?, resolved_at = ?
-        WHERE ledger_entry_id = ? AND status = 'OPEN'
-          AND order_id IS NOT NULL AND order_id != ?
-          AND NOT (exception_type = 'RECONCILIATION_CONFLICT'
-            AND json_extract(details_json, '$.reason') = 'settlement_reversed')`,
-    )
-    .run(
-      operation.financialOperationId,
-      supersededResolutionJson,
-      financialExceptionResolutionFingerprint(supersededResolutionJson),
-      now,
-      ledgerEntryId,
-      operation.orderId,
-    );
-}
-
-function insertFinancialOperation(
-  connection: DatabaseSync,
-  input: {
-    readonly financialOperationId: string;
-    readonly operationKey: string;
-    readonly fingerprintInput: FinancialOperationFingerprintInput;
-    readonly orderId: string | null;
-    readonly ledgerEntryId: string | null;
-    readonly reversesOperationId: string | null;
-    readonly reason: string | null;
-    readonly now: number;
-  },
-): FinancialOperation {
-  const requestFingerprint = financialOperationFingerprint(input.fingerprintInput);
-  assertChangedOnce(
-    connection
-      .prepare(
-        `INSERT INTO financial_operations(
-           financial_operation_id, operation_key, request_fingerprint, request_json,
-           operation_type, actor_type, actor_id, order_id, ledger_entry_id,
-           reverses_operation_id, reason, created_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        input.financialOperationId,
-        input.operationKey,
-        requestFingerprint,
-        JSON.stringify(financialOperationEvidence(input.fingerprintInput)),
-        input.fingerprintInput.operationType,
-        input.fingerprintInput.actorType,
-        input.fingerprintInput.actorId,
-        input.orderId,
-        input.ledgerEntryId,
-        input.reversesOperationId,
-        input.reason,
-        input.now,
-      ).changes,
-    "financial operation insert",
+  const exceptionId = randomUUID();
+  const detailsJson = JSON.stringify(input.details);
+  const inserted = addException(connection).run(
+    exceptionId,
+    input.providerAccountKey,
+    input.exceptionType,
+    input.ledgerEntryId,
+    input.orderId,
+    input.candidateId,
+    contextKey,
+    detailsJson,
+    financialExceptionDetailsFingerprint(detailsJson),
+    fingerprint,
+    input.now,
   );
-  if (auditContextAvailable(connection)) {
-    const order = input.orderId ? connection.prepare("SELECT api_client_id FROM payment_orders WHERE order_id = ?").get(input.orderId) : undefined;
-    const entry = input.ledgerEntryId ? connection.prepare("SELECT amount_cents FROM ledger_entries WHERE ledger_entry_id = ?").get(input.ledgerEntryId) : undefined;
-    appendAuditEvent(connection, {
-      occurredAt: input.now, actorType: input.fingerprintInput.actorType, actorId: input.fingerprintInput.actorId ?? undefined,
-      action: "financial." + input.fingerprintInput.operationType.toLowerCase(), outcome: "SUCCESS",
-      subjectType: "financial_operation", subjectId: input.financialOperationId,
-      context: auditSiteContext(connection, typeof order?.api_client_id === "string" ? order.api_client_id : null),
-      details: { financial_operation_id: input.financialOperationId, operation_type: input.fingerprintInput.operationType,
-        order_id: input.orderId, ledger_entry_id: input.ledgerEntryId, reverses_operation_id: input.reversesOperationId,
-        amount_cents: entry?.amount_cents === undefined ? null : Number(entry.amount_cents) },
+  assertChangedOnce(inserted.changes, "financial exception insert");
+  return readException(connection, exceptionId) ?? invalidState("inserted exception cannot be read");
+}
+
+const reversedSettlement = `exception_type = 'RECONCILIATION_CONFLICT'
+  AND json_extract(details_json, '$.reason') = 'settlement_reversed'`;
+
+const pendingForReceipt = statementFor(`
+  SELECT exception_id, order_id FROM financial_exceptions
+   WHERE ledger_entry_id = ? AND status = 'OPEN'
+     AND (order_id IS NULL OR order_id = ? OR NOT (${reversedSettlement}))
+`);
+const disputesForOrder = statementFor(`
+  SELECT exception_id, ledger_entry_id FROM financial_exceptions
+   WHERE order_id = ? AND status = 'OPEN' AND ${reversedSettlement}
+`);
+const closeException = statementFor(`
+  UPDATE financial_exceptions
+     SET status = 'RESOLVED', resolution_operation_id = ?, resolution_json = ?,
+         resolution_fingerprint = ?, resolved_at = ?
+   WHERE exception_id = ? AND status = 'OPEN'
+`);
+
+function resolveSettlementExceptions(
+  connection: DatabaseSync,
+  operation: FinancialOperation,
+  paymentMatchId: string,
+  { reconfirming, resolution: reason }: Extract<PaymentDecision, { matchStatus: "SETTLED" }>,
+): void {
+  const { financialOperationId, orderId, ledgerEntryId, operationType, createdAt: now } = operation;
+  if (!orderId || !ledgerEntryId || !paymentMatchId ||
+      (operationType !== "AUTO_SETTLEMENT" && operationType !== "MANUAL_SETTLEMENT")) {
+    throw new ReconciliationError("match_state_conflict", "settlement exception resolution has incomplete operation facts");
+  }
+  const resolve = (id: string, resolution: string) => {
+    const json = JSON.stringify({ resolution, payment_match_id: paymentMatchId });
+    const updated = closeException(connection).run(
+      financialOperationId,
+      json,
+      financialExceptionResolutionFingerprint(json),
+      now,
+      id,
+    );
+    assertChangedOnce(updated.changes, "financial exception resolution");
+  };
+
+  // A receipt can supersede another order's inference, never its reversal.
+  const open = pendingForReceipt(connection).all(ledgerEntryId, orderId) as {
+    exception_id: string;
+    order_id: string | null;
+  }[];
+  for (const row of open) {
+    resolve(row.exception_id, row.order_id === null || row.order_id === orderId ? reason : "superseded_by_settlement");
+  }
+  if (!reconfirming) return;
+
+  // Replacing a payment resolves the dispute but leaves any unused money for review.
+  const previous = new Set<string>();
+  const disputes = disputesForOrder(connection).all(orderId) as { exception_id: string; ledger_entry_id: string | null }[];
+  for (const row of disputes) {
+    resolve(row.exception_id, "dispute_reconfirmed");
+    if (row.ledger_entry_id && row.ledger_entry_id !== ledgerEntryId) previous.add(row.ledger_entry_id);
+  }
+  for (const id of previous) {
+    if (hasSettledPaymentIdentity(connection, id)) continue;
+    const entry = requireLedgerEntry(connection, id);
+    ensureException(connection, {
+      providerAccountKey: entry.provider_account_key,
+      exceptionType: "UNMATCHED_CREDIT",
+      ledgerEntryId: id,
+      orderId: null,
+      candidateId: null,
+      contextKey: financialOperationId,
+      details: { reason: "disputed_order_reconfirmed_with_another_payment" },
+      now,
     });
   }
+}
+
+const addOperation = statementFor(`
+  INSERT INTO financial_operations(
+    financial_operation_id, operation_key, request_fingerprint, request_json,
+    operation_type, actor_type, actor_id, order_id, ledger_entry_id,
+    reverses_operation_id, reason, created_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+`);
+
+const readOperationByKey = readByKey(`${OPERATION_COLUMNS} WHERE operation_key = ?`, mapOperation);
+const auditAmount = statementFor("SELECT amount_cents FROM ledger_entries WHERE ledger_entry_id = ?");
+
+function insertFinancialOperation(connection: DatabaseSync, input: OperationRequest): FinancialOperation {
+  const request = encodeEvidence(financialOperationEvidence(input));
+  const inserted = addOperation(connection).run(
+    input.financialOperationId,
+    input.operationKey,
+    request.fingerprint,
+    request.json,
+    input.operationType,
+    input.actorType,
+    input.actorId,
+    input.orderId,
+    input.ledgerEntryId,
+    input.reversesOperationId,
+    input.reason,
+    input.now,
+  );
+  assertChangedOnce(inserted.changes, "financial operation insert");
+
+  const order = input.orderId ? auditOrderSnapshot(connection, input.orderId) : undefined;
+  const entry = input.ledgerEntryId ? auditAmount(connection).get(input.ledgerEntryId) : undefined;
+  appendAuditEvent(connection, {
+    occurredAt: input.now,
+    actorType: input.actorType,
+    actorId: input.actorId ?? undefined,
+    action: "financial." + input.operationType.toLowerCase(),
+    outcome: "SUCCESS",
+    subjectType: "financial_operation",
+    subjectId: input.financialOperationId,
+    context: order?.context ?? { siteId: null, siteName: null },
+    details: {
+      financial_operation_id: input.financialOperationId,
+      operation_type: input.operationType,
+      order_id: input.orderId,
+      ledger_entry_id: input.ledgerEntryId,
+      reverses_operation_id: input.reversesOperationId,
+      amount_cents: entry?.amount_cents === undefined ? null : Number(entry.amount_cents),
+    },
+  });
   return readOperation(connection, input.financialOperationId) ?? invalidState("inserted operation cannot be read");
 }
 
-function readDecisionReplay(
-  connection: DatabaseSync,
-  financialOperationId: string,
-  input: FinancialOperationFingerprintInput,
-): FinancialOperation | null {
-  const existing = readOperation(connection, financialOperationId);
-  if (!existing) {
-    return null;
-  }
-  if (
-    existing.operationKey !== `admin:${financialOperationId}` ||
-    existing.requestFingerprint !== financialOperationFingerprint(input) ||
-    existing.operationType !== input.operationType
-  ) {
-    throw new ReconciliationError("operation_conflict", "financial operation ID was reused with different input");
-  }
-  return existing;
-}
-
-function readOperation(connection: DatabaseSync, id: string): FinancialOperation | null {
-  const row = connection
-    .prepare(`${OPERATION_COLUMNS} WHERE financial_operation_id = ?`)
-    .get(id) as unknown as FinancialOperationRow | undefined;
-  return row ? mapOperation(row) : null;
-}
-
-function readOperationByKey(connection: DatabaseSync, operationKey: string): FinancialOperation | null {
-  const row = connection
-    .prepare(`${OPERATION_COLUMNS} WHERE operation_key = ?`)
-    .get(operationKey) as unknown as FinancialOperationRow | undefined;
-  return row ? mapOperation(row) : null;
-}
-
-function readCandidate(connection: DatabaseSync, candidateId: string): MatchCandidate | null {
-  const row = connection
-    .prepare(`${CANDIDATE_COLUMNS} WHERE candidate_id = ?`)
-    .get(candidateId) as unknown as CandidateRow | undefined;
-  return row ? mapCandidate(row) : null;
-}
+const candidateForSlot = statementFor(`
+  ${CANDIDATE_COLUMNS}
+   WHERE ledger_entry_id = ? AND order_id = ? AND slot_id = ?
+     AND evidence_type = 'AMOUNT_INFERRED' AND rule_version = ?
+`);
 
 function readCandidateByTuple(
   connection: DatabaseSync,
   ledgerEntryId: string,
-  orderId: string,
-  slotId: string,
+  fact: CandidateFactRow,
 ): MatchCandidate | null {
-  const row = connection
-    .prepare(
-      `${CANDIDATE_COLUMNS}
-        WHERE ledger_entry_id = ? AND order_id = ? AND slot_id = ?
-          AND evidence_type = 'AMOUNT_INFERRED' AND rule_version = ?`,
-    )
-    .get(ledgerEntryId, orderId, slotId, RECONCILIATION_RULE_VERSION) as unknown as CandidateRow | undefined;
+  const row = candidateForSlot(connection)
+    .get(ledgerEntryId, fact.order_id, fact.slot_id, RECONCILIATION_RULE_VERSION) as CandidateRow | undefined;
   return row ? mapCandidate(row) : null;
 }
 
-function readPaymentMatch(connection: DatabaseSync, paymentMatchId: string): PaymentMatch | null {
-  const row = connection
-    .prepare(`${PAYMENT_MATCH_COLUMNS} WHERE payment_match_id = ?`)
-    .get(paymentMatchId) as unknown as PaymentMatchRow | undefined;
-  return row ? mapPaymentMatch(row) : null;
-}
+const readPaymentMatch = readByKey(`${PAYMENT_MATCH_COLUMNS} WHERE payment_match_id = ?`, mapPaymentMatch);
+const readPaymentMatchByCreationOperation = readByKey(`
+  ${PAYMENT_MATCH_COLUMNS} WHERE created_by_operation_id = ?
+`, mapPaymentMatch);
+const readActiveMatchForEntry = readByKey(`
+  ${PAYMENT_MATCH_COLUMNS} WHERE ledger_entry_id = ? AND status = 'SETTLED'
+`, mapPaymentMatch);
+// Match the partial unique index instead of scanning all settled entries.
+const readActiveMatchForOrder = readByKey(`
+  ${PAYMENT_MATCH_COLUMNS} WHERE order_id = ? AND match_role = 'PRIMARY_SETTLEMENT' AND status = 'SETTLED'
+`, mapPaymentMatch);
 
-function readPaymentMatchByCreationOperation(
-  connection: DatabaseSync,
-  financialOperationId: string,
-): PaymentMatch | null {
-  const row = connection
-    .prepare(`${PAYMENT_MATCH_COLUMNS} WHERE created_by_operation_id = ?`)
-    .get(financialOperationId) as unknown as PaymentMatchRow | undefined;
-  return row ? mapPaymentMatch(row) : null;
-}
-
-function readActiveMatchForEntry(connection: DatabaseSync, ledgerEntryId: string): PaymentMatch | null {
-  const row = connection
-    .prepare(
-      `${PAYMENT_MATCH_COLUMNS}
-        WHERE ledger_entry_id = ? AND status = 'SETTLED'`,
-    )
-    .get(ledgerEntryId) as unknown as PaymentMatchRow | undefined;
-  return row ? mapPaymentMatch(row) : null;
-}
-
-function readActiveMatchForOrder(connection: DatabaseSync, orderId: string): PaymentMatch | null {
-  const row = connection
-    .prepare(`${PAYMENT_MATCH_COLUMNS} WHERE order_id = ? AND status = 'SETTLED'`)
-    .get(orderId) as unknown as PaymentMatchRow | undefined;
-  return row ? mapPaymentMatch(row) : null;
-}
+const latestMatch = statementFor(`
+  SELECT payment_match_id FROM payment_matches
+   WHERE ledger_entry_id = ? ORDER BY created_at DESC, payment_match_id DESC LIMIT 1
+`);
 
 function latestMatchContext(connection: DatabaseSync, ledgerEntryId: string): string {
-  const row = connection
-    .prepare(
-      `SELECT payment_match_id
-         FROM payment_matches
-        WHERE ledger_entry_id = ?
-        ORDER BY created_at DESC, payment_match_id DESC
-        LIMIT 1`,
-    )
-    .get(ledgerEntryId) as { payment_match_id: string } | undefined;
+  const row = latestMatch(connection).get(ledgerEntryId) as { payment_match_id: string } | undefined;
   return row?.payment_match_id ?? "initial";
 }
 
+const decisionOrder = statementFor(`
+  SELECT ${DECISION_ORDER_FIELDS} FROM payment_orders WHERE order_id = ?
+`);
+
 function requireOrderDecision(connection: DatabaseSync, orderId: string): OrderDecisionRow {
-  const row = connection
-    .prepare(
-      `SELECT order_id, merchant_order_no, product_name, note,
-               requested_amount_cents,
-              payable_amount_cents, received_amount_cents, currency,
-              payment_status, payment_basis, refund_status, updated_at, version
-         FROM payment_orders
-        WHERE order_id = ?`,
-    )
-    .get(orderId) as unknown as OrderDecisionRow | undefined;
+  const row = decisionOrder(connection).get(orderId) as OrderDecisionRow | undefined;
   if (!row) throw new ReconciliationError("candidate_not_found", "payment order does not exist");
   return row;
 }
 
-function manualOrderUsesProviderAccount(
-  connection: DatabaseSync,
-  orderId: string,
-  ledgerEntryId: string,
-): boolean {
-  return connection
-    .prepare(
-      `SELECT 1 AS present
-         FROM payment_orders AS orders
-         JOIN ledger_entries AS entry ON entry.ledger_entry_id = ?
-        WHERE orders.order_id = ? AND ${manualProviderAccountEligibilitySql(connection, "orders", "entry")}`,
-    )
-    .get(ledgerEntryId, orderId) !== undefined;
+const manualPair = identityStatement(db => `
+  SELECT 1 FROM payment_orders AS orders
+    JOIN ledger_entries AS entry ON entry.ledger_entry_id = ?
+   WHERE orders.order_id = ?
+     AND ${manualOrderEligibilitySql("orders")}
+     AND ${manualProviderAccountEligibilitySql(db, "orders", "entry")}
+`);
+
+// Every new settlement and reversal passes through this writer. Replays
+// bypass it, and exceptions remain inside the same order/receipt transaction.
+function commitDecision(
+  connection: DatabaseSync, order: OrderDecisionRow, entry: LedgerEntryRow, decision: PaymentDecision,
+) {
+  const { request } = decision;
+  const { paymentMatchId, now } = request;
+  if (request.operationType === "MANUAL_SETTLEMENT") {
+    supersedeStaleEligibleCandidates(connection, entry, new Set(), now);
+  }
+  const operation = insertFinancialOperation(connection, request);
+  if (operation.operationType !== request.operationType || operation.orderId !== request.orderId ||
+      operation.ledgerEntryId !== request.ledgerEntryId || operation.createdAt !== now) {
+    throw new Error("financial operation differs from the settlement decision");
+  }
+  if (request.operationType === "AUTO_SETTLEMENT") {
+    finishCandidateDecision(connection, request.candidateId, operation, "SELECTED");
+  }
+  writePayment(connection, order, entry, decision);
+  if (decision.matchStatus === "SETTLED") {
+    resolveSettlementExceptions(connection, operation, paymentMatchId, decision);
+  } else {
+    ensureException(connection, {
+      providerAccountKey: entry.provider_account_key,
+      exceptionType: "RECONCILIATION_CONFLICT",
+      ledgerEntryId: entry.ledger_entry_id,
+      orderId: order.order_id,
+      candidateId: request.candidateId,
+      contextKey: operation.financialOperationId,
+      details: { reason: "settlement_reversed", payment_match_id: paymentMatchId },
+      now,
+    });
+  }
+  return operation;
 }
 
-function updateOrderPayment(
-  connection: DatabaseSync,
-  input: {
-    readonly order: OrderDecisionRow;
-    readonly paymentStatus: OrderDecisionRow["payment_status"];
-    readonly paymentBasis: OrderDecisionRow["payment_basis"];
-    readonly receivedAmountCents: number | null;
-    readonly now: number;
-  },
-): number {
-  const nextVersion = toSafeInteger(input.order.version, "order version") + 1;
-  assertChangedOnce(
-    connection
-      .prepare(
-        `UPDATE payment_orders
-            SET payment_status = ?, payment_basis = ?, received_amount_cents = ?,
-                updated_at = ?, version = version + 1
-          WHERE order_id = ? AND version = ? AND payment_status = ?`,
-      )
-      .run(
-        input.paymentStatus,
-        input.paymentBasis,
-        input.receivedAmountCents,
-        input.now,
-        input.order.order_id,
-        input.order.version,
-        input.order.payment_status,
-      ).changes,
-    "payment order state update",
-  );
-  return nextVersion;
-}
-
-function setLedgerState(
-  connection: DatabaseSync,
-  entry: LedgerEntryRow,
-  state: LedgerEntryRow["state"],
-  now: number,
-): void {
-  if (entry.state === state) return;
-  assertChangedOnce(
-    connection
-      .prepare(
-        `UPDATE ledger_entries
-            SET state = ?, updated_at = ?
-          WHERE ledger_entry_id = ? AND state = ?`,
-      )
-      .run(state, now, entry.ledger_entry_id, entry.state).changes,
-    "ledger entry state update",
-  );
-}
-
-function postAccountingTransaction(
-  connection: DatabaseSync,
-  input: {
-    readonly operation: FinancialOperation;
-    readonly orderId: string;
-    readonly ledgerEntryId: string;
-    readonly transactionType: "SETTLEMENT" | "REVERSAL";
-    readonly amountCents: number;
-    readonly debitAccount: "PROVIDER_CASH" | "ORDER_SETTLEMENT";
-    readonly creditAccount: "PROVIDER_CASH" | "ORDER_SETTLEMENT";
-    readonly now: number;
-  },
-): void {
-  const transactionId = randomUUID();
-  assertChangedOnce(
-    connection
-      .prepare(
-        `INSERT INTO ledger_transactions(
-           ledger_transaction_id, financial_operation_id, order_id,
-           ledger_entry_id, transaction_type, currency, status,
-           created_at, posted_at
-         ) VALUES (?, ?, ?, ?, ?, 'CNY', 'DRAFT', ?, NULL)`,
-      )
-      .run(
-        transactionId,
-        input.operation.financialOperationId,
-        input.orderId,
-        input.ledgerEntryId,
-        input.transactionType,
-        input.now,
-      ).changes,
-    "ledger transaction insert",
-  );
-  const insert = connection.prepare(
-    `INSERT INTO ledger_postings(
-       posting_id, ledger_transaction_id, account_code, side,
-       amount_cents, currency, order_id, ledger_entry_id, created_at
-     ) VALUES (?, ?, ?, ?, ?, 'CNY', ?, ?, ?)`,
-  );
-  assertChangedOnce(
-    insert.run(
-      randomUUID(),
-      transactionId,
-      input.debitAccount,
-      "DEBIT",
-      input.amountCents,
-      input.orderId,
-      input.ledgerEntryId,
-      input.now,
-    ).changes,
-    "debit posting insert",
-  );
-  assertChangedOnce(
-    insert.run(
-      randomUUID(),
-      transactionId,
-      input.creditAccount,
-      "CREDIT",
-      input.amountCents,
-      input.orderId,
-      input.ledgerEntryId,
-      input.now,
-    ).changes,
-    "credit posting insert",
-  );
-  assertChangedOnce(
-    connection
-      .prepare(
-        `UPDATE ledger_transactions
-            SET status = 'POSTED', posted_at = ?
-          WHERE ledger_transaction_id = ? AND status = 'DRAFT'`,
-      )
-      .run(input.now, transactionId).changes,
-    "ledger transaction post",
-  );
-}
-
-function insertOrderEvent(
-  connection: DatabaseSync,
-  input: {
-    readonly orderId: string;
-    readonly sequence: number;
-    readonly type:
-      | "PAYMENT_CONFIRMED"
-      | "PAYMENT_DISPUTED";
-    readonly now: number;
-    readonly details: Readonly<Record<string, unknown>>;
-  },
-): void {
-  const detailsJson = JSON.stringify(input.details);
-  assertChangedOnce(
-    connection
-      .prepare(
-        `INSERT INTO order_events(
-           event_id, order_id, sequence, event_type, occurred_at,
-           details_json, details_fingerprint
-         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        randomUUID(),
-        input.orderId,
-        input.sequence,
-        input.type,
-        input.now,
-        detailsJson,
-        orderEventDetailsFingerprint(detailsJson),
-      ).changes,
-    "payment order event insert",
-  );
-}
-
-function insertOutboxEvent(
-  connection: DatabaseSync,
-  input: {
-    readonly operation: FinancialOperation;
-    readonly order: OrderDecisionRow;
-    readonly eventType: "PAYMENT_CONFIRMED" | "PAYMENT_DISPUTED";
-    readonly eventDetails: Readonly<Record<string, unknown>>;
-    readonly now: number;
-  },
-): void {
-  const outboxEventId = randomUUID();
-  const payloadJson = JSON.stringify({
-    schema: "perpay:outbox-event:v2",
-    event_id: outboxEventId,
-    event_type: input.eventType,
-    financial_operation_id: input.operation.financialOperationId,
-    order_id: input.order.order_id,
-    merchant_order_no: input.order.merchant_order_no,
-    product_name: input.order.product_name,
-    note: input.order.note,
-    requested_amount_cents: toSafeInteger(input.order.requested_amount_cents, "requested amount"),
-    payable_amount_cents: toSafeInteger(input.order.payable_amount_cents, "payable amount"),
-    received_amount_cents: toSafeInteger(input.order.received_amount_cents, "received amount"),
-    currency: input.order.currency,
-    payment_status: input.order.payment_status,
-    payment_basis: input.order.payment_basis,
-    refund_status: input.order.refund_status,
-    event_details: input.eventDetails,
-    order_version: toSafeInteger(input.order.version, "order version"),
-    occurred_at: input.now,
-  });
-  assertChangedOnce(
-    connection
-      .prepare(
-        `INSERT INTO outbox_events(
-           outbox_event_id, financial_operation_id, aggregate_type,
-           aggregate_id, aggregate_version, event_type, payload_json,
-           payload_fingerprint, created_at
-         ) VALUES (?, ?, 'PAYMENT_ORDER', ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        outboxEventId,
-        input.operation.financialOperationId,
-        input.order.order_id,
-        input.order.version,
-        input.eventType,
-        payloadJson,
-        outboxPayloadFingerprint(payloadJson),
-        input.now,
-      ).changes,
-    "outbox event insert",
-  );
-}
-
+// Read back a new decision after all writes. On replay the request was built
+// from this same match in the current transaction, before any mutation.
 function decisionResult(
   connection: DatabaseSync,
   operation: FinancialOperation,
-  paymentMatchId: string,
-  replayed: boolean,
+  match: PaymentMatch | null,
+  replay?: OperationRequest,
 ): FinancialDecisionResult {
-  const match = readPaymentMatch(connection, paymentMatchId);
+  if (replay) checkReplay(operation, replay);
   if (!match) throw new ReconciliationError("match_not_found", "payment match does not exist");
   const orderVersion = decisionOrderVersion(connection, operation, match.orderId);
-  const paymentMatch = replayed
-    ? replayedPaymentMatch(match, operation)
-    : match;
   return Object.freeze({
     operation,
-    paymentMatch,
+    paymentMatch: replay ? replayedPaymentMatch(match, operation) : match,
     orderId: match.orderId,
     ledgerEntryId: match.ledgerEntryId,
     orderVersion,
-    replayed,
+    replayed: replay !== undefined,
   });
 }
+
+const decisionEvents = statementFor(`
+  SELECT sequence, occurred_at FROM order_events
+   WHERE order_id = ? AND event_type = ?
+     AND json_extract(details_json, '$.financial_operation_id') = ?
+`);
 
 function decisionOrderVersion(
   connection: DatabaseSync,
   operation: FinancialOperation,
   orderId: string,
 ): number {
-  const eventType = decisionEventType(operation.operationType);
-  const rows = connection
-    .prepare(
-      `SELECT sequence, occurred_at
-         FROM order_events
-        WHERE order_id = ?
-          AND event_type = ?
-          AND json_extract(details_json, '$.financial_operation_id') = ?`,
-    )
-    .all(orderId, eventType, operation.financialOperationId) as Array<{
+  const { eventType } = adminTransition(operation.operationType);
+  const rows = decisionEvents(connection).all(orderId, eventType, operation.financialOperationId) as Array<{
       sequence: bigint | number;
       occurred_at: bigint | number;
     }>;
@@ -2678,24 +1770,11 @@ function decisionOrderVersion(
   return toSafeInteger(rows[0].sequence, "financial operation order version");
 }
 
-function decisionEventType(
-  operationType: FinancialOperation["operationType"],
-): "PAYMENT_CONFIRMED" | "PAYMENT_DISPUTED" {
-  switch (operationType) {
-    case "MANUAL_SETTLEMENT":
-      return "PAYMENT_CONFIRMED";
-    case "REVERSE_SETTLEMENT":
-      return "PAYMENT_DISPUTED";
-    default:
-      throw new ReconciliationError("match_state_conflict", "financial operation has no decision event");
-  }
-}
-
 function replayedPaymentMatch(
   match: PaymentMatch,
   operation: FinancialOperation,
 ): PaymentMatch {
-  const status = operation.operationType === "REVERSE_SETTLEMENT" ? "REVERSED" : "SETTLED";
+  const { matchStatus: status } = adminTransition(operation.operationType);
   return Object.freeze({
     ...match,
     status,
@@ -2781,7 +1860,7 @@ function mapException(row: ExceptionRow): FinancialException {
   });
 }
 
-function financialNow(connection: DatabaseSync, nowInput: number | undefined, physicalClock: OrderClock): number {
+function financialNow(connection: DatabaseSync, nowInput: number | undefined, physicalClock: OrderTimeSource): number {
   let physical: number;
   try {
     physical = nowInput ?? physicalClock.read(connection);
@@ -2794,25 +1873,14 @@ function financialNow(connection: DatabaseSync, nowInput: number | undefined, ph
   if (!Number.isSafeInteger(physical) || physical < 0) {
     throw new RangeError("financial clock must be a non-negative safe integer");
   }
-  const clock = connection
-    .prepare("SELECT last_now_ms FROM order_clock WHERE singleton_key = 1")
-    .get() as { last_now_ms: bigint | number } | undefined;
-  if (!clock) throw new ReconciliationError("financial_clock_unavailable", "order clock is missing");
-  const previous = toSafeInteger(clock.last_now_ms, "financial clock");
-  if (previous - physical > MAX_ORDER_CLOCK_AHEAD_MILLISECONDS) {
+  const now = advanceOrderTime(connection, physical);
+  if (now !== undefined) return toSafeInteger(now, "financial clock");
+  const previous = storedOrderTime(connection);
+  if (previous === undefined) throw new ReconciliationError("financial_clock_unavailable", "order clock is missing");
+  if (toSafeInteger(previous, "financial clock") - physical > MAX_ORDER_CLOCK_AHEAD_MILLISECONDS) {
     throw new ReconciliationError("financial_clock_unavailable", "financial clock is too far ahead");
   }
-  const now = Math.max(previous, physical);
-  const row = connection
-    .prepare(
-      `UPDATE order_clock
-          SET last_now_ms = ?
-        WHERE singleton_key = 1
-        RETURNING last_now_ms`,
-    )
-    .get(now) as { last_now_ms: bigint | number } | undefined;
-  if (!row) throw new ReconciliationError("financial_clock_unavailable", "order clock cannot be advanced");
-  return toSafeInteger(row.last_now_ms, "financial clock");
+  throw new ReconciliationError("financial_clock_unavailable", "order clock cannot be advanced");
 }
 
 function validateBatchLimit(limit: number): void {
@@ -2868,19 +1936,8 @@ function parseObject(value: string, label: string): Readonly<Record<string, unkn
   return Object.freeze(parsed as Record<string, unknown>);
 }
 
-function assertChangedOnce(changes: bigint | number, action: string): void {
-  if (Number(changes) !== 1) throw new Error(`${action} changed ${String(changes)} rows`);
-}
-
 function nullableSafeInteger(value: bigint | number | null, label: string): number | null {
   return value === null ? null : toSafeInteger(value, label);
-}
-
-function toSafeInteger(value: bigint | number | null, label: string): number {
-  if (value === null) throw new Error(`${label} is missing`);
-  const number = Number(value);
-  if (!Number.isSafeInteger(number)) throw new Error(`${label} is outside the safe integer range`);
-  return number;
 }
 
 function toTimestampPrecision(

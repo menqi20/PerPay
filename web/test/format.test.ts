@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { dateTime, money, parseAmount, safeCheckoutUrl, validatePassword } from "../src/lib/format";
+import { compactDateTime, compactTimelineTime, dateTime, money, parseAmount, safeCheckoutUrl, validatePassword } from "../src/lib/format";
 import { createOperationKey } from "../src/lib/idempotency";
 
 describe("financial input and operation identity", () => {
@@ -27,6 +27,19 @@ describe("financial input and operation identity", () => {
     expect(dateTime("2026-01-01T00:00:00+08:00")).toBe("2026/01/01 00:00");
   });
 
+  it("recomputes list labels at Beijing midnight, even if the reference clock moves back", () => {
+    const midnight = Date.parse("2025-12-31T16:00:00Z");
+    const clock = new Date(midnight - 1);
+    expect(compactDateTime(midnight, clock)).toBe("2026/01/01 00:00");
+    clock.setTime(midnight);
+    expect(compactDateTime(midnight, clock)).toBe("今天 00:00");
+    expect(compactDateTime(midnight - 1, clock)).toBe("昨天 23:59");
+    expect(compactDateTime(midnight - 86_400_001, clock)).toBe("2025/12/30 23:59");
+    expect(compactDateTime(midnight - 1, midnight - 1)).toBe("今天 23:59");
+    expect(compactTimelineTime(midnight, midnight + 1)).toBe("00:00:00");
+    expect(compactTimelineTime(midnight, midnight - 1)).toBe("2026/01/01 00:00:00");
+  });
+
   it.each(["a", "密", "🔐"])("requires six Unicode characters for passwords containing %s", (character) => {
     expect(validatePassword(character.repeat(5))).toBe("密码至少需要 6 个字符。");
     expect(validatePassword(character.repeat(6))).toBeNull();
@@ -36,6 +49,8 @@ describe("financial input and operation identity", () => {
     expect(validatePassword("a".repeat(1024))).toBeNull();
     expect(validatePassword("a".repeat(1025))).not.toBeNull();
     expect(validatePassword("文".repeat(400))).not.toBeNull();
+    expect(validatePassword("🔐".repeat(256))).toBeNull();
+    expect(validatePassword("🔐".repeat(256) + "x")).toBe("密码内容过长，请缩短后重试。");
     expect(validatePassword("a".repeat(6) + "\ud800")).not.toBeNull();
   });
 
@@ -45,6 +60,18 @@ describe("financial input and operation identity", () => {
     expect(key({ amount_cents: 29 })).toBe(first);
     expect(key({ amount_cents: 30 })).not.toBe(first);
     expect(createOperationKey()({ amount_cents: 29 })).not.toBe(first);
+  });
+
+  it("tracks the last attempted payload separately for each target", () => {
+    const key = createOperationKey();
+    const first = key("same reason", "delivery-a");
+    const other = key("same reason", "delivery-b");
+    expect(other).not.toBe(first);
+    key.reset("delivery-b");
+    expect(key("same reason", "delivery-b")).not.toBe(other);
+    expect(key("same reason", "delivery-a")).toBe(first);
+    expect(key("new reason", "delivery-a")).not.toBe(first);
+    expect(key("same reason", "delivery-a")).not.toBe(first);
   });
 
   it("rejects unsafe or non-checkout navigation targets", () => {

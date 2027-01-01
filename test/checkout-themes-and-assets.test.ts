@@ -35,57 +35,8 @@ import {
 import { sanitizeCheckoutCustomCss } from "../src/shared/checkout-custom-css.ts";
 import { renderQrCodeSvg } from "../src/shared/qr-svg.ts";
 import { HTTP_TEST_ADMIN_PASSWORD } from "./http-fixture.ts";
-import { createSitePaymentFixture } from "./site-payment-fixture.ts";
-
-function crc32(bytes: Uint8Array): number {
-  let crc = 0xffffffff;
-  for (const byte of bytes) {
-    crc ^= byte;
-    for (let bit = 0; bit < 8; bit += 1) {
-      crc = (crc & 1) !== 0 ? (crc >>> 1) ^ 0xedb88320 : crc >>> 1;
-    }
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}
-
-function pngChunk(type: string, data: Uint8Array): Uint8Array {
-  const chunk = new Uint8Array(12 + data.length);
-  const view = new DataView(chunk.buffer);
-  view.setUint32(0, data.length, false);
-  for (let i = 0; i < 4; i += 1) chunk[4 + i] = type.charCodeAt(i);
-  chunk.set(data, 8);
-  view.setUint32(8 + data.length, crc32(chunk.subarray(4, 8 + data.length)), false);
-  return chunk;
-}
-
-function makePng(width: number, height: number, fillByte = 0x42): Uint8Array {
-  const signature = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-  const ihdr = new Uint8Array(13);
-  const ihdrView = new DataView(ihdr.buffer);
-  ihdrView.setUint32(0, width, false);
-  ihdrView.setUint32(4, height, false);
-  ihdr[8] = 8;
-  ihdr[9] = 2;
-  const raw = new Uint8Array((1 + width * 3) * height);
-  for (let y = 0; y < height; y += 1) {
-    const rowStart = y * (1 + width * 3);
-    raw[rowStart] = 0;
-    raw.fill(fillByte, rowStart + 1, rowStart + 1 + width * 3);
-  }
-  const parts = [
-    signature,
-    pngChunk("IHDR", ihdr),
-    pngChunk("IDAT", deflateSync(raw)),
-    pngChunk("IEND", new Uint8Array(0)),
-  ];
-  const out = new Uint8Array(parts.reduce((sum, p) => sum + p.length, 0));
-  let offset = 0;
-  for (const p of parts) {
-    out.set(p, offset);
-    offset += p.length;
-  }
-  return out;
-}
+import { checkoutHttpServices, createSitePaymentFixture } from "./site-payment-fixture.ts";
+import { makePng, pngChunk } from "./png-fixture.ts";
 
 function makeStaticVp8lWebp(width: number, height: number): Uint8Array {
   // Minimal valid lossless WebP VP8L header (width-1 in 14 bits, height-1 in 14 bits).
@@ -255,49 +206,22 @@ async function loginAdmin(app: ReturnType<typeof createApp>, origin = "http://lo
 
 function createTestHttpApp(
   f: Awaited<ReturnType<typeof createSitePaymentFixture>>,
-  options?: { readonly demoMode?: boolean; readonly checkoutThemes?: CheckoutThemeStore },
+  options: { readonly demoMode?: boolean; readonly checkoutThemes: CheckoutThemeStore },
 ) {
-  const healthy = () => ({
-    enabled: true,
-    state: "healthy" as const,
-    inFlight: false,
-    lastAttemptAt: f.now(),
-    lastSuccessAt: f.now(),
-    lastErrorCode: null,
-    consecutiveFailures: 0,
-    paymentRevision: f.settings.instanceSnapshot().paymentRevision,
-  });
-  const checkoutThemes = options?.checkoutThemes ?? new CheckoutThemeStore(f.database);
-  return createApp({
-    ...f,
-    checkoutThemes,
-    demoMode: options?.demoMode ?? false,
-    startedAt: new Date(),
-    clock: f.now,
-    runtimeStatus: () => ({
-      configured: true,
-      transitioning: false,
-      paymentRevision: f.settings.instanceSnapshot().paymentRevision,
-      activeProviderAccountKey: f.settings.instanceSnapshot().activeProviderAccountKey,
-      scanIntervalMilliseconds: 60_000,
-      maximumSuccessAgeMilliseconds: 120_000,
-    }),
-    ledgerHealth: healthy,
-    accountHealth: () => ({
-      state: "healthy" as const,
-      lastSuccessAt: f.now(),
-      lastErrorCode: null,
-      collectionReady: true,
-    }),
-    reconciliationHealth: () => ({
-      ...healthy(),
-      pendingOrders: 1,
-      continuationPending: false,
-    }),
-  });
+  return createApp({ ...checkoutHttpServices(f), demoMode: false, ...options });
 }
 
 describe("checkout custom color calibration & theme JSON", () => {
+  it("preserves the first passing 2% lightness step for saved themes and QR colors", () => {
+    assert.equal(deriveBrandColorPalette("#767676").light.primary, "#767676");
+    assert.equal(deriveBrandColorPalette("#777777").light.primary, "#727272");
+    const { light, dark } = deriveBrandColorPalette("#1677ff");
+    assert.equal(light.gradientEnd, "#0776b2");
+    assert.equal(dark.gradientEnd, "#0776b3");
+    assert.equal(deriveBrandColorPalette("#000000").dark.accentText, "#949494");
+    assert.equal(calibrateQrForegroundColor("#ffffff"), "#4c4c4c");
+  });
+
   it("calibrates WCAG AA contrast (>= 4.5:1) across extreme arbitrary hex colors", () => {
     const samples = [
       "#000000",
@@ -427,8 +351,24 @@ describe("checkout custom color calibration & theme JSON", () => {
 });
 
 describe("checkout asset binary validation", () => {
+  it("checks the full PNG stream within the supplied byte range and applies each asset's limits", () => {
+    const png = makePng(320, 80, 0x42);
+    const framed = Buffer.concat([Buffer.of(1, 2), png, Buffer.of(3)]);
+    const banner = framed.subarray(2, -1);
+    assert.deepEqual(verifyCheckoutAssetBytes(banner, "banner")?.bytes, banner);
+    assert.equal(verifyCheckoutAssetBytes(banner, "background"), null);
+
+    // A second zlib stream has a valid chunk CRC but must not be ignored by the decoder.
+    const extraStream = Buffer.concat([
+      banner.subarray(0, -12),
+      pngChunk("IDAT", deflateSync(Buffer.of(0))),
+      banner.subarray(-12),
+    ]);
+    assert.equal(verifyCheckoutAssetBytes(extraStream, "banner"), null);
+  });
+
   it("accepts static PNG and static WebP (VP8L / VP8X) and rejects animated WebP & malformed binaries", () => {
-    const validBannerPng = makePng(640, 240);
+    const validBannerPng = makePng(640, 240, 0x42);
     const verifiedPng = verifyCheckoutAssetBytes(validBannerPng, "banner");
     assert.ok(verifiedPng);
     assert.equal(verifiedPng.mimeType, "image/png");
@@ -454,7 +394,7 @@ describe("checkout asset binary validation", () => {
     assert.equal(verifyCheckoutAssetBytes(makeVp8xWebp(400, 400, 0x04), "support_qr"), null);
 
     // Too small or too large dimensions must be rejected.
-    assert.equal(verifyCheckoutAssetBytes(makePng(16, 16), "banner"), null);
+    assert.equal(verifyCheckoutAssetBytes(makePng(16, 16, 0x42), "banner"), null);
     assert.equal(verifyCheckoutAssetBytes(makeStaticVp8lWebp(2000, 2000), "support_qr"), null);
 
     // Corrupted PNG deflate stream must be rejected.
@@ -513,6 +453,65 @@ describe("QR code beautifier scannability", () => {
 });
 
 describe("CheckoutThemeStore lifecycle, syncing, and site->theme asset fallback", () => {
+  it("does not lose a theme binding or its assets when a required write was ignored", async () => {
+    const f = await createSitePaymentFixture();
+    try {
+      const store = new CheckoutThemeStore(f.database);
+      const audit = { actorId: "admin" };
+      const theme = store.create({ name: "回滚检查", theme_config: DEFAULT_THEME_CONFIG }, audit);
+      const id = theme.theme_id;
+      const site = f.createSite("已绑定");
+      const configuration = structuredClone(site.configuration);
+      configuration.policy.display.checkout_theme_id = id;
+      const bound = f.sites.update(site.clientId, { revision: site.revision, configuration }, audit);
+      const asset = store.upsertAsset("theme", id, "banner", makePng(640, 220, 71), null, audit);
+      const remove = () => store.delete(id, { revision: theme.revision }, audit);
+      for (const action of ["UPDATE ON sites", "DELETE ON checkout_assets", "DELETE ON checkout_themes"]) {
+        f.database.write(db => db.exec(`CREATE TEMP TRIGGER skip BEFORE ${action} BEGIN SELECT RAISE(IGNORE); END`));
+        assert.throws(remove);
+        assert.deepEqual(f.sites.get(site.clientId), bound);
+        assert.equal(store.get(id)?.assets.banner_version, asset.version);
+        f.database.write(db => db.exec("DROP TRIGGER temp.skip"));
+      }
+      f.database.write(db => db.exec("CREATE TEMP TRIGGER skip BEFORE INSERT ON checkout_assets BEGIN SELECT RAISE(IGNORE); END"));
+      assert.throws(() => store.create({
+        name: "克隆检查", theme_config: DEFAULT_THEME_CONFIG,
+        clone_assets_from: { owner_type: "site", owner_id: site.clientId },
+      }, audit));
+      assert.equal(store.list().length, 1);
+      f.database.write(db => db.exec("DROP TRIGGER temp.skip"));
+      assert.equal(remove().unbound_site_count, 1);
+      assert.equal(f.sites.get(site.clientId)?.configuration.policy.display.checkout_theme_id, null);
+    } finally { f.close(); }
+  });
+
+  it("records the stored site name when removing a theme from a legacy configuration", async () => {
+    const f = await createSitePaymentFixture();
+    try {
+      const store = new CheckoutThemeStore(f.database);
+      const audit = { actorId: "admin" };
+      const theme = store.create({ name: "历史主题", theme_config: DEFAULT_THEME_CONFIG }, audit);
+      const site = f.createSite("历史网站");
+      const configuration = structuredClone(site.configuration);
+      configuration.policy.display.checkout_theme_id = theme.theme_id;
+      // SQLite and JavaScript decode an unpaired JSON surrogate differently.
+      const raw = JSON.stringify({ ...configuration, name: "旧\ud800站" });
+      f.database.write(db => db.prepare(
+        "UPDATE sites SET configuration = ?, revision = revision + 1 WHERE client_id = ?",
+      ).run(raw, site.clientId));
+
+      store.delete(theme.theme_id, { revision: theme.revision }, audit);
+      const row = f.database.read(db => db.prepare(`
+        SELECT c.site_name, json_extract(s.configuration, '$.name') AS stored
+          FROM audit_events e JOIN audit_event_context c USING(event_id)
+          JOIN sites s ON s.client_id = c.site_id
+         WHERE e.action = 'site.checkout_theme_unbound' AND s.client_id = ?
+      `).get(site.clientId));
+      assert.ok(row?.stored);
+      assert.equal(row.site_name, row.stored);
+    } finally { f.close(); }
+  });
+
   it("supports theme CRUD, 409 revision checks, cloning assets, syncing bound sites without clobbering identity, and safe unbinding on delete", async () => {
     const f = await createSitePaymentFixture();
     try {
@@ -579,9 +578,19 @@ describe("CheckoutThemeStore lifecycle, syncing, and site->theme asset fallback"
       const resolvedVersions = store.resolveSiteAssetVersions(site.clientId, theme.theme_id);
       assert.equal(resolvedVersions.banner_version, uploadedBanner.version);
       assert.ok(themeSupportQr.version);
+      const listed = store.list().find((item) => item.theme_id === theme.theme_id);
+      assert.deepEqual(listed, store.get(theme.theme_id));
+      assert.equal(listed?.bound_site_count, 1);
+      assert.equal(listed?.assets.banner_version, uploadedBanner.version);
+      assert.equal(listed?.assets.support_qr_version, themeSupportQr.version);
       assert.equal(resolvedVersions.support_qr_version, null);
       assert.equal(store.resolveSiteAsset(site.clientId, theme.theme_id, "support_qr"), null);
-      assert.equal(store.resolveSiteAsset(site.clientId, theme.theme_id, "banner")?.owner_type, "theme");
+      const inherited = store.resolveSiteAsset(site.clientId, theme.theme_id, "banner");
+      assert.equal(inherited?.owner_type, "theme");
+      const other = store.getAsset("theme", theme.theme_id, "banner")!;
+      inherited.content.fill(0);
+      assert.deepEqual(other.content, new Uint8Array(bannerPng));
+      assert.deepEqual(store.resolveSiteAsset(site.clientId, theme.theme_id, "banner")?.content, other.content);
 
       // Stale revision fails with theme_revision_conflict.
       assert.throws(
@@ -893,6 +902,23 @@ describe("Checkout Studio preview route, Theme Library & Asset HTTP endpoints", 
 });
 
 describe("safe scoped custom CSS, calibrated QR foreground colors & Studio v2 tokens", () => {
+  it("applies the strictest target to a selector list and counts emitted rules across media blocks", () => {
+    const grouped = sanitizeCheckoutCustomCss(".card, [data-qr-image] { color: red; }");
+    assert.equal(grouped.ok, false);
+    const hidden = "[data-countdown], .card { opacity: 0; }";
+    const rule = ".card { color: red; }";
+    const media = `@media (min-width: 600px) { ${hidden}${rule} }`;
+    const atLimit = rule.repeat(47) + media;
+    const allowed = sanitizeCheckoutCustomCss(atLimit);
+    assert.ok(allowed.ok);
+    assert.equal(allowed.css.match(/color: red;/g)?.length, 48);
+    assert.doesNotMatch(allowed.css, /opacity/);
+    assert.deepEqual(sanitizeCheckoutCustomCss(atLimit + media), {
+      ok: false,
+      error: "自定义 CSS 规则数量不能超过 48 条。",
+    });
+  });
+
   it("sanitizes, scopes, and strictly rejects unsafe CSS exfiltration vectors", () => {
     const valid = sanitizeCheckoutCustomCss(`
       .checkout-card { border-width: 2px; box-shadow: 0 18px 40px -16px rgba(0,0,0,0.2); }
@@ -932,6 +958,28 @@ describe("safe scoped custom CSS, calibrated QR foreground colors & Studio v2 to
     });
     assert.match(combined, /--checkout-gradient-end:/);
     assert.match(combined, /\[data-checkout-page\] \.checkout-card \{ border-width: 2px; \}/);
+  });
+
+  it("keeps quoted separators and nested selectors inside a scoped rule", () => {
+    const input = `
+      .dark .checkout-page [data-label="x,y"], :is(.card, .note) {
+        font-family: "A; B", sans-serif;
+        color: var(--primary, rgb(1, 2, 3));
+      }
+    `;
+    assert.deepEqual(sanitizeCheckoutCustomCss(input), {
+      ok: true,
+      css: '.dark [data-checkout-page] [data-label="x,y"], [data-checkout-page] :is(.card, .note) ' +
+        '{ font-family: "A; B", sans-serif; color: var(--primary, rgb(1, 2, 3)); }',
+    });
+    for (const bad of [
+      '.dark [data-checkout-page] /**/ ~ .note { color: red; }',
+      '.note, [data-qr-trigger] { color: red; }',
+      '.note, [data-payable-amount] { opacity: 0; }',
+      '.note { color: [red; font-family: "]"; }',
+    ]) {
+      assert.equal(sanitizeCheckoutCustomCss(bad).ok, false, bad);
+    }
   });
 
   it("calibrates custom QR foreground colors to >= 8:1 contrast and stays 100% jsQR-scannable", () => {

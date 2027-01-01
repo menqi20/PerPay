@@ -28,7 +28,7 @@ import {
 } from "../src/backup/repository.ts";
 import { inspectBackupHealth, runBackupCommand } from "../src/backup/runner.ts";
 import { AppDatabase } from "../src/database/database.ts";
-import { archiveIdentityDigest, findArchivedOrderForRequest } from "../src/database/archived-keys.ts";
+import { archiveIdentityDigest, findArchivedOrderForRequest, legacyOrderDigests } from "../src/database/archived-keys.ts";
 import {
   clearStaleMaintenanceLock,
   createOperationalBackup,
@@ -51,14 +51,14 @@ import { digestIdempotencyKey } from "../src/orders/model.ts";
 import { OrderService } from "../src/orders/service.ts";
 import { ReconciliationStore } from "../src/reconciliation/store.ts";
 import { RuntimeController } from "../src/runtime/controller.ts";
-import { signApiRequest } from "../src/security/api-signature.ts";
+import { signFixtureRequest } from "./native-requests.ts";
 import { RuntimeSecretCipher } from "../src/settings/crypto.ts";
 import { ensureRuntimeMasterKeyGuard } from "../src/settings/master-key-guard.ts";
 import { RuntimeSettingsStore } from "../src/settings/store.ts";
 import { keyAudit, keyMaster, platformPem, privatePem } from "./application-key-fixture.ts";
 import { HTTP_TEST_ADMIN_PASSWORD } from "./http-fixture.ts";
 import { createSitePaymentFixture } from "./site-payment-fixture.ts";
-import { createV1Database } from "./v1-schema-fixture.ts";
+import { advanceV1Fixture, createV1Database } from "./v1-schema-fixture.ts";
 
 const directories: string[] = [];
 
@@ -79,7 +79,7 @@ function shanghaiTime(ms: number): string {
 }
 
 describe("pre-release audit regressions", () => {
-  it("preserves archived order & ledger keys across v52 -> v54 upgrade and blocks duplicate orders and duplicate settlements", async () => {
+  it("preserves archived order & ledger keys across v52 -> v54 -> v55 upgrade and blocks duplicate orders and duplicate settlements", async () => {
     const dir = tempDir("perpay-reg-archive-upgrade-");
     const dbPath = join(dir, "perpay.sqlite3");
     const legacy = createV1Database(dbPath, { schemaVersion: 52 });
@@ -209,6 +209,7 @@ describe("pre-release audit regressions", () => {
           archivedSemanticFp,
         );
     } finally {
+      advanceV1Fixture(legacy.connection);
       legacy.owner.close();
     }
 
@@ -493,7 +494,7 @@ describe("pre-release audit regressions", () => {
           "default",
           digestIdempotencyKey("default", legacyIdemKey),
           "BRAND-NEW-MNO-LEGACY-IDEM",
-          legacyIdemKey,
+          legacyOrderDigests(conn, "default", legacyIdemKey),
         ),
       );
       assert.deepEqual(legacyHit, { orderId: legacyArchivedOrderId, archiveId });
@@ -907,14 +908,15 @@ describe("pre-release audit regressions", () => {
           migNow + 86_400_000,
         );
     } finally {
+      advanceV1Fixture(legacy.connection);
       legacy.owner.close();
     }
-    // Upgrade creates pre-migration-v52-to-v54.sqlite3 containing the active session!
+    // Upgrade creates pre-migration-v54-to-v55.sqlite3 containing the active session!
     const upgraded = await AppDatabase.open(migPath, { masterKey: keyMaster });
     upgraded.close();
     restoreMigrationBackup({
       dataDirectory: migDir,
-      backupName: "perpay.sqlite3.pre-migration-v52-to-v55.sqlite3",
+      backupName: "perpay.sqlite3.pre-migration-v54-to-v55.sqlite3",
       confirmReplaceCurrentDatabase: true,
       masterKey: keyMaster,
     });
@@ -934,7 +936,7 @@ describe("pre-release audit regressions", () => {
   });
 
   it("upgrades v52 DB with disabled legacy wildcard IPv6 allowlist and recovers enabled legacy wildcard allowlist offline", async () => {
-    // Case 1: Disabled legacy wildcard allowlist must NOT block v52 -> v54 upgrade.
+    // Case 1: Disabled legacy wildcard allowlist must NOT block v52 -> v54 -> v55 upgrade.
     const dir1 = tempDir("perpay-reg-legacy-acl-disabled-");
     const dbPath1 = join(dir1, "perpay.sqlite3");
     const legacy1 = createV1Database(dbPath1, { schemaVersion: 52 });
@@ -944,6 +946,7 @@ describe("pre-release audit regressions", () => {
         .prepare("UPDATE runtime_configuration SET revision = revision + 1, admin_access = ? WHERE singleton_key = 1")
         .run(JSON.stringify({ enabled: false, cidrs: ["::ffff:0.0.0.0/96", "::/32"] }));
     } finally {
+      advanceV1Fixture(legacy1.connection);
       legacy1.owner.close();
     }
     const upgraded = await AppDatabase.open(dbPath1, { masterKey: keyMaster });
@@ -1217,6 +1220,10 @@ describe("pre-release audit regressions", () => {
       const healthMap = controller.accountHealthMap();
       assert.equal(healthMap.size, 50);
       assert.ok(prepareCalls <= 6, `expected O(1) SQL for accountHealthMap(), got ${prepareCalls}`);
+
+      prepareCalls = 0;
+      assert.deepEqual(controller.status(true).accountHealthById, healthMap);
+      assert.ok(prepareCalls <= 6, `expected one account read for runtime and health, got ${prepareCalls}`);
     } finally {
       db.close();
     }
@@ -1299,13 +1306,13 @@ describe("pre-release audit regressions", () => {
     }
   });
 
-  it("pins the v1.1.0 commit SHA (not annotated tag SHA) in Linux validation and exports DEMO_PORT=6196", () => {
+  it("pins the v1.2.0 release commit for Linux validation and exports DEMO_PORT=6196", () => {
     const validationScript = readFileSync(
       resolve("scripts/validation/run-linux-validation.mjs"),
       "utf8",
     );
-    assert.ok(validationScript.includes("0580b8642ea2cb872269b90acfdbb925550e4d78"));
-    assert.equal(validationScript.includes("b755a2650f456502d2d7ce4a9a6b88b838b9087a"), false);
+    assert.ok(validationScript.includes('"1.2.0": "6f950cb4ead902bc314a148d184bb68e920c6ca3"'));
+    assert.equal(validationScript.includes("191f2139f41c8692fb360214a7a84c843f06ea3f"), false);
 
     const epayHttp = readFileSync(resolve("src/epay/http.ts"), "utf8");
     assert.ok(epayHttp.includes('DEMO_PORT: "6196"'));
@@ -1513,46 +1520,39 @@ describe("pre-release audit regressions", () => {
       backupDirectory: backupDir,
       now: createdAt,
     });
-    const backupPath = join(backupDir, backup.name);
+    function inspectAccess(path: string) {
+      const connection = new DatabaseSync(path, { readOnly: true });
+      try {
+        const activeSession = connection.prepare("SELECT 1 FROM admin_sessions WHERE revoked_at IS NULL").get();
+        const generation = connection.prepare("SELECT value FROM system_metadata WHERE key='native_cursor_generation'").get()?.value;
+        assert.equal(typeof generation, "string");
+        return { hasActiveSession: Boolean(activeSession), generation };
+      } finally {
+        connection.close();
+      }
+    }
+    const original = inspectAccess(join(backupDir, backup.name));
+    assert.equal(original.hasActiveSession, true);
 
-    // Simulate a fresh restore interrupted right between linkSync(staging, target) and rmSync(staging),
-    // where staging had revokeRestoredAdminSessions applied using lock.createdAt (= restoreNow).
+    // Use the actual restored bytes, including session and cursor invalidation.
     const freshDataDir = tempDir("perpay-reg-finalize-fresh-");
     const freshTarget = join(freshDataDir, "perpay.sqlite3");
     const restoreNow = createdAt + 10_000;
+    restoreOperationalBackup({
+      dataDirectory: freshDataDir,
+      backupDirectory: backupDir,
+      backupName: backup.name,
+      expectedSha256: backup.sha256,
+      confirmReplaceCurrentDatabase: true,
+      masterKey: keyMaster,
+      now: restoreNow,
+    });
+
+    // Recreate the two links present after publication but before staging cleanup.
     const lock = acquireDatabaseMaintenanceLock(freshTarget, `restore-backup:${backup.name}`, restoreNow);
     const stagingPath = join(freshDataDir, `.perpay.sqlite3.restore-${randomUUID()}.tmp`);
-    copyFileSync(backupPath, stagingPath);
-    const stageConn = new DatabaseSync(stagingPath);
-    try {
-      stageConn.exec("PRAGMA synchronous = FULL;");
-      stageConn.exec("PRAGMA trusted_schema = OFF;");
-      stageConn.exec("PRAGMA journal_mode = DELETE;");
-      stageConn.exec("BEGIN IMMEDIATE");
-      stageConn
-        .prepare(
-          `UPDATE admin_sessions
-              SET revoked_at = CASE WHEN created_at > ? THEN created_at ELSE ? END,
-                  revoke_reason = 'backup_restore'
-            WHERE revoked_at IS NULL`,
-        )
-        .run(restoreNow, restoreNow);
-      stageConn
-        .prepare(
-          `UPDATE admin_identity
-              SET session_generation = session_generation + 1,
-                  updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END
-            WHERE singleton_key = 1`,
-        )
-        .run(restoreNow, restoreNow);
-      stageConn.exec("COMMIT");
-    } finally {
-      stageConn.close();
-    }
-    linkSync(stagingPath, freshTarget);
-
-    // Finalizing the interrupted fresh restore MUST succeed and leave 0 unrevoked sessions!
-    clearStaleMaintenanceLock({
+    linkSync(freshTarget, stagingPath);
+    const finalize = () => clearStaleMaintenanceLock({
       dataDirectory: freshDataDir,
       backupDirectory: backupDir,
       lockToken: lock.token,
@@ -1560,17 +1560,20 @@ describe("pre-release audit regressions", () => {
       finalizeInterruptedFreshRestore: true,
       now: restoreNow + 1_000,
     });
+
+    const published = readFileSync(freshTarget);
+    const altered = Buffer.from(published);
+    altered[altered.length - 1] = altered[altered.length - 1]! ^ 1;
+    writeFileSync(stagingPath, altered);
+    assert.throws(finalize, /interrupted restored database bytes differ from the selected backup/);
+    assert.equal(existsSync(stagingPath), true);
+    writeFileSync(stagingPath, published);
+    finalize();
     assert.equal(existsSync(stagingPath), false);
     assert.equal(existsSync(freshTarget), true);
-    const verify = new DatabaseSync(freshTarget, { readOnly: true });
-    try {
-      const active = verify
-        .prepare("SELECT COUNT(*) AS c FROM admin_sessions WHERE revoked_at IS NULL")
-        .get() as { c: number | bigint };
-      assert.equal(Number(active.c), 0);
-    } finally {
-      verify.close();
-    }
+    const restored = inspectAccess(freshTarget);
+    assert.equal(restored.hasActiveSession, false);
+    assert.notEqual(restored.generation, original.generation);
 
     // Also verify CLI 4-arg --force-unreadable-lock --confirm-no-maintenance-process --allow-missing-database works!
     const brokenDir = tempDir("perpay-reg-force-missing-");
@@ -1624,11 +1627,12 @@ describe("pre-release audit regressions", () => {
         )
         .run(JSON.stringify({ enabled: true, cidrs: ["::ffff:0.0.0.0/96"] }), now);
     } finally {
+      advanceV1Fixture(legacyV52.connection);
       legacyV52.owner.close();
     }
-    // 1. AppDatabase.open migrates v52 -> v54 durably, then still fails closed on the enabled wildcard allowlist!
+    // 1. AppDatabase.open migrates v52 -> v54 -> v55 durably, then still fails closed on the enabled wildcard allowlist!
     await assert.rejects(() => AppDatabase.open(dbPath, { masterKey: keyMaster }), /access_settings/iu);
-    // 2. Now schema is v54 on disk, so offline disableAdministratorAllowlist succeeds cleanly!
+    // 2. Now schema is v55 on disk, so offline disableAdministratorAllowlist succeeds cleanly!
     await disableAdministratorAllowlist({
       dataDirectory: dir,
       confirmed: true,
@@ -2012,7 +2016,7 @@ describe("pre-release audit regressions", () => {
     );
   });
 
-  it("blocks IPv6 full/global-unicast wildcards, supports v52 pre-upgrade allowlist recovery and restores v52 legacy-allowlist backups", async () => {
+  it("blocks IPv6 full/global-unicast wildcards, supports pre-upgrade allowlist recovery through v54 and restores v54 legacy-allowlist backups", async () => {
     // 1. IPv6 full-space and global-unicast bypasses must be rejected by createIpPolicy(..., true, true).
     assert.throws(() => createIpPolicy(["2000::/3"], true, true), /entire IPv6 space/iu);
     assert.throws(() => createIpPolicy(["2000::/4", "3000::/4"], true, true), /entire IPv6 space/iu);
@@ -2047,6 +2051,7 @@ describe("pre-release audit regressions", () => {
           seedNow + 120_000, // ahead of wall clock
         );
     } finally {
+      advanceV1Fixture(v52.connection);
       v52.owner.close();
     }
     const raw = new DatabaseSync(dbPath);
@@ -2056,13 +2061,13 @@ describe("pre-release audit regressions", () => {
       raw.close();
     }
 
-    // 3. Create an operational backup of that v52 DB and verify inspectLocalBackup + restoreOperationalBackup accept it!
+    // 3. Create an operational backup of the v54 DB and verify inspectLocalBackup + restoreOperationalBackup accept it!
     const now = Date.now();
     const backupName = `perpay.sqlite3.backup-${new Date(now).toISOString().replaceAll(":", "-")}-${randomUUID()}.sqlite3`;
     const backupPath = join(backupDir, backupName);
     copyFileSync(dbPath, backupPath);
     const inspected = inspectLocalBackup(backupDir, backupName, now + 1_000);
-    assert.equal(inspected.schemaVersion, 52);
+    assert.equal(inspected.schemaVersion, 54);
 
     const restoreDir = tempDir("perpay-reg-v52-legacy-restore-");
     const restored = restoreOperationalBackup({
@@ -2074,9 +2079,9 @@ describe("pre-release audit regressions", () => {
       confirmReplaceCurrentDatabase: true,
       now: now + 2_000,
     });
-    assert.equal(restored.restoredSchemaVersion, 52);
+    assert.equal(restored.restoredSchemaVersion, 54);
 
-    // 3b. Also verify interrupted fresh restore finalize succeeds on that v52 legacy-allowlist backup!
+    // 3b. Also verify interrupted fresh restore finalize succeeds on that v54 legacy-allowlist backup!
     const interruptedDir = tempDir("perpay-reg-v52-legacy-interrupted-");
     const interruptedTarget = join(interruptedDir, "perpay.sqlite3");
     const interruptedStaging = join(interruptedDir, `.perpay.sqlite3.restore-${randomUUID()}.tmp`);
@@ -2100,18 +2105,18 @@ describe("pre-release audit regressions", () => {
     assert.equal(existsSync(interruptedStaging), false);
     assert.equal(existsSync(interruptedTarget), true);
 
-    // 4. First AppDatabase.open migrates v52 -> v54 durably, then fails closed with actionable guidance.
+    // 4. First AppDatabase.open migrates v52 -> v54 -> v55 durably, then fails closed with actionable guidance.
     const restoredPath = join(restoreDir, "perpay.sqlite3");
     await assert.rejects(
       () => AppDatabase.open(restoredPath, { masterKey: keyMaster }),
       /disable-admin-allowlist.*inspection_stage=access_settings$/u,
     );
 
-    // 5. Offline disableAdministratorAllowlist succeeds on the migrated v54 DB EVEN when
+    // 5. Offline disableAdministratorAllowlist succeeds on the migrated v55 DB EVEN when
     //    runtime_configuration.updated_at is ahead of wall clock!
     await disableAdministratorAllowlist({ dataDirectory: restoreDir, confirmed: true });
 
-    // 6. Now AppDatabase.open starts cleanly on the recovered v54 DB!
+    // 6. Now AppDatabase.open starts cleanly on the recovered v55 DB!
     const opened = await AppDatabase.open(restoredPath, {
       masterKey: keyMaster,
     });
@@ -2123,7 +2128,7 @@ describe("pre-release audit regressions", () => {
     }
   });
 
-  it("checks 50-account site readiness in O(1) SQL on GET /api/v1/system/status and 0 extra SQL in collectionCandidates", async () => {
+  it("checks 50-account site readiness in O(1) SQL on GET /api/v2/system/status and 0 extra SQL in collectionCandidates", async () => {
     const f = await createSitePaymentFixture();
     try {
       const site = f.createSite("50-Account Site");
@@ -2195,10 +2200,10 @@ describe("pre-release audit regressions", () => {
       };
       try {
         const measureStatusSql = async () => {
-          const target = "/api/v1/system/status";
-          const signed = signApiRequest({
+          const target = "/api/v2/system/status";
+          const signed = signFixtureRequest({
             clientId: updatedSite.clientId,
-            secret: Buffer.from(apiKey.secret, "base64url"),
+            secret: apiKey.secret,
             method: "GET",
             target,
             body: Buffer.alloc(0),
@@ -2208,7 +2213,7 @@ describe("pre-release audit regressions", () => {
           preparedCount = 0;
           const res = await app.request(target, {
             headers: {
-              "x-perpay-signature-version": signed.version,
+              "x-perpay-key-id": signed.keyId,
               "x-perpay-client-id": signed.clientId,
               "x-perpay-timestamp": signed.timestamp,
               "x-perpay-nonce": signed.nonce,
@@ -2222,7 +2227,7 @@ describe("pre-release audit regressions", () => {
           return preparedCount;
         };
 
-        // 1. Worst-case GET /api/v1/system/status with 50 unavailable accounts (must be O(1), far below 300+ per-account loop)
+        // 1. Worst-case GET /api/v2/system/status with 50 unavailable accounts (must be O(1), far below 300+ per-account loop)
         const sqlAt50 = await measureStatusSql();
         // Add 30 more accounts to the site (total 80) and confirm prepared SQL stays constant (O(1))!
         const extraRefs: Array<{ account_id: string; weight: number }> = [...accountRefs];
@@ -2260,7 +2265,7 @@ describe("pre-release audit regressions", () => {
         const sqlAt80 = await measureStatusSql();
         assert.ok(
           sqlAt80 - sqlAt50 <= 5,
-          `expected O(1) SQL growth from 50 to 80 accounts on /api/v1/system/status, got ${sqlAt50} -> ${sqlAt80}`,
+          `expected O(1) SQL growth from 50 to 80 accounts on /api/v2/system/status, got ${sqlAt50} -> ${sqlAt80}`,
         );
 
         // 2. collectionCandidates using accountHealthForSnapshot must prepare 0 extra SQL after snapshots().

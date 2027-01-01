@@ -10,6 +10,8 @@ import {
   type ProviderSettings,
 } from "../src/settings/model.ts";
 import { LedgerIngestScheduler } from "../src/ledger/scheduler.ts";
+import { LedgerStore } from "../src/ledger/store.ts";
+import { createSiteFixture } from "./site-fixture.ts";
 import { ReconciliationScheduler } from "../src/reconciliation/scheduler.ts";
 import { WebhookScheduler } from "../src/notifications/scheduler.ts";
 import { SiteWebhookProcessor } from "../src/notifications/site-processor.ts";
@@ -88,16 +90,17 @@ describe("runtime settings controller", () => {
     t.mock.method(WebhookScheduler.prototype, "start", async () => ({
       reason: "startup", processed: 0, acknowledged: 0, failed: 0, pending: false,
     }));
-    const database = { read: (operation: (db: unknown) => unknown) => operation({ prepare: () => ({ get: () => undefined }) }),
-      write: (operation: (db: unknown) => unknown) => operation({ prepare: () => ({ run() {} }) }) };
+    const fixture = createSiteFixture();
+    t.after(fixture.close);
+    const ledgerStore = new LedgerStore(fixture.owner);
+    ledgerStore.bindProviderIdentity({
+      providerAccountKey: "primary", providerKind: "alipay",
+      endpoint: provider.endpoint, externalAccountId: provider.appId,
+    }, 1);
     const runtime = new RuntimeController({
-      database: database as never, clock: () => now, orders: { initialize() {} } as never,
+      database: fixture.owner as never, clock: () => now, orders: { initialize() {} } as never,
       sites: {} as never, accounts: () => accounts,
-      ledger: {
-        activeProviderIdentity: () => ({ providerAccountKey: "primary", activatedAt: 1 }),
-        providerIdentity: () => ({ providerAccountKey: "primary", boundAt: 1 }),
-        providerIdentityHistory: () => [{ providerAccountKey: "primary", activatedAt: 1 }],
-      } as never,
+      ledger: ledgerStore,
       reconciliation: {
         pendingLedgerPage: () => ({ ledgerEntryIds: failReconciliation ? ["failed-entry"] : [], nextCursor: null, hasMore: false }),
         reconcileEntry: () => { throw new Error("reconciliation failed"); },
@@ -120,6 +123,9 @@ describe("runtime settings controller", () => {
       assert.deepEqual(logs.filter(log => log.event === "ledger_scan_finished").map(log => log.status), ["COMPLETED", "FAILED", "COMPLETED"]);
       assert.equal(wakeReconciliation, 5);
       assert.equal(runtime.ledgerHealth().lastSuccessAt, now);
+      const gate = fixture.connection.prepare("SELECT * FROM ledger_scan_gate WHERE provider_account_key = 'primary'").get();
+      assert.equal(gate?.completed_at, BigInt(now));
+      assert.equal(gate?.protected_until, 0n);
       failReconciliation = true; await reconciliation.triggerSweep("scheduled");
       failReconciliation = false; await reconciliation.triggerSweep("scheduled");
       await reconciliation.triggerSweep("scheduled");
@@ -239,6 +245,14 @@ describe("runtime settings controller", () => {
 
     await runtime.apply(unconfiguredSettings);
     assert.equal(runtime.status().transitioning, false);
+
+    const applying = runtime.apply(unconfiguredSettings);
+    const pausing = runtime.beginPaymentTransition();
+    await Promise.all([applying, pausing]);
+    assert.equal(runtime.status().transitioning, true, "an older apply cannot release the new pause");
+    assert.equal(runtime.reconciliationHealth().enabled, false);
+    await runtime.apply(unconfiguredSettings);
+    assert.equal(runtime.status().transitioning, false);
     await runtime.stop();
   });
 
@@ -317,7 +331,8 @@ it("does not replace a ledger worker that still cannot flush its stopped schedul
   let blocked = true, oldStopAttempts = 0;
   t.mock.method(LedgerIngestScheduler.prototype, "start", function (this: LedgerIngestScheduler) { workers.push(this); });
   t.mock.method(LedgerIngestScheduler.prototype, "stop", async function (this: LedgerIngestScheduler) {
-    if (this === workers[0]) { oldStopAttempts++; if (blocked) throw new Error("unpersisted schedule"); }
+    if (this === workers[0]) oldStopAttempts++;
+    if (blocked) throw new Error("unpersisted schedule");
   });
   t.mock.method(ReconciliationScheduler.prototype, "start", async () => {});
   t.mock.method(WebhookScheduler.prototype, "start", async () => {});
@@ -339,11 +354,58 @@ it("does not replace a ledger worker that still cannot flush its stopped schedul
     assert.equal(oldStopAttempts, 2, "rollback must retry the same worker, not silently discard it");
     assert.equal(runtime.status().transitioning, true);
     blocked = false;
+    await runtime.applyAccounts("default");
+    assert.equal(runtime.status().transitioning, true, "account changes cannot reopen a global transition");
     await runtime.apply(updated);
     assert.equal(workers.length, 2);
     assert.equal(oldStopAttempts, 3);
     assert.equal(runtime.status().transitioning, false);
+
+    blocked = true;
+    await assert.rejects(runtime.beginAccountTransition("default"), /unpersisted schedule/);
+    await assert.rejects(runtime.applyAccounts("default"), /runtime replacement failed/);
+    assert.equal(runtime.status().transitioning, true);
+    assert.equal(workers.length, 2);
+    blocked = false;
+    await runtime.beginAccountTransition("default");
+    await runtime.applyAccounts("default");
+    assert.equal(runtime.status().transitioning, false, "the next account save can recover its own failed transition");
+    assert.equal(workers.length, 3);
+    assert.equal(runtime.ledgerManualScan("default").available, true);
   } finally { blocked = false; await runtime.stop(); }
+});
+
+it("retries a failed stop before restoring an unchanged account revision", async t => {
+  const provider = parseProviderKeys({
+    environment: "PRODUCTION", appId: "retry-stop", privateKey: privatePem, publicKey: platformPem,
+    timeoutMilliseconds: 8000, scanIntervalMilliseconds: 60000, activeScanIntervalMilliseconds: 8000,
+    safetyLagMilliseconds: 10000, maximumSuccessAgeMilliseconds: 120000,
+  });
+  const accounts = [makeAccount(provider)];
+  const workers: LedgerIngestScheduler[] = [];
+  t.mock.method(LedgerIngestScheduler.prototype, "start", function (this: LedgerIngestScheduler) { workers.push(this); });
+  let attempts = 0;
+  const stop = LedgerIngestScheduler.prototype.stop;
+  t.mock.method(LedgerIngestScheduler.prototype, "stop", async function (this: LedgerIngestScheduler) {
+    await stop.call(this);
+    if (this === workers[0] && ++attempts === 1) throw new Error("deadline write failed");
+  });
+  t.mock.method(ReconciliationScheduler.prototype, "start", async () => {});
+  t.mock.method(WebhookScheduler.prototype, "start", async () => {});
+  const runtime = new RuntimeController({
+    database: {} as never, orders: { initialize() {} } as never, accounts: () => accounts,
+    sites: {} as never, reconciliation: {} as never, webhooks: {} as never,
+    ledger: { providerIdentity: () => ({ providerAccountKey: "primary", boundAt: 1 }) } as never,
+  });
+  try {
+    await runtime.start(unconfiguredSettings);
+    await assert.rejects(runtime.beginPaymentTransition(), /deadline write failed/);
+    assert.equal(runtime.status().transitioning, true);
+    await runtime.apply(unconfiguredSettings);
+    assert.equal(attempts, 2);
+    assert.equal(workers.length, 2);
+    assert.equal(runtime.ledgerManualScan("default").available, true);
+  } finally { await runtime.stop(); }
 });
 
 it("gates manual scans on the active runtime and invalidates requests on transitions and shutdown", async t => {
@@ -371,7 +433,11 @@ it("gates manual scans on the active runtime and invalidates requests on transit
     return { ...originalHealth.call(this), lastErrorCode: storageFailed ? "scan_schedule_unavailable" : null };
   });
   const runtime = new RuntimeController({
-    database: {} as never, orders: { initialize() {} } as never,
+    database: {} as never,
+    orders: {
+      initialize() {},
+      adminGet: () => ({ alipayAccountId: "default", checkout: { status: "OPEN" }, payment: { status: "UNPAID" } }),
+    } as never,
     sites: {} as never, accounts: () => activeAccounts,
     ledger: {
       activeProviderIdentity: () => ({ providerAccountKey: "primary", activatedAt: 1 }),
@@ -393,6 +459,14 @@ it("gates manual scans on the active runtime and invalidates requests on transit
     assert.equal(runtime.ledgerManualScan().unavailable_reason, "storage_unavailable");
     assert.throws(() => runtime.requestLedgerScan()); assert.equal(calls, 0);
     storageFailed = false;
+    const changing = runtime.beginAccountTransition("default");
+    assert.equal(runtime.ledgerManualScan().unavailable_reason, "transitioning");
+    assert.throws(() => runtime.requestLedgerScan("default"));
+    assert.throws(() => runtime.requestCheckoutVerification("pending"), /runtime unavailable/);
+    assert.equal(runtime.checkoutVerification("pending"), undefined);
+    await changing;
+    await runtime.applyAccounts("default");
+    assert.equal(calls, 0);
     const accepted = runtime.requestLedgerScan();
     assert.equal(runtime.requestLedgerScan().id, accepted.id); assert.equal(calls, 1);
     const transition = runtime.beginPaymentTransition();
@@ -401,6 +475,7 @@ it("gates manual scans on the active runtime and invalidates requests on transit
     assert.throws(() => runtime.requestLedgerScan());
     await transition; finish(completed); await new Promise(resolve => setImmediate(resolve));
     assert.equal(runtime.ledgerManualScan().request?.state, "FAILED");
+    assert.equal(runtime.ledgerManualScan("unrelated").request, null);
     await runtime.apply({ ...snapshot, revision: 2, paymentRevision: 2 });
     const newer = runtime.requestLedgerScan(); assert.notEqual(newer.id, accepted.id);
     finish(completed); await new Promise(resolve => setImmediate(resolve));
@@ -417,7 +492,71 @@ it("gates manual scans on the active runtime and invalidates requests on transit
   } finally { await runtime.stop(); }
 });
 
-it("bounds concurrent manual webhook retries and aborts in-flight retries on stop", async (t) => {
+it("drains all workers and reports a failed scan invalidation to both shutdown callers", async t => {
+  const provider = parseProviderKeys({
+    environment: "PRODUCTION", appId: "stop-clock", privateKey: privatePem, publicKey: platformPem,
+    timeoutMilliseconds: 8000, scanIntervalMilliseconds: 60000, activeScanIntervalMilliseconds: 8000,
+    safetyLagMilliseconds: 10000, maximumSuccessAgeMilliseconds: 120000,
+  });
+  const accounts = ["a", "b"].map(id => makeAccount(provider, { id }));
+  const pending = Promise.withResolvers<LedgerScanResult>();
+  const stopped: string[] = [];
+  t.mock.method(LedgerIngestScheduler.prototype, "trigger", () => pending.promise);
+  for (const scheduler of [LedgerIngestScheduler, ReconciliationScheduler, WebhookScheduler]) {
+    t.mock.method(scheduler.prototype, "start", async () => {});
+    t.mock.method(scheduler.prototype, "stop", async () => { stopped.push(scheduler.name); });
+  }
+  let now = 2_000_000_000_000;
+  const runtime = new RuntimeController({
+    database: {} as never, orders: { initialize() {} } as never, clock: () => now,
+    accounts: () => accounts, sites: {} as never, reconciliation: {} as never, webhooks: {} as never,
+    ledger: { providerIdentity: () => ({ providerAccountKey: "primary", boundAt: 1 }) } as never,
+  });
+  await runtime.start(unconfiguredSettings);
+  for (const { id } of accounts) runtime.requestLedgerScan(id);
+  now = NaN;
+  const [first, second] = await Promise.allSettled([runtime.stop(), runtime.stop()]);
+  pending.reject(new Error("late scan failure"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(first.status, "rejected");
+  assert.equal(second.status, "rejected");
+  assert.equal(first.reason, second.reason);
+  assert(first.reason instanceof AggregateError);
+  assert.equal(first.reason.errors.length, accounts.length);
+  assert(first.reason.errors.every(error => error instanceof RangeError));
+  assert.deepEqual(stopped.sort(), [
+    "LedgerIngestScheduler", "LedgerIngestScheduler", "ReconciliationScheduler", "WebhookScheduler",
+  ]);
+});
+
+it("drains diagnostics even when the automatic notification scheduler fails to stop", async t => {
+  const pending = Promise.withResolvers<void>();
+  const aborted = Promise.withResolvers<void>();
+  t.mock.method(ReconciliationScheduler.prototype, "start", async () => {});
+  t.mock.method(WebhookScheduler.prototype, "start", async () => {});
+  t.mock.method(WebhookScheduler.prototype, "stop", async () => { throw new Error("notification stop failed"); });
+  t.mock.method(SiteWebhookProcessor.prototype, "testWebhook", ({ signal }: { signal: AbortSignal }) => {
+    signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+    return pending.promise;
+  });
+  const runtime = new RuntimeController({
+    database: {} as never, orders: { initialize() {} } as never, accounts: () => [],
+    ledger: {} as never, reconciliation: {} as never, webhooks: {} as never, sites: {} as never,
+  });
+  await runtime.start(unconfiguredSettings);
+  const probe = runtime.testSiteWebhook({
+    siteId: "test", revision: 1, notifyUrl: "https://example.test/", signal: new AbortController().signal,
+  });
+  let closed = false;
+  const stop = assert.rejects(runtime.stop().finally(() => { closed = true; }), /notification stop failed/);
+  await aborted.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(closed, false);
+  pending.resolve();
+  await Promise.all([probe, stop]);
+});
+
+it("rejects concurrent retries of the same delivery and aborts in-flight retries on stop", async (t) => {
   t.mock.method(WebhookScheduler.prototype, "start", async () => ({
     reason: "startup", processed: 0, acknowledged: 0, failed: 0, pending: false,
   }));
@@ -457,25 +596,25 @@ it("bounds concurrent manual webhook retries and aborts in-flight retries on sto
     }
     assert.equal(retryCalls, 4);
     assert.throws(
-      () => runtime.retryWebhookDelivery({ deliveryId: "00000000-0000-4000-8000-000000000005", actorId: "admin" }),
-      { code: "webhook_unavailable" },
+      () => runtime.retryWebhookDelivery({ deliveryId: "00000000-0000-4000-8000-000000000001", actorId: "admin" }),
+      { code: "webhook_delivery_state_conflict" },
     );
     assert.equal(retryCalls, 4);
-
-    await new Promise(resolve => setImmediate(resolve));
     pendingResolvers.shift()!();
     await new Promise(resolve => setImmediate(resolve));
-    assert.equal(
-      runtime.retryWebhookDelivery({ deliveryId: "00000000-0000-4000-8000-000000000005", actorId: "admin" }).deliveryId,
-      "00000000-0000-4000-8000-000000000005",
-    );
+    const nextId = "00000000-0000-4000-8000-000000000005";
+    assert.equal(runtime.retryWebhookDelivery({ deliveryId: nextId, actorId: "admin" }).deliveryId, nextId);
     assert.equal(retryCalls, 5);
-
     const stopping = runtime.stop();
     await new Promise(resolve => setImmediate(resolve));
     assert.ok(signals.slice(1).every(signal => signal?.aborted === true));
+    let closed = false;
+    const waiting = runtime.stop().then(() => { closed = true; });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(closed, false, "concurrent stop must also wait for pending retries");
     while (pendingResolvers.length > 0) pendingResolvers.shift()!();
-    await stopping;
+    await Promise.all([stopping, waiting]);
+    assert.equal(closed, true);
   } finally {
     await new Promise(resolve => setImmediate(resolve));
     while (pendingResolvers.length > 0) pendingResolvers.shift()!();

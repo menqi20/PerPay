@@ -11,7 +11,7 @@ import { AlipayAccountStore, AlipayAccountService } from "../src/alipay-accounts
 import { OrderService } from "../src/orders/service.ts";
 import { LedgerStore } from "../src/ledger/store.ts";
 import { ReconciliationStore } from "../src/reconciliation/store.ts";
-import { hasSettledPaymentIdentity } from "../src/reconciliation/payment-identity.ts";
+import { hasSettledPaymentIdentity, ledgerPageSources, requiresNativeEventLog } from "../src/reconciliation/payment-identity.ts";
 import { keyMaster, privatePem, platformPem, keyAudit } from "./application-key-fixture.ts";
 
 async function withCopies(test: (fixture: Awaited<ReturnType<typeof createCopies>>) => void, rebuild = false) {
@@ -107,7 +107,7 @@ it("excludes settled source copies from manual discovery, sweeps and automatic c
         const page = f.reconciliation.manualLedgerPage({ ...query, contextId: f.secondOrder.orderId,
           ...(siteClientId === undefined ? {} : { siteClientId }) });
         assert.ok(page);
-        assert.ok(!page.items.some(item => item.record.ledgerEntryId === f.secondEntry));
+        assert.ok(!page.items.some(item => item.record.ledger_entry_id === f.secondEntry));
       }
       const orders = f.reconciliation.manualOrderPage({ ...query, contextId: f.secondEntry });
       assert.deepEqual(orders?.items, []);
@@ -130,7 +130,7 @@ it("excludes settled source copies from manual discovery, sweeps and automatic c
     assert.deepEqual(f.reconciliation.manualLedgerPage({ ...query, view: "recommended" })!.items, []);
     const copies = f.reconciliation.manualLedgerPage({ ...query, view: "all" })!.items;
     assert.equal(copies.length, 1);
-    assert.equal(copies[0]!.record.externalEventId, "one-real-payment");
+    assert.equal(copies[0]!.record.external_event_id, "one-real-payment");
     assert.equal(copies[0]!.recommendation!.timeWindowOverlap, false);
     const settled = f.reconciliation.settleManually(input);
     assert.equal(settled.replayed, false);
@@ -186,7 +186,51 @@ it("keeps distinct accounts, environments and unmapped historical sources isolat
         ('other-provider','https://openapi.alipay.com'),('sandbox-provider','https://openapi-sandbox.dl.alipaydev.com');`);
     assert.equal(hasSettledPaymentIdentity(db, "new"), true);
     for (const id of ["other-account", "sandbox", "unmapped"]) assert.equal(hasSettledPaymentIdentity(db, id), false, id);
+    db.exec(`ALTER TABLE provider_account_bindings ADD COLUMN external_account_id TEXT;
+      UPDATE provider_account_bindings SET external_account_id = provider_account_key;
+      CREATE TABLE collection_profiles(profile_id TEXT PRIMARY KEY, code_payload TEXT);
+      CREATE TABLE collection_profile_provider_accounts(profile_id TEXT PRIMARY KEY, provider_account_key TEXT);
+      INSERT INTO collection_profiles VALUES ('first','https://qr.alipay.com/common'),('second','http://qr.alipay.com/common?ref=1');
+      INSERT INTO collection_profile_provider_accounts VALUES ('first','old-provider');`);
+    assert.equal(hasSettledPaymentIdentity(db, "other-account"), false);
+    db.exec("SAVEPOINT bind_code; INSERT INTO collection_profile_provider_accounts VALUES ('second','other-provider')");
+    assert.equal(hasSettledPaymentIdentity(db, "other-account"), true);
+    db.exec("ROLLBACK TO bind_code; RELEASE bind_code");
+    assert.equal(hasSettledPaymentIdentity(db, "other-account"), false);
+    assert.equal(hasSettledPaymentIdentity(db, "new"), true);
+
     db.exec("UPDATE payment_matches SET status='REVERSED'");
     assert.equal(hasSettledPaymentIdentity(db, "new"), false);
+
+    db.exec(`CREATE TABLE archived_ledger_keys(
+      provider_account_key TEXT, ledger_entry_id TEXT, archive_id TEXT, external_event_digest BLOB,
+      semantic_fingerprint TEXT, payment_settled INTEGER
+    );
+    INSERT INTO archived_ledger_keys(provider_account_key) VALUES ('other-provider'), ('sandbox-provider')`);
+    const page = () => ledgerPageSources(db, "new-provider");
+    assert.equal(page().archives, null);
+    assert.deepEqual(JSON.parse(page().siblings!), ["old-provider"]);
+    db.exec("SAVEPOINT history; INSERT INTO collection_profile_provider_accounts VALUES ('second','other-provider')");
+    assert.deepEqual(JSON.parse(page().archives!), ["other-provider"]);
+    assert.deepEqual(JSON.parse(page().siblings!).sort(), ["old-provider", "other-provider"]);
+    db.exec("ROLLBACK TO history; RELEASE history");
+    assert.equal(page().archives, null);
+    assert.deepEqual(JSON.parse(page().siblings!), ["old-provider"]);
+  } finally { db.close(); }
+});
+
+it("does not reuse a rolled-back schema when deciding whether to verify the merchant event", () => {
+  const db = new DatabaseSync(":memory:");
+  try {
+    const version = () => db.prepare("PRAGMA main.schema_version").get()!.schema_version;
+    db.exec("SAVEPOINT trial; CREATE TABLE scratch (id TEXT)");
+    const tentative = version();
+    assert.equal(requiresNativeEventLog(db), false);
+    db.exec("ROLLBACK TO trial; CREATE TABLE native_event_log (event_id TEXT)");
+    assert.equal(version(), tentative);
+    assert.equal(requiresNativeEventLog(db), true);
+    db.exec("ROLLBACK TO trial; RELEASE trial; CREATE TABLE other (id TEXT)");
+    assert.equal(version(), tentative);
+    assert.equal(requiresNativeEventLog(db), false);
   } finally { db.close(); }
 });

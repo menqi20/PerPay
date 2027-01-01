@@ -4,14 +4,15 @@ import {
   useContext,
   useEffect,
   useMemo,
-  useRef,
   useState,
   type ReactNode,
 } from "react";
-import { useLocation } from "react-router";
+import { shortcutBlocked, useWindowShortcut } from "@/hooks/use-window-shortcut";
+import { useLocation, useMatch } from "react-router";
 import { useQuery } from "@tanstack/react-query";
 import {
   api,
+  isAccessLostError,
   result,
   type AlipayAccount,
   type RuntimeSettings,
@@ -21,16 +22,26 @@ import {
 import { naturalCollator, shortId } from "@/lib/format";
 import { extractSiteScope } from "@/lib/scope";
 import { fetchWorkItemsSummary } from "@/lib/site-api";
+import { indexSiteStatus } from "@/lib/site-collection";
 import { useAuth } from "./auth";
+
+const EMPTY_ACCOUNTS: readonly AlipayAccount[] = [];
 
 export const sitesKey = ["sites"] as const;
 export const statusKey = ["status"] as const;
 export const settingsKey = ["settings"] as const;
 export const accountsKey = ["alipay-accounts"] as const;
 export const workItemsSummaryKey = (siteId: string | null) =>
-  ["work-items-summary", siteId ?? "all"] as const;
+  ["work-items-summary", siteId] as const;
+
+interface TestPaymentDialogState {
+  readonly open: boolean;
+  readonly siteId: string | null;
+  readonly key: number;
+}
 
 interface WorkspaceContextValue {
+  readonly studio: boolean;
   readonly siteId: string | null;
   readonly activeSite: Site | null;
   readonly sites: readonly Site[];
@@ -38,6 +49,7 @@ interface WorkspaceContextValue {
   readonly sitesLoaded: boolean;
   readonly sitesHasMore: boolean;
   readonly accounts: readonly AlipayAccount[];
+  readonly siteStatus: ReturnType<typeof indexSiteStatus>;
   readonly status: SystemStatus | null;
   readonly statusError: unknown;
   readonly refetchStatus: () => void;
@@ -48,16 +60,35 @@ interface WorkspaceContextValue {
   readonly refetchWorkItems: () => void;
   readonly workItemsSummary: SystemStatus["work_items"] | null;
   readonly workItemsLoading: boolean;
-  readonly commandOpen: boolean;
   readonly setCommandOpen: (open: boolean) => void;
-  readonly testPaymentOpen: boolean;
   readonly openTestPayment: (defaultSiteId?: string | null) => void;
   readonly closeTestPayment: () => void;
-  readonly testPaymentSiteId: string | null;
   readonly siteName: (clientId: string | null | undefined) => string;
 }
 
 const WorkspaceContext = createContext<WorkspaceContextValue | null>(null);
+const DialogContext = createContext<{
+  readonly commandOpen: boolean;
+  readonly testPayment: TestPaymentDialogState;
+} | null>(null);
+
+/** Only the dialogs and views that must hide covered content observe visibility. */
+export function useWorkspaceDialogs() {
+  const value = useContext(DialogContext);
+  if (!value) throw new Error("useWorkspaceDialogs must be used inside WorkspaceProvider");
+  return value;
+}
+
+export function useSiteQuery(clientId: string | null, options: { enabled?: boolean; staleTime?: number } = {}) {
+  const query = useQuery({
+    ...options,
+    queryKey: ["site", clientId],
+    enabled: !!clientId && options.enabled !== false,
+    queryFn: ({ signal }) => result(api.getSite({ path: { clientId: clientId! }, signal })),
+  });
+  const site = query.data?.data;
+  return { query, site: site?.client_id === clientId ? site : null };
+}
 
 export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const { session, restoreHold } = useAuth();
@@ -65,42 +96,23 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const location = useLocation();
   const siteId = useMemo(() => extractSiteScope(location.pathname), [location.pathname]);
 
-  const [commandOpen, setCommandOpen] = useState(false);
-  const commandOpenRef = useRef(commandOpen);
-  commandOpenRef.current = commandOpen;
-  const [testPaymentOpen, setTestPaymentOpen] = useState(false);
-  const [testPaymentSiteId, setTestPaymentSiteId] = useState<string | null>(null);
+  const defaultsStudio = useMatch("/settings/site-defaults/checkout");
+  const section = useMatch("/sites/:clientId/settings/:section")?.params.section;
+  const studio = Boolean(defaultsStudio) || section === "checkout" || section === "display";
 
-  useEffect(() => {
-    if (!enabled) return;
-    const handleKey = (event: KeyboardEvent) => {
-      if (
-        (event.metaKey || event.ctrlKey) &&
-        !event.altKey &&
-        !event.shiftKey &&
-        !event.isComposing &&
-        event.key.toLowerCase() === "k"
-      ) {
-        if (commandOpenRef.current) {
-          event.preventDefault();
-          setCommandOpen(false);
-          return;
-        }
-        // Avoid opening command palette over another blocking modal dialog or drawer.
-        if (
-          document.querySelector(
-            '[data-slot="dialog-content"], [data-slot="alert-dialog-content"], [data-slot="sheet-content"]',
-          )
-        ) {
-          return;
-        }
-        event.preventDefault();
-        setCommandOpen(true);
-      }
-    };
-    window.addEventListener("keydown", handleKey);
-    return () => window.removeEventListener("keydown", handleKey);
-  }, [enabled]);
+  const [commandOpen, setCommandOpen] = useState(false);
+  const [testPayment, setTestPayment] = useState<TestPaymentDialogState>({ open: false, siteId: null, key: 0 });
+
+  // The studio unmounts both dialogs. Do not reopen an empty form on history navigation.
+  if (studio && testPayment.open) setTestPayment({ ...testPayment, open: false });
+  if (studio && commandOpen) setCommandOpen(false);
+
+  useWindowShortcut(enabled && !studio, (event) => {
+    if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "k") return;
+    if (!commandOpen && shortcutBlocked("modal")) return;
+    event.preventDefault();
+    setCommandOpen(!commandOpen);
+  });
 
   const sitesQuery = useQuery({
     queryKey: sitesKey,
@@ -124,43 +136,36 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     queryFn: ({ signal }) => result(api.getRuntimeSettings({ signal })),
   });
 
-  const sitesHasMore = Boolean(sitesQuery.data?.page.next_cursor);
-
-  const workItemsSummaryQuery = useQuery({
-    queryKey: workItemsSummaryKey(siteId),
-    enabled:
-      enabled &&
-      siteId !== null &&
-      (!sitesQuery.isSuccess ||
-        sitesHasMore ||
-        sitesQuery.data.data.some((s) => s.client_id === siteId)),
-    staleTime: 20_000,
-    refetchInterval: 45_000,
-    queryFn: ({ signal }) => fetchWorkItemsSummary(siteId, signal),
-  });
-
+  const status = statusQuery.data?.data ?? null;
+  const settings = settingsQuery.data?.data ?? null;
+  const catalog = sitesQuery.data;
+  const sitesHasMore = Boolean(catalog?.page.next_cursor);
   const sites = useMemo(() => {
-    const raw = sitesQuery.data?.data ?? [];
+    const raw = catalog?.data ?? [];
     return [...raw].sort((a, b) => {
       if (a.configuration.accepting_orders !== b.configuration.accepting_orders) {
         return a.configuration.accepting_orders ? -1 : 1;
       }
       return naturalCollator.compare(a.configuration.name, b.configuration.name);
     });
-  }, [sitesQuery.data]);
+  }, [catalog]);
   const siteMap = useMemo(() => new Map(sites.map((s) => [s.client_id, s])), [sites]);
   const listedSite = siteId ? siteMap.get(siteId) : undefined;
-  const currentSiteQuery = useQuery({
-    queryKey: ["site", siteId],
-    enabled: enabled && !!siteId && !listedSite && (sitesHasMore || sitesQuery.isError),
-    queryFn: ({ signal }) => result(api.getSite({ path: { clientId: siteId! }, signal })),
+  const inScope = siteId !== null && !isAccessLostError(sitesQuery.error) &&
+    (!sitesQuery.isSuccess || sitesHasMore || !!listedSite);
+  const { site: fetchedSite } = useSiteQuery(siteId, {
+    enabled: enabled && inScope && !listedSite && (sitesHasMore || sitesQuery.isError),
     staleTime: 30_000,
   });
-  const activeSite = listedSite ?? currentSiteQuery.data?.data ?? null;
-  const accounts = useMemo(
-    () => statusQuery.data?.data.alipay_accounts ?? [],
-    [statusQuery.data],
-  );
+  const activeSite = inScope ? listedSite ?? fetchedSite : null;
+
+  const workItemsSummaryQuery = useQuery({
+    queryKey: workItemsSummaryKey(siteId),
+    enabled: enabled && inScope,
+    staleTime: 20_000,
+    refetchInterval: 45_000,
+    queryFn: ({ signal }) => fetchWorkItemsSummary(siteId, signal),
+  });
 
   const siteName = useCallback(
     (id: string | null | undefined) => {
@@ -171,32 +176,28 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
     [activeSite, siteMap],
   );
 
-  const refetchStatusFn = statusQuery.refetch;
-  const refetchStatus = useCallback(() => {
-    void refetchStatusFn();
-  }, [refetchStatusFn]);
-
-  const refetchSettingsFn = settingsQuery.refetch;
-  const refetchSettings = useCallback(() => {
-    void refetchSettingsFn();
-  }, [refetchSettingsFn]);
-
   const openTestPayment = useCallback(
     (defaultSiteId?: string | null) => {
-      setTestPaymentSiteId(defaultSiteId ?? siteId ?? sites[0]?.client_id ?? null);
-      setTestPaymentOpen(true);
+      const id = defaultSiteId ?? siteId ?? sites[0]?.client_id ?? null;
+      setTestPayment(({ key }) => ({ open: true, siteId: id, key: key + 1 }));
     },
     [siteId, sites],
   );
 
-  const closeTestPayment = useCallback(() => setTestPaymentOpen(false), []);
+  const closeTestPayment = useCallback(() => {
+    setTestPayment((current) => ({ ...current, open: false }));
+  }, []);
 
   const workQuery = siteId ? workItemsSummaryQuery : statusQuery;
-  const workItemCount = workQuery.isError ? undefined : siteId
+  const workSummary = siteId ? null : status?.work_items ?? null;
+  const workItemCount = workQuery.isError ? undefined : inScope
     ? workItemsSummaryQuery.data?.data.total
-    : statusQuery.data?.data.work_items?.total;
+    : workSummary?.total;
+  const accounts = status?.alipay_accounts ?? EMPTY_ACCOUNTS;
+  const siteStatus = useMemo(() => indexSiteStatus(accounts), [accounts]);
   const value = useMemo<WorkspaceContextValue>(
     () => ({
+      studio,
       siteId,
       activeSite,
       sites,
@@ -204,25 +205,24 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       sitesLoaded: sitesQuery.isSuccess,
       sitesHasMore,
       accounts,
-      status: statusQuery.data?.data ?? null,
-      statusError: statusQuery.isError ? statusQuery.error : null,
-      refetchStatus,
-      settings: settingsQuery.data?.data ?? null,
-      settingsError: settingsQuery.isError ? settingsQuery.error : null,
-      refetchSettings,
+      siteStatus,
+      status,
+      statusError: statusQuery.error,
+      refetchStatus: statusQuery.refetch,
+      settings,
+      settingsError: settingsQuery.error,
+      refetchSettings: settingsQuery.refetch,
       workItemCount,
       refetchWorkItems: workQuery.refetch,
-      workItemsSummary: !siteId ? (statusQuery.data?.data.work_items ?? null) : null,
+      workItemsSummary: workSummary,
       workItemsLoading: workQuery.isPending,
-      commandOpen,
       setCommandOpen,
-      testPaymentOpen,
       openTestPayment,
       closeTestPayment,
-      testPaymentSiteId,
       siteName,
     }),
     [
+      studio,
       siteId,
       activeSite,
       sites,
@@ -230,28 +230,29 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
       sitesQuery.isSuccess,
       sitesHasMore,
       accounts,
-      statusQuery.data,
-      statusQuery.isPending,
-      statusQuery.isError,
+      siteStatus,
+      status,
       statusQuery.error,
-      refetchStatus,
-      settingsQuery.data,
-      settingsQuery.isError,
+      statusQuery.refetch,
+      settings,
       settingsQuery.error,
-      refetchSettings,
+      settingsQuery.refetch,
+      workSummary,
       workItemCount,
       workQuery.refetch,
       workQuery.isPending,
-      commandOpen,
-      testPaymentOpen,
       openTestPayment,
       closeTestPayment,
-      testPaymentSiteId,
       siteName,
     ],
   );
 
-  return <WorkspaceContext.Provider value={value}>{children}</WorkspaceContext.Provider>;
+  const dialogs = useMemo(() => ({ commandOpen, testPayment }), [commandOpen, testPayment]);
+  return (
+    <WorkspaceContext.Provider value={value}>
+      <DialogContext.Provider value={dialogs}>{children}</DialogContext.Provider>
+    </WorkspaceContext.Provider>
+  );
 }
 
 export function useWorkspace(): WorkspaceContextValue {
@@ -273,24 +274,24 @@ export function useSiteOptions(search: string) {
     const timer = window.setTimeout(() => setQ(term), 200);
     return () => window.clearTimeout(timer);
   }, [term]);
+  const searching = !!term && term.length <= 128;
+  const searchReady = searching && q === term;
   const remote = useQuery({
     queryKey: [...sitesKey, "search", q],
-    enabled: !!q && q === term && q.length <= 128,
+    enabled: searchReady,
     queryFn: ({ signal }) => result(api.listSites({ query: { q, limit: 100 }, signal })),
     staleTime: 30_000,
   });
-  const searching = !!term && term.length <= 128;
+  const matches = searchReady ? remote.data?.data : undefined;
   const options = useMemo(() => {
     const byId = new Map(sites.map((site) => [site.client_id, site]));
     if (activeSite) byId.set(activeSite.client_id, activeSite);
-    if (searching && q === term) {
-      for (const site of remote.data?.data ?? []) byId.set(site.client_id, site);
-    }
+    for (const site of matches ?? []) byId.set(site.client_id, site);
     return [...byId.values()];
-  }, [activeSite, sites, searching, term, q, remote.data]);
+  }, [activeSite, sites, matches]);
   return {
     options,
-    loading: searching && (term !== q || remote.isPending),
-    failed: searching && term === q && remote.isError,
+    loading: searching && (!searchReady || remote.isPending),
+    failed: searchReady && remote.isError,
   };
 }

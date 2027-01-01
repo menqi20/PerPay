@@ -5,8 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
+import { createSitePaymentFixture } from "./site-payment-fixture.ts";
 import { loadConfig } from "../src/config.ts";
-import { AppDatabase } from "../src/database/database.ts";
+import { AppDatabase, type DatabaseReadOperation } from "../src/database/database.ts";
 import { auditContextFingerprint, type StoredAuditContext } from "../src/audit/context.ts";
 import { createApp } from "../src/http/app.ts";
 import type { AlipayAccountView } from "../src/alipay-accounts/model.ts";
@@ -41,7 +42,7 @@ describe("advanced settings HTTP contract", () => {
       const response = await app.request("/api/admin/v1/system/status", { headers });
       assert.equal(response.status, 200);
       assert.equal((await response.json() as { data: { configured: boolean } }).data.configured, true);
-      const business = await app.request("/api/v1/orders", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+      const business = await app.request("/api/v2/orders", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
       assert.equal(business.status, 401);
       assert.equal((await business.json() as { error: { code: string } }).error.code, "api_authentication_failed");
       assert.equal((await app.request("/api/admin/v1/settings")).status, 401);
@@ -75,7 +76,7 @@ describe("advanced settings HTTP contract", () => {
       assert.equal(revealed.status, 200);
       assert.equal(revealed.headers.get("cache-control"), "no-store");
       assert.deepEqual(await revealed.json(), {
-        data: { secret: apiSecret },
+        data: { secret: "pp_api_" + apiSecret, key_id: settings.siteStore()!.get("default")!.apiKeyId },
       });
 
       const initialRev = settings.instanceView().revision;
@@ -199,6 +200,30 @@ describe("backup settings HTTP contract", () => {
 });
 
 describe("adaptive scan settings HTTP contract", () => {
+  it("returns one revision even if another policy commits just after the settings read", async t => {
+    const f = await createSitePaymentFixture();
+    try {
+      const before = f.settings.instanceView();
+      const read = f.database.read.bind(f.database);
+      const hook = t.mock.method(f.database, "read", <T>(operation: DatabaseReadOperation<T>) => {
+        const result = read(operation);
+        hook.mock.restore();
+        f.settingsStore.saveCollectionPolicy({
+          ...before.collection_policy,
+          timeout_milliseconds: before.collection_policy.timeout_milliseconds + 1,
+        }, { actorId: "admin" });
+        return result;
+      });
+      assert.deepEqual(f.settings.instanceView(), before);
+      const after = f.settings.instanceView();
+      assert.equal(after.revision, before.revision + 1);
+      assert.equal(after.collection_policy.revision, after.revision);
+      assert.equal(after.collection_policy.timeout_milliseconds, before.collection_policy.timeout_milliseconds + 1);
+    } finally {
+      f.close();
+    }
+  });
+
   it("round-trips isolated collection intervals and rejects incomplete mixed-era requests", async () => {
     const directory = mkdtempSync(join(tmpdir(), "perpay-http-adaptive-settings-"));
     const { config, database, identity, settings, orders } = await createConfiguredHttpServices({

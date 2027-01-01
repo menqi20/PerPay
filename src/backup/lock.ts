@@ -7,20 +7,19 @@ import {
   acquireFileLock,
   inspectFileLock,
   inspectOrdinaryLockFile,
-  parseLockFileContents,
   readFileLock,
   recoverInterruptedLockArtifacts,
   unlinkLockWithIdentity,
   validateFileLockClock,
   type FileLockInspection,
   type FileLockRecord,
-  type FileLockStatus,
 } from "../infrastructure/storage/file-lock.ts";
 
 const LABEL = "backup lock";
 const MAX_OPERATION_LENGTH = 64;
 const STAGED_PREFIX = ".perpay-local-backup-lock-";
 const RECLAIM_PREFIX = "perpay-local-backup-lock-reclaim-";
+const RECLAIM = { label: LABEL, maxOperationLength: MAX_OPERATION_LENGTH, reclaimPrefix: RECLAIM_PREFIX };
 const CREATE_TEMP_PATTERN = new RegExp(`^\\.perpay-local-backup-lock-${LOCK_UUID_PATTERN}\\.tmp$`, "u");
 const RECLAIM_TEMP_PATTERN = new RegExp(`^perpay-local-backup-lock-reclaim-${LOCK_UUID_PATTERN}\\.tmp$`, "u");
 
@@ -29,7 +28,6 @@ export const BACKUP_CYCLE_TIMEOUT_MILLISECONDS = 6 * 60 * 60 * 1_000;
 export const BACKUP_LOCK_STALE_MILLISECONDS = FILE_LOCK_STALE_MILLISECONDS;
 
 export type BackupLockRecord = FileLockRecord;
-export type BackupLockStatus = FileLockStatus;
 export type BackupLockInspection = FileLockInspection;
 
 export interface BackupLock {
@@ -100,19 +98,18 @@ export function clearStaleBackupLock(config: BackupConfig, options: ClearBackupL
       throw new Error("an unreadable backup lock cannot be cleared with a token");
     }
     const identity = inspectOrdinaryLockFile(path, "backup lock must be an ordinary file");
-    const age = options.now - identity.modifiedAtMilliseconds;
+    const modifiedAt = Number(identity.mtimeMs);
+    const age = options.now - modifiedAt;
     if (age < 0) throw new Error("backup lock clock is ahead of the file clock");
     if (age <= BACKUP_LOCK_STALE_MILLISECONDS) {
       throw new Error("an unreadable backup lock must be older than seven hours before clearing");
     }
-    unlinkLockWithIdentity(path, identity, "backup lock identity changed while clearing an unreadable lock", {
-      reclaimPrefix: RECLAIM_PREFIX,
-    });
+    unlinkLockWithIdentity(path, identity, { ...RECLAIM, record: null });
     return Object.freeze({
       formatVersion: 1,
       token: "unreadable-lock-cleared",
       operation: "unreadable-lock-cleared",
-      createdAt: new Date(identity.modifiedAtMilliseconds).toISOString(),
+      createdAt: new Date(modifiedAt).toISOString(),
     });
   }
 
@@ -120,7 +117,7 @@ export function clearStaleBackupLock(config: BackupConfig, options: ClearBackupL
     throw new Error("clearing a readable backup lock requires its exact token");
   }
   const before = inspectOrdinaryLockFile(path, "backup lock must be an ordinary file");
-  const record = readBackupLock(config);
+  const record = readBackupRecord(path);
   if (record.token !== options.expectedToken) {
     throw new Error("backup lock token does not match");
   }
@@ -131,20 +128,17 @@ export function clearStaleBackupLock(config: BackupConfig, options: ClearBackupL
   if (options.now - createdAt <= BACKUP_LOCK_STALE_MILLISECONDS) {
     throw new Error("backup lock is not older than the seven-hour safety interval");
   }
-  unlinkLockWithIdentity(path, before, "backup lock identity changed while reclaiming it", {
-    reclaimPrefix: RECLAIM_PREFIX,
-    verifyToken() {
-      if (parseLockFileContents(path, LABEL, MAX_OPERATION_LENGTH).token !== record.token) {
-        throw new Error("backup lock token changed while reclaiming it");
-      }
-    },
-  });
+  unlinkLockWithIdentity(path, before, { ...RECLAIM, record });
   return record;
 }
 
 export function readBackupLock(config: BackupConfig): BackupLockRecord {
   const path = backupLockPath(config);
   recover(path);
+  return readBackupRecord(path);
+}
+
+function readBackupRecord(path: string): BackupLockRecord {
   return readFileLock(path, LABEL, MAX_OPERATION_LENGTH, {
     sizeError: "backup lock must be a small ordinary file",
   });

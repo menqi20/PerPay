@@ -1,5 +1,4 @@
 import type { PageValidationReason } from "../infrastructure/alipay/errors.ts";
-import { createHash } from "node:crypto";
 
 import {
   AlipayProviderError,
@@ -8,14 +7,18 @@ import {
   type LedgerProvider,
 } from "../infrastructure/alipay/index.ts";
 import {
+  COMPENSATION_TIERS,
   LEDGER_CURSOR_DEFAULT_OVERLAP_MILLISECONDS,
-  parseOccurredAt,
+  formatProviderTimestamp,
+  PageTimestamps,
+  responseFingerprint,
   rewindProviderWindowStart,
   type IngestRun,
   type IngestScanKind,
   type IngestSegment,
   type LedgerCursor,
   type LedgerCompensationState,
+  type LedgerWindow,
 } from "./model.ts";
 import { LedgerStore } from "./store.ts";
 
@@ -24,12 +27,6 @@ const DEFAULT_SAFETY_LAG_MILLISECONDS = 10 * 1000;
 const DEFAULT_MAX_REQUESTS_PER_RUN = 1_000;
 const MAX_NORMAL_OVERLAP_MILLISECONDS = 5 * 60 * 1000;
 const MIN_NORMAL_OVERLAP_MILLISECONDS = 10 * 1000;
-const COMPENSATION_10M_INTERVAL_MILLISECONDS = 60 * 1000;
-const COMPENSATION_1H_INTERVAL_MILLISECONDS = 60 * 60 * 1000;
-const COMPENSATION_1D_INTERVAL_MILLISECONDS = 24 * 60 * 60 * 1000;
-const COMPENSATION_10M_LOOKBACK_MILLISECONDS = 10 * 60 * 1000;
-const COMPENSATION_1H_LOOKBACK_MILLISECONDS = 6 * 60 * 60 * 1000;
-const COMPENSATION_1D_LOOKBACK_MILLISECONDS = 7 * 24 * 60 * 60 * 1000;
 
 /** Keeps ordinary scans bounded when a short poll interval is configured. */
 export function normalLedgerOverlapMilliseconds(scanIntervalMilliseconds: number): number {
@@ -192,10 +189,7 @@ export class LedgerIngestService {
         return {
           ...emptyResult("FAILED", reason),
           errorCode: scheduleState.lastErrorCode,
-          retryAfterSeconds: Math.max(
-            1,
-            Math.ceil((scheduleState.cooldownUntil - scheduleNow) / 1_000),
-          ),
+          retryAfterSeconds: retryAfterSeconds(scheduleState, scheduleNow),
           retryable: scheduleState.retryable,
           cooldownActive: true,
         };
@@ -247,19 +241,23 @@ export class LedgerIngestService {
       };
     }
 
-    let pages = 0;
-    let details = 0;
-    let createdEntries = 0;
-    let duplicateEntries = 0;
-    let isolatedDetails = 0;
-    let conflicts = 0;
+    const progress = { ...emptyResult("PARTIAL", reason), ingestRunId: run.ingestRunId };
+    const failed = (errorCode: string, retryable: boolean, fallbackDelay: number | null = null): LedgerScanResult => ({
+      ...progress,
+      status: "FAILED",
+      errorCode,
+      retryable,
+      retryAfterSeconds: retryAfterSeconds(
+        this.#store.getIngestScheduleState(this.#providerAccountKey),
+        safeNow(this.#clock()),
+      ) ?? fallbackDelay,
+    });
     let activeSegment: IngestSegment | null = null;
 
     try {
-      const requestBudget = run.scanKind === "NORMAL"
-        ? this.#maxRequestsPerRun
-        : Math.min(1, this.#maxRequestsPerRun);
-      while (pages < requestBudget) {
+      // Compensation always yields after one request so the normal tail can run.
+      const requestBudget = run.scanKind === "NORMAL" ? this.#maxRequestsPerRun : 1;
+      while (progress.pages < requestBudget) {
         if (signal.aborted) throw abortError();
         activeSegment = this.#store.getNextPendingSegment(run.ingestRunId);
         if (activeSegment === null) {
@@ -273,67 +271,28 @@ export class LedgerIngestService {
           signal,
         };
         const page = await this.#provider.queryPage(request);
-        pages += 1;
-        validateSegmentPage(page, activeSegment, run.pageSize);
+        progress.pages += 1;
+        const timestamps = validateSegmentPage(page, activeSegment, run.pageSize);
         const recorded = this.#store.recordSegmentPage({
           ingestRunId: run.ingestRunId,
           ingestSegmentId: activeSegment.ingestSegmentId,
           page,
           retryIntervalMilliseconds: scanIntervalMilliseconds,
           now: safeNow(this.#clock()),
-        });
-        if (recorded.kind === "variant") {
-          return {
-            status: "FAILED",
-            reason,
-            ingestRunId: run.ingestRunId,
-            pages,
-            details,
-            createdEntries,
-            duplicateEntries,
-            isolatedDetails,
-            conflicts,
-            errorCode: "pagination_variant",
-            retryAfterSeconds: retryAfterSeconds(
-              this.#store.getIngestScheduleState(this.#providerAccountKey),
-              safeNow(this.#clock()),
-            ),
-            retryable: true,
-            normalCompleted: false,
-            cooldownActive: false,
-          };
-        }
-        if (recorded.kind === "density_exceeded") {
-          return {
-            status: "FAILED",
-            reason,
-            ingestRunId: run.ingestRunId,
-            pages,
-            details,
-            createdEntries,
-            duplicateEntries,
-            isolatedDetails,
-            conflicts,
-            errorCode: "pagination_density_exceeded",
-            retryAfterSeconds: retryAfterSeconds(
-              this.#store.getIngestScheduleState(this.#providerAccountKey),
-              safeNow(this.#clock()),
-            ),
-            retryable: false,
-            normalCompleted: false,
-            cooldownActive: false,
-          };
-        }
+        }, timestamps);
+        if (recorded.kind === "variant") return failed("pagination_variant", true);
+        if (recorded.kind === "density_exceeded") return failed("pagination_density_exceeded", false);
         if (recorded.kind === "split") continue;
 
-        details += page.details.length;
+        progress.details += page.details.length;
         for (const result of recorded.normalized) {
           if (result.kind === "created") {
-            createdEntries += 1;
-            if (result.conflict) conflicts += 1;
-          } else if (result.kind === "duplicate" || result.kind === "archived_duplicate") duplicateEntries += 1;
-          else if (result.kind === "isolated") isolatedDetails += 1;
-          else conflicts += 1;
+            progress.createdEntries += 1;
+            if (result.conflict) progress.conflicts += 1;
+          } else if (result.kind === "duplicate" || result.kind === "archived_duplicate") {
+            progress.duplicateEntries += 1;
+          } else if (result.kind === "isolated") progress.isolatedDetails += 1;
+          else progress.conflicts += 1;
         }
         if (recorded.rootCompleted) {
           const completedAt = safeNow(this.#clock());
@@ -352,15 +311,8 @@ export class LedgerIngestService {
             );
           const continuationPending = compensationPending || normalPending;
           return {
+            ...progress,
             status: continuationPending ? "PARTIAL" : "COMPLETED",
-            reason,
-            ingestRunId: run.ingestRunId,
-            pages,
-            details,
-            createdEntries,
-            duplicateEntries,
-            isolatedDetails,
-            conflicts,
             // A successful compensation pass can need another normal poll,
             // but it does not invalidate the normal coverage already recorded.
             errorCode: continuationPending
@@ -368,11 +320,8 @@ export class LedgerIngestService {
                 ? "normal_continuation"
                 : "compensation_continuation"
               : null,
-            retryAfterSeconds: null,
-            retryable: false,
             normalCompleted: run.scanKind === "NORMAL" && !normalPending,
             ...(normalCursorAfter?.complete ? { normalWindowEnd: parseShanghai(normalCursorAfter.windowEnd) } : {}),
-            cooldownActive: false,
           };
         }
       }
@@ -380,22 +329,10 @@ export class LedgerIngestService {
       this.#store.markIngestBatchYield(run.ingestRunId, safeNow(this.#clock()));
 
       return {
-        status: "PARTIAL",
-        reason,
-        ingestRunId: run.ingestRunId,
-        pages,
-        details,
-        createdEntries,
-        duplicateEntries,
-        isolatedDetails,
-        conflicts,
+        ...progress,
         errorCode: run.scanKind === "NORMAL"
           ? "request_budget_exhausted"
           : "compensation_continuation",
-        retryAfterSeconds: null,
-        retryable: false,
-        normalCompleted: false,
-        cooldownActive: false,
       };
     } catch (error) {
       const aborted = signal.aborted;
@@ -418,8 +355,8 @@ export class LedgerIngestService {
         const errorDetails = {
           reason,
           validation_reason: providerError?.validationReason ?? null,
-          pages,
-          details,
+          pages: progress.pages,
+          details: progress.details,
           ingest_segment_id: activeSegment?.ingestSegmentId ?? null,
           segment_start: activeSegment?.windowStart ?? null,
           segment_end: activeSegment?.windowEnd ?? null,
@@ -467,62 +404,15 @@ export class LedgerIngestService {
         // Preserve the original scan failure; the store's startup integrity
         // checks will surface a failure to persist the diagnostic itself.
       }
-      return {
-        status: "FAILED",
-        reason,
-        ingestRunId: run.ingestRunId,
-        pages,
-        details,
-        createdEntries,
-        duplicateEntries,
-        isolatedDetails,
-        conflicts,
-        errorCode: code,
-        retryAfterSeconds: retryAfterSeconds(
-          this.#store.getIngestScheduleState(this.#providerAccountKey),
-          safeNow(this.#clock()),
-        ) ?? providerError?.retryAfterSeconds ?? null,
-        retryable,
-        normalCompleted: false,
-        cooldownActive: false,
-      };
+      return failed(code, retryable, providerError?.retryAfterSeconds);
     }
   }
 }
 
-interface ScanWindow {
-  readonly start: string;
-  readonly end: string;
-}
-
 interface SelectedScanWindow {
-  readonly window: ScanWindow;
+  readonly window: LedgerWindow;
   readonly scanKind: IngestScanKind;
 }
-
-type CompensationScanKind = Exclude<IngestScanKind, "NORMAL">;
-
-const COMPENSATION_KINDS: readonly {
-  readonly kind: CompensationScanKind;
-  readonly dueKey: "next10mAt" | "next1hAt" | "next1dAt";
-  readonly lookbackMilliseconds: number;
-}[] = [
-  {
-    kind: "COMPENSATION_1D",
-    dueKey: "next1dAt",
-    lookbackMilliseconds: COMPENSATION_1D_LOOKBACK_MILLISECONDS,
-  },
-  {
-    kind: "COMPENSATION_1H",
-    dueKey: "next1hAt",
-    lookbackMilliseconds: COMPENSATION_1H_LOOKBACK_MILLISECONDS,
-  },
-  {
-    kind: "COMPENSATION_10M",
-    dueKey: "next10mAt",
-    lookbackMilliseconds: COMPENSATION_10M_LOOKBACK_MILLISECONDS,
-  },
-];
 
 function chooseWindow(
   normalCursor: LedgerCursor | null,
@@ -534,122 +424,60 @@ function chooseWindow(
   initialWindowStartMilliseconds?: number,
   compensationState: LedgerCompensationState | null = null,
 ): SelectedScanWindow | null {
-  const endMilliseconds = now - safetyLagMilliseconds;
-  if (!Number.isSafeInteger(endMilliseconds) || endMilliseconds <= 0) return null;
+  const safeEnd = now - safetyLagMilliseconds;
+  if (!Number.isSafeInteger(safeEnd) || safeEnd <= 0) return null;
   if (normalCursor && !normalCursor.complete) {
-    return {
-      window: { start: normalCursor.windowStart, end: normalCursor.windowEnd },
-      scanKind: "NORMAL",
-    };
+    return { window: { start: normalCursor.windowStart, end: normalCursor.windowEnd }, scanKind: "NORMAL" };
   }
+
   const previousEnd = normalCursor ? parseShanghai(normalCursor.windowEnd) : null;
   if (previousEnd !== null && !Number.isSafeInteger(previousEnd)) {
     throw new Error("durable ledger cursor contains an invalid window end");
   }
-  const anchor = previousEnd === null ? null : Math.min(previousEnd, endMilliseconds);
-  const boundedEndMilliseconds = anchor === null
-    ? endMilliseconds
-    : Math.min(endMilliseconds, anchor + windowMilliseconds);
-  const boundedEnd = formatShanghai(boundedEndMilliseconds);
-  const regularStartMilliseconds = anchor === null
-    ? Math.max(
-        boundedEndMilliseconds - windowMilliseconds,
-        initialWindowStartMilliseconds ?? 0,
-      )
-    : anchor - normalCursor!.overlapMilliseconds;
-
-  // A provider can expose a transaction after the time window in which it
-  // occurred. Use the durable latest observed event only as an extra rewind
-  // hint. Compensation scheduling below is independent of this field, so a
-  // delayed event cannot be lost merely because no earlier event was seen.
-  let startMilliseconds = regularStartMilliseconds;
-  if (
-    normalCursor &&
-    normalCursor.scanKind === "NORMAL" &&
-    normalCursor.lastEventOccurredAt !== null &&
-    anchor !== null
-  ) {
-    const cursorStart = parseShanghai(normalCursor.windowStart);
+  const anchor = previousEnd === null ? safeEnd : Math.min(previousEnd, safeEnd);
+  const endAt = Math.min(safeEnd, anchor + windowMilliseconds);
+  const end = formatShanghai(endAt);
+  // Neither the normal overlap nor any sweep may predate the current binding.
+  const lowerBound = (time: number) => formatShanghai(Math.max(initialWindowStartMilliseconds ?? 0, time));
+  let startAt = normalCursor ? anchor - normalCursor.overlapMilliseconds : endAt - windowMilliseconds;
+  if (normalCursor?.scanKind === "NORMAL" && normalCursor.lastEventOccurredAt !== null) {
+    const { windowStart, overlapMilliseconds, lastEventOccurredAt } = normalCursor;
+    const cursorStart = parseShanghai(windowStart);
     if (!Number.isSafeInteger(cursorStart)) {
       throw new Error("durable ledger cursor contains an invalid window start");
     }
-    const rewound = parseShanghai(
-      rewindProviderWindowStart(
-        normalCursor.windowStart,
-        normalCursor.overlapMilliseconds,
-        normalCursor.lastEventOccurredAt,
-      ),
-    );
-    if (
-      Number.isSafeInteger(rewound) &&
-      rewound > cursorStart &&
-      rewound < regularStartMilliseconds
-    ) {
-      startMilliseconds = Math.min(startMilliseconds, rewound);
-    }
+    // A delayed event can rewind the normal scan, independently of the scheduled sweeps.
+    const rewind = parseShanghai(rewindProviderWindowStart(windowStart, overlapMilliseconds, lastEventOccurredAt));
+    if (rewind > cursorStart && rewind < startAt) startAt = rewind;
   }
-  // Neither overlap nor a cursor rewind may import a previous binding's history.
-  const start = formatShanghai(Math.max(initialWindowStartMilliseconds ?? 0, startMilliseconds));
-  const normalAvailable = start < boundedEnd;
 
+  const start = lowerBound(startAt);
+  const gap = previousEnd === null ? Infinity : Math.max(0, safeEnd - previousEnd);
   if (compensationCursor && !compensationCursor.complete) {
-    // A compensation batch yields after one provider request. Give a normal
-    // tail that accumulated since the last normal completion first priority;
-    // otherwise resume the durable compensation segment tree.
-    const normalDue = previousEnd === null ||
-      endMilliseconds - previousEnd >= scanIntervalMilliseconds;
-    const normalGetsTurn = normalDue &&
-      (normalCursor?.updatedAt ?? 0) <= compensationCursor.updatedAt;
-    if (!normalGetsTurn) {
-      return {
-        window: { start: compensationCursor.windowStart, end: compensationCursor.windowEnd },
-        scanKind: compensationCursor.scanKind,
-      };
+    // A partial sweep yields at most one turn to newly accumulated normal work.
+    const normalDue = gap >= scanIntervalMilliseconds;
+    if (!normalDue || (normalCursor?.updatedAt ?? 0) > compensationCursor.updatedAt) {
+      const { windowStart, windowEnd, scanKind } = compensationCursor;
+      return { window: { start: windowStart, end: windowEnd }, scanKind };
     }
-  }
-
-  // Do not start a long compensating sweep while a materially sized normal
-  // window is still outstanding. A tiny overlap-sized tail is treated as
-  // caught up so a due 10-minute sweep does not starve behind a fast poller.
-  const normalGap = previousEnd === null ? Number.POSITIVE_INFINITY :
-    Math.max(0, endMilliseconds - previousEnd);
-  // One bounded normal window is the catch-up unit. Once the gap is within
-  // that unit, a due compensation campaign may start; in-progress campaigns
-  // still yield between requests so newly accumulated normal tails interleave.
-  const normalTailOnly = normalGap <= windowMilliseconds;
-  const canCompensate = normalCursor !== null && anchor !== null &&
-    compensationCursor?.complete !== false &&
-    (!normalAvailable || normalTailOnly);
-  if (canCompensate) {
+  } else if (normalCursor && (start >= end || gap <= windowMilliseconds)) {
+    // Start a sweep only when it can cover the remaining tail.
     const baseline = normalCursor.lastCompletedAt ?? 0;
-    const state = compensationState ?? {
-      providerAccountKey: normalCursor.providerAccountKey,
-      next10mAt: baseline + COMPENSATION_10M_INTERVAL_MILLISECONDS,
-      next1hAt: baseline + COMPENSATION_1H_INTERVAL_MILLISECONDS,
-      next1dAt: baseline + COMPENSATION_1D_INTERVAL_MILLISECONDS,
-      updatedAt: baseline,
-    } satisfies LedgerCompensationState;
-    const due = COMPENSATION_KINDS.find((candidate) =>
-      now >= state[candidate.dueKey] && candidate.lookbackMilliseconds >= normalGap);
+    const due = COMPENSATION_TIERS.find(tier =>
+      gap <= tier.lookback && now >= (compensationState?.[tier.dueKey] ?? baseline + tier.interval));
     if (due) {
-      const start = formatShanghai(Math.max(
-        initialWindowStartMilliseconds ?? 0,
-        anchor - due.lookbackMilliseconds,
-      ));
-      if (start < boundedEnd) {
-        return { window: { start, end: boundedEnd }, scanKind: due.kind };
-      }
+      const from = lowerBound(anchor - due.lookback);
+      if (from < end) return { window: { start: from, end }, scanKind: due.kind };
     }
   }
-  if (!normalAvailable) return null;
-  return { window: { start, end: boundedEnd }, scanKind: "NORMAL" };
+  return start < end ? { window: { start, end }, scanKind: "NORMAL" } : null;
 }
 
 function validateSegmentPage(
   page: AccountLogPage,
   segment: IngestSegment,
   pageSize: number,
-): void {
+): PageTimestamps {
   if (!page || typeof page !== "object" || !Array.isArray(page.details)) {
     throw segmentPageError(page, "provider returned an invalid segment page", "invalid_page_shape");
   }
@@ -686,26 +514,17 @@ function validateSegmentPage(
   }
 
   const eventIds = new Set<string>();
-  const segmentStart = parseOccurredAt(segment.windowStart);
-  const segmentEnd = parseOccurredAt(segment.windowEnd);
-  for (const detail of page.details) {
-    if (detail.accountLogId !== null) {
-      if (eventIds.has(detail.accountLogId)) {
-        throw segmentPageError(page, "provider repeated an account-log identifier within a segment", "duplicate_event_id");
-      }
-      eventIds.add(detail.accountLogId);
+  const timestamps = new PageTimestamps();
+  const inWindow = timestamps.within(segment, page.details, id => {
+    if (eventIds.has(id)) {
+      throw segmentPageError(page, "provider repeated an account-log identifier within a segment", "duplicate_event_id");
     }
-    if (detail.occurredAt === null) continue;
-    let occurredAt: number;
-    try {
-      occurredAt = parseOccurredAt(detail.occurredAt);
-    } catch {
-      continue;
-    }
-    if (occurredAt < segmentStart || occurredAt > segmentEnd) {
-      throw segmentPageError(page, "provider returned an event outside the requested segment", "event_outside_window");
-    }
+    eventIds.add(id);
+  });
+  if (!inWindow) {
+    throw segmentPageError(page, "provider returned an event outside the requested segment", "event_outside_window");
   }
+  return timestamps;
 }
 
 function segmentPageError(page: AccountLogPage | null | undefined, message: string, validationReason: PageValidationReason): AlipayProviderError {
@@ -733,24 +552,30 @@ function segmentPageError(page: AccountLogPage | null | undefined, message: stri
     validationReason,
     message,
     signatureVerified,
-    ...(status === undefined ? {} : { status }),
-    ...(traceId === undefined ? {} : { traceId }),
-    ...(rawBody === undefined ? {} : { rawBody }),
-    ...(responseHeaders === undefined ? {} : { responseHeaders }),
+    status,
+    traceId,
+    rawBody,
+    responseHeaders,
   });
 }
 
+const shanghaiTime = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  second: "2-digit",
+  hour12: false,
+});
+
 function formatShanghai(milliseconds: number): string {
-  const parts = new Intl.DateTimeFormat("sv-SE", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hour12: false,
-  }).formatToParts(new Date(milliseconds));
+  // Account-log windows use whole seconds and a fixed +08:00 offset from 2000.
+  if (milliseconds >= Date.UTC(2000, 0, 1) && milliseconds < Date.UTC(10_000, 0, 1)) {
+    return formatProviderTimestamp(Math.floor(milliseconds / 1_000) * 1_000);
+  }
+  const parts = shanghaiTime.formatToParts(milliseconds);
   const get = (type: Intl.DateTimeFormatPartTypes): string =>
     parts.find((part) => part.type === type)?.value ?? "";
   return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")}:${get("second")}`;
@@ -802,10 +627,9 @@ function boundedDiagnostic(value: string | null, maximum: number): string | null
 
 function responseDigest(body: string | Uint8Array | null): Record<string, unknown> {
   if (body === null) return {};
-  const bytes = typeof body === "string" ? Buffer.from(body, "utf8") : Buffer.from(body);
   return {
-    response_body_bytes: bytes.byteLength,
-    response_body_sha256: createHash("sha256").update(bytes).digest("hex"),
+    response_body_bytes: Buffer.byteLength(body),
+    response_body_sha256: responseFingerprint(body),
   };
 }
 

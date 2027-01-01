@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 import { createHash, timingSafeEqual } from "node:crypto";
-import type { Context, Hono, MiddlewareHandler } from "hono";
+import type { Context, Hono } from "hono";
 import { z } from "zod";
 import { currentAuditContext } from "../audit/context.ts";
+import type { AdminWrite, RegisterAdmin } from "../http/admin-routes.ts";
 import type { AppDependencies, AppEnvironment } from "../http/app.ts";
 import { createOrderRequestSchema, type OrderProjection } from "../orders/model.ts";
 import { OrderError } from "../orders/service.ts";
@@ -21,14 +22,13 @@ import {
 } from "./protocol.ts";
 
 interface RouteOptions {
-  readonly adminSession: MiddlewareHandler<AppEnvironment>;
-  readonly financialWrite: MiddlewareHandler<AppEnvironment>;
+  readonly admin: RegisterAdmin;
+  readonly write: AdminWrite;
   readonly audit: (context: Context<AppEnvironment>) => SettingsAuditContext;
-  readonly readJson: <T>(context: Context<AppEnvironment>, schema: z.ZodType<T>, maximumBytes: number) => Promise<T>;
   readonly readBody: (context: Context<AppEnvironment>, maximumBytes: number) => Promise<Buffer>;
   readonly requireReady: () => void;
   readonly requireBackground: () => void;
-  readonly rateLimit: (context: Context<AppEnvironment>) => void;
+  readonly rateLimit: (context: Context<AppEnvironment>) => Promise<void>;
 }
 
 const exportSchema = z.object({
@@ -82,25 +82,24 @@ export function registerEpayRoutes(app: Hono<AppEnvironment>, dependencies: AppD
     if (!parsed.success) throw new SiteError("site_not_found", "业务网站不存在。");
     return parsed.data;
   };
-  app.get("/api/admin/v1/sites/:clientId/epay", options.adminSession, context =>
+  options.admin("GET", { path: "/sites/:clientId/epay", token: "read" }, context =>
     context.json({ data: serializeEpay(epay.get(siteId(context)), dependencies.config.publicOrigin) }));
-  app.put("/api/admin/v1/sites/:clientId/epay", options.adminSession, options.financialWrite, async context => {
-    const body = await options.readJson(context, epayConfigurationInputSchema, 1024);
+  options.write("PUT", { path: "/sites/:clientId/epay", token: "operate" }, epayConfigurationInputSchema, (context, body) => {
     return context.json({ data: serializeEpay(epay.update(siteId(context), body, options.audit(context), now()), dependencies.config.publicOrigin) });
-  });
-  app.post("/api/admin/v1/sites/:clientId/epay/actions/change-pid", options.adminSession, options.financialWrite, async context => {
-    const body = await options.readJson(context, epayPidInputSchema, 1024);
+  }, { maximumBytes: 1024 });
+  options.write("POST", { path: "/sites/:clientId/epay/actions/change-pid", token: "operate" }, epayPidInputSchema, (context, body) => {
     return context.json({ data: serializeEpay(epay.changePid(siteId(context), body, options.audit(context), now()), dependencies.config.publicOrigin) });
-  });
+  }, { maximumBytes: 1024 });
   const purposes = { epay_v1: "v1_key", epay_merchant: "v2_merchant", epay_platform: "v2_platform" } as const;
+  const revealSchema = z.object({}).strict();
+  const rotateSchema = z.object({ revision: z.number().int().nonnegative() }).strict();
   for (const [name, purpose] of Object.entries(purposes)) {
-    app.post(`/api/admin/v1/sites/:clientId/secrets/${name}/actions/view`, options.adminSession, options.financialWrite, async context => {
-      await options.readJson(context, z.object({}).strict(), 1024);
+    const actions = `/sites/:clientId/secrets/${name}/actions`;
+    options.write("POST", { path: actions + "/view", token: "secrets" }, revealSchema, context => {
       const value = epay.reveal(siteId(context), purpose, options.audit(context), now());
       return context.json({ data: { secret: value.secret, public_key: value.publicKey } });
-    });
-    app.post(`/api/admin/v1/sites/:clientId/secrets/${name}/actions/rotate`, options.adminSession, options.financialWrite, async context => {
-      const body = await options.readJson(context, z.object({ revision: z.number().int().nonnegative() }).strict(), 1024);
+    }, { maximumBytes: 1024 });
+    options.write("POST", { path: actions + "/rotate", token: "secrets" }, rotateSchema, (context, body) => {
       const value = epay.rotate(siteId(context), purpose, body.revision, options.audit(context), now());
       const secret = purpose === "v1_key" ? value.credentials.v1Key :
         purpose === "v2_merchant" ? value.credentials.merchantPrivateKey : value.credentials.platformPrivateKey;
@@ -108,10 +107,9 @@ export function registerEpayRoutes(app: Hono<AppEnvironment>, dependencies: AppD
         purpose === "v2_merchant" ? value.credentials.merchantPublicKey : value.credentials.platformPublicKey;
       return context.json({ data: { configuration: serializeEpay(value.configuration, dependencies.config.publicOrigin),
         secret, public_key: publicKey } });
-    });
+    }, { maximumBytes: 1024 });
   }
-  app.post("/api/admin/v1/sites/:clientId/integration/export", options.adminSession, options.financialWrite, async context => {
-    const body = await options.readJson(context, exportSchema, 12 * 1024);
+  options.write("POST", { path: "/sites/:clientId/integration/export", token: "secrets" }, exportSchema, (context, body) => {
     const id = siteId(context);
     const site = dependencies.sites?.get(id);
     if (!site) throw new SiteError("site_not_found", "业务网站不存在。");
@@ -139,10 +137,11 @@ export function registerEpayRoutes(app: Hono<AppEnvironment>, dependencies: AppD
     if (body.protocol === "native") {
       Object.assign(primary, {
         PERPAY_URL: origin,
+        PERPAY_SITE_ID: snapshot.site.clientId,
         PERPAY_CLIENT_ID: snapshot.site.apiClientId,
+        PERPAY_API_KEY_ID: snapshot.site.apiKeyId!,
         PERPAY_API_SECRET: snapshot.apiSecret!,
         PERPAY_WEBHOOK_SECRET: snapshot.webhookSecret!,
-        ...(snapshot.site.webhookKeyId ? { PERPAY_WEBHOOK_KEY_ID: snapshot.site.webhookKeyId } : {}),
       });
     } else {
       Object.assign(primary, { EPAY_URL: `${origin.replace(/\/$/, "")}/`, EPAY_PID: snapshot.configuration.pid });
@@ -165,14 +164,14 @@ export function registerEpayRoutes(app: Hono<AppEnvironment>, dependencies: AppD
     ].join("\n") + "\n";
     context.header("content-disposition", `attachment; filename="perpay-${id}-${body.protocol}.env"`);
     return context.text(content);
-  });
+  }, { maximumBytes: 12 * 1024 });
 
   type Action = "create" | "submit" | "query" | "info" | "orders" | "legacy" | "unsupported";
   const handle = (protocol: EpayProtocol, action: Action) => async (context: Context<AppEnvironment>) => {
     let credentials: EpayCredentials | null = null;
     let authenticated = false;
     try {
-      options.rateLimit(context);
+      await options.rateLimit(context);
       if (dependencies.demoMode) throw new EpayProtocolError("demo_read_only", "演示实例不接收外部付款请求。");
       let body: Buffer | undefined;
       if (context.req.method === "POST") {
@@ -214,10 +213,9 @@ export function registerEpayRoutes(app: Hono<AppEnvironment>, dependencies: AppD
       const success = protocol === "epay_v1" ? 1 : 0;
       if (selected === "create" || selected === "submit") {
         options.requireReady();
-        const order = createEpayOrder(dependencies, epay, credentials, protocol, parameters, selected === "submit", options.requireBackground);
+        const { order, metadata } = createEpayOrder(dependencies, epay, credentials, protocol, parameters, selected === "submit", options.requireBackground);
         const checkout = new URL(`/checkout/${encodeURIComponent(order.checkoutToken)}`, dependencies.config.publicOrigin).href;
         if (selected === "submit") return context.redirect(checkout, 302);
-        const metadata = epay.order(order.orderId)!;
         result = protocol === "epay_v1" ? { code: success, msg: "success", trade_no: metadata.tradeNo, payurl: checkout } :
           { code: success, msg: "success", trade_no: metadata.tradeNo, pay_type: "jump", pay_info: checkout };
       } else if (selected === "query") {
@@ -225,14 +223,19 @@ export function registerEpayRoutes(app: Hono<AppEnvironment>, dependencies: AppD
           ...(parameters.trade_no ? { tradeNo: parameters.trade_no } : { outTradeNo: parameters.out_trade_no ?? "" }),
         });
         if (!metadata) throw new EpayProtocolError("order_not_found", "订单不存在。");
-        result = { code: success, msg: "success", ...orderResponse(dependencies, epay, metadata) };
+        const order = dependencies.orders.forSite(credentials.siteId).get(metadata.orderId);
+        const confirmedAt = order.payment.status === "CONFIRMED" ? epay.paymentConfirmedAt(order.orderId) : null;
+        result = { code: success, msg: "success", ...orderResponse(order, metadata, confirmedAt) };
       } else if (selected === "orders") {
         const limit = integerParameter(parameters.limit, 20, 1, 50);
         const offset = protocol === "epay_v1" ? (integerParameter(parameters.page, 1, 1, 1_000_000) - 1) * limit : integerParameter(parameters.offset, 0, 0, 50_000_000);
         const status = parameters.status === undefined || parameters.status === "" ? undefined : integerParameter(parameters.status, 0, 0, 1) as 0 | 1;
-        result = { code: success, msg: "success", data: epay.orders(credentials.siteId, {
-          limit, offset, ...(status === undefined ? {} : { status }),
-        }).map(metadata => orderResponse(dependencies, epay, metadata)) };
+        const page = epay.orders(credentials.siteId, { limit, offset, ...(status === undefined ? {} : { status }) });
+        const orders = dependencies.orders.forSite(credentials.siteId).getMany(page.map(item => item.orderId));
+        const paid = orders.filter(order => order.payment.status === "CONFIRMED");
+        const times = epay.confirmationTimes(paid.map(order => order.orderId));
+        const data = orders.map((order, index) => orderResponse(order, page[index]!, times.get(order.orderId) ?? null));
+        result = { code: success, msg: "success", data };
       } else if (selected === "info") {
         const stats = epay.stats(credentials.siteId, now());
         const protocolEnabled = protocol === "epay_v1" ? credentials.v1Enabled : credentials.v2Enabled;
@@ -266,8 +269,8 @@ export function registerEpayRoutes(app: Hono<AppEnvironment>, dependencies: AppD
   for (const path of ["/api/pay/refund", "/api/pay/close", "/api/transfer/create", "/api/merchant/settle"]) {
     app.post(path, handle("epay_v2", "unsupported"));
   }
-  app.get("/api/public/v1/checkouts/:token/return", context => {
-    options.rateLimit(context);
+  app.get("/api/public/v1/checkouts/:token/return", async context => {
+    await options.rateLimit(context);
     const token = context.req.param("token");
     const metadata = epay.order(dependencies.orders.publicCheckoutContext(token).orderId);
     if (!metadata?.returnUrl) return context.notFound();
@@ -307,7 +310,7 @@ function validateExportCallback(value: string, protocol: "native" | EpayProtocol
 }
 
 function createEpayOrder(dependencies: AppDependencies, epay: EpayStore, credentials: EpayCredentials,
-  protocol: EpayProtocol, parameters: EpayParameters, page: boolean, requireBackground: () => void): OrderProjection {
+  protocol: EpayProtocol, parameters: EpayParameters, page: boolean, requireBackground: () => void) {
   if ((parameters.type && parameters.type !== "alipay") || (!page && parameters.type !== "alipay")) {
     throw new EpayProtocolError("unsupported_payment_type", "支付方式须为 alipay。");
   }
@@ -341,14 +344,13 @@ function createEpayOrder(dependencies: AppDependencies, epay: EpayStore, credent
     siteId: credentials.siteId, protocol, configurationRevision: credentials.revision,
     requestFingerprint, param, returnUrl: parameters.return_url ?? null,
   });
-  if (!epay.order(result.order.orderId)) throw new Error("compatibility order metadata is missing");
+  const metadata = epay.order(result.order.orderId);
+  if (!metadata) throw new Error("compatibility order metadata is missing");
   dependencies.onOrderAvailable?.(result.order.orderId);
-  return result.order;
+  return { order: result.order, metadata };
 }
 
-function orderResponse(dependencies: AppDependencies, epay: EpayStore, metadata: EpayOrderMetadata): Record<string, unknown> {
-  const order = dependencies.orders.forSite(metadata.siteId).get(metadata.orderId);
-  const confirmedAt = order.payment.status === "CONFIRMED" ? epay.paymentConfirmedAt(metadata.orderId) : null;
+function orderResponse(order: OrderProjection, metadata: EpayOrderMetadata, confirmedAt: number | null): Record<string, unknown> {
   if (order.payment.status === "CONFIRMED" && confirmedAt === null) throw new Error("Confirmed compatibility order has no active settlement");
   return { trade_no: metadata.tradeNo, out_trade_no: order.merchantOrderNo, api_trade_no: "", type: "alipay", pid: metadata.pid,
     addtime: providerTime(order.createdAt), endtime: confirmedAt === null ? "" : providerTime(confirmedAt),

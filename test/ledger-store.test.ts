@@ -9,6 +9,7 @@ import { describe, it } from "node:test";
 import { AppDatabase } from "../src/database/database.ts";
 import type { AccountLogDetail } from "../src/infrastructure/alipay/types.ts";
 import {
+  conflictFingerprint,
   pageVariantConflictFingerprint,
   payloadFingerprint,
   requestFingerprint,
@@ -542,6 +543,41 @@ describe("LedgerStore segment ingestion", () => {
     });
   });
 
+  it("advances a completed sweep window once without losing its history or moving the normal lane", async () => {
+    await withLedgerStore(async ({ database, store }) => {
+      const input = { ...WINDOW, pageSize: 1, now: STARTED_AT };
+      store.startIngestRun(input);
+      const normal = store.getCursor();
+      const sweep = store.startIngestRun({ ...input, scanKind: "COMPENSATION_10M" });
+      const items = page(1, 1, false, [detail("early", "1.10", "CREDIT", WINDOW.start)]);
+      const { cursor } = recordOnlyLeaf(store, sweep.ingestRunId, items, '{"sweep":1}', STARTED_AT + 1000);
+      assert.ok(cursor.complete && cursor.lastEventOccurredAt && cursor.lastCompletedAt);
+
+      const next = {
+        ...input,
+        start: "2026-08-13 23:55:00",
+        pageSize: 10,
+        scanKind: "COMPENSATION_1H" as const,
+        overlapMilliseconds: 60_000,
+      };
+      const resumed = store.startIngestRun(next);
+      assert.equal(resumed.startedAt, cursor.lastCompletedAt);
+      assert.deepEqual(store.startIngestRun(next), resumed);
+      assert.deepEqual(store.getCursor("primary", "COMPENSATION"), {
+        ...cursor,
+        windowStart: next.start,
+        pageSize: next.pageSize,
+        scanKind: next.scanKind,
+        overlapMilliseconds: next.overlapMilliseconds,
+        complete: false,
+        nextPageNo: 1,
+        version: cursor.version + 1,
+      });
+      assert.deepEqual(store.getCursor(), normal);
+      assert.equal(database.integrityCheck().ok, true);
+    });
+  });
+
   it("keeps an ingest run scan kind immutable while it is running", async () => {
     await withLedgerStore(async ({ database, store }) => {
       const run = store.startIngestRun({
@@ -589,6 +625,76 @@ describe("LedgerStore segment ingestion", () => {
       assert.equal(integrity.foreignKeyViolations, 0);
       assert.equal(integrity.domainViolations, 1);
       assert.equal(integrity.ok, false);
+    });
+  });
+
+  it("does not accept a new credit when archive deduplication is unavailable", async () => {
+    await withLedgerStore(async ({ database, store }) => {
+      const run = store.startIngestRun({ ...WINDOW, pageSize: 1, now: STARTED_AT });
+      const items = page(1, 1, false, [detail("archived", "3.01", "CREDIT", "2026-08-14 00:01:00")]);
+      const record = () => recordOnlyLeaf(store, run.ingestRunId, items, '{"rows":1}', STARTED_AT + 1_000);
+      const before = databaseCounts(database);
+      database.write(db => db.exec("ALTER TABLE archived_ledger_keys RENAME TO unavailable_keys"));
+      assert.throws(record, /archived_ledger_keys/);
+      assert.deepEqual(databaseCounts(database), before);
+      database.write(db => db.exec("ALTER TABLE unavailable_keys RENAME TO archived_ledger_keys"));
+      assert.equal(record().kind, "accepted");
+    });
+  });
+
+  it("rolls back a whole page when a later insert is silently skipped and retries with fresh facts", async () => {
+    await withLedgerStore(async ({ database, store }) => {
+      const run = store.startIngestRun({ ...WINDOW, pageSize: 2, now: STARTED_AT });
+      const items = page(1, 2, false, [
+        detail("first", "3.01", "CREDIT", "2026-08-14 00:01:00", "merchant-1"),
+        detail("second", "4.02", "DEBIT", "2026-08-14 00:02:00"),
+      ], 2);
+      const record = () => recordOnlyLeaf(store, run.ingestRunId, items, '{"rows":2}', STARTED_AT + 1_000);
+      const before = databaseCounts(database);
+      database.write(db => db.exec(`
+        CREATE TEMP TRIGGER skip_second BEFORE INSERT ON main.ledger_entries
+        WHEN NEW.external_event_id = 'second' BEGIN SELECT RAISE(IGNORE); END;
+      `));
+      assert.throws(record, /ledger entry insert did not change exactly one row/);
+      assert.deepEqual(databaseCounts(database), before);
+      assert.equal(store.getCursor()?.complete, false);
+      database.write(db => db.exec("DROP TRIGGER temp.skip_second"));
+
+      assert.equal(record().kind, "accepted");
+      assert.equal(store.getLedgerEntry("primary", "first")?.merchantOrderNo, "merchant-1");
+      const second = store.getLedgerEntry("primary", "second");
+      assert.equal(second?.merchantOrderNo, null);
+      assert.equal(second?.amountCents, 402);
+      assert.equal(second?.direction, "DEBIT");
+      assert.equal(store.getCursor()?.complete, true);
+      assert.equal(database.integrityCheck().ok, true);
+    });
+  });
+
+  it("rolls back an error and cursor yield when an existing cooldown silently skips its update", async () => {
+    await withLedgerStore(async ({ database, store }) => {
+      const { ingestRunId } = store.startIngestRun({ ...WINDOW, pageSize: 1, now: STARTED_AT });
+      const fail = () => store.recordIngestError({
+        ingestRunId,
+        errorKind: "transport",
+        errorCode: "timeout",
+        retryable: true,
+        preserveRun: true,
+        retrySchedule: { intervalMilliseconds: 5_000 },
+        now: STARTED_AT + 1_000,
+      });
+      fail();
+      const before = store.getCursor();
+      database.write(db => db.exec(`
+        CREATE TEMP TRIGGER skip_cooldown BEFORE UPDATE ON main.ledger_ingest_schedule_state
+        BEGIN SELECT RAISE(IGNORE); END;
+      `));
+      assert.throws(fail, /ledger ingest schedule state was not persisted/);
+      assert.deepEqual(store.getCursor(), before);
+      assert.equal(database.read(db => db.prepare("SELECT 1 FROM ingest_errors").all().length), 1);
+      database.write(db => db.exec("DROP TRIGGER temp.skip_cooldown"));
+      assert.equal(fail().status, "RUNNING");
+      assert.equal(store.getIngestScheduleState()?.consecutiveFailures, 2);
     });
   });
 
@@ -1259,6 +1365,52 @@ describe("LedgerStore segment ingestion", () => {
     });
   });
 
+  it("accepts four-field legacy page variants but rejects duplicate evidence keys", async () => {
+    await withLedgerStore(async ({ database, store }) => {
+      for (const [index, body] of ['{"v":1}', '{"v":2}', '{"v":2}'].entries()) {
+        const now = STARTED_AT + index * 2_000;
+        const run = store.startIngestRun({ ...WINDOW, pageSize: 1, now });
+        recordOnlyLeaf(store, run.ingestRunId, page(1, 0, false, []), body, now + 1_000);
+      }
+      const [variant] = store.conflictPage("primary", "ALL", null, 1).conflicts;
+      assert.ok(variant);
+      const fingerprint = conflictFingerprint([
+        "RAW_PAGE_VARIANT", variant.details.request_fingerprint,
+        variant.existingSemanticFingerprint, variant.incomingSemanticFingerprint,
+      ]);
+      // Older databases retained only the processed observation and had no sequence in the evidence.
+      database.write((connection) => {
+        const triggers = connection.prepare(`SELECT name, sql FROM sqlite_schema WHERE name IN (
+          'ingest_run_page_observations_no_delete', 'ingest_run_page_observations_no_update',
+          'ledger_conflicts_evidence_immutable'
+        )`).all();
+        for (const trigger of triggers) connection.exec(`DROP TRIGGER ${trigger.name}`);
+        connection.exec(`DELETE FROM ingest_run_page_observations WHERE disposition = 'REJECTED_VARIANT';
+          UPDATE ingest_run_page_observations SET transition_enforced = 0, observation_attempt = 1`);
+        connection.prepare(`UPDATE ledger_conflicts
+          SET details_json = json_remove(details_json, '$.previous_observation_sequence'),
+              conflict_fingerprint = ?`).run(fingerprint);
+        for (const trigger of triggers) connection.exec(String(trigger.sql));
+      });
+      assert.equal(database.integrityCheck().ok, true);
+      database.write((connection) => {
+        const trigger = connection.prepare(
+          "SELECT sql FROM sqlite_schema WHERE name = 'ledger_conflicts_evidence_immutable'",
+        ).get();
+        assert.ok(trigger);
+        connection.exec("DROP TRIGGER ledger_conflicts_evidence_immutable");
+        connection.exec(`UPDATE ledger_conflicts SET details_json =
+          '{"request_fingerprint":' || json_quote(json_extract(details_json, '$.request_fingerprint'))
+          || ',' || substr(details_json, 2)`);
+        connection.exec(String(trigger.sql));
+      });
+      const integrity = database.integrityCheck();
+      assert.equal(integrity.schema, "ok");
+      assert.equal(integrity.domainViolations, 1);
+      assert.equal(integrity.ok, false);
+    });
+  });
+
   it("detects a self-consistent variant conflict detached from its observation", async () => {
     await withLedgerStore(async ({ database, store }) => {
       const baselineRun = store.startIngestRun({ ...WINDOW, pageSize: 1, now: STARTED_AT });
@@ -1894,6 +2046,23 @@ describe("LedgerStore segment ingestion", () => {
         (error: unknown) =>
           error instanceof LedgerConflictError && error.code === "ledger_conflict_action_not_allowed",
       );
+    });
+  });
+
+  it("preserves input order and declared precision when a leaf repeats one external ID", async () => {
+    await withLedgerStore(async ({ store }) => {
+      const run = store.startIngestRun({ ...WINDOW, pageSize: 3, now: STARTED_AT });
+      const rows = [".1", ".100", ".1"].map(fraction =>
+        detail("same-leaf", "10.00", "CREDIT", "2026-08-14 00:01:00" + fraction),
+      );
+      const result = store.recordPage({
+        ingestRunId: run.ingestRunId,
+        page: page(1, rows.length, false, rows, 3),
+        evidence: evidence(JSON.stringify(rows.map(row => row.raw))),
+        now: STARTED_AT + 1_000,
+      });
+      assert.deepEqual(result.normalized.map(row => row.kind), ["created", "conflict", "duplicate"]);
+      assert.equal(store.getLedgerEntry("primary", "same-leaf")?.occurredAtPrecisionMilliseconds, 100);
     });
   });
 

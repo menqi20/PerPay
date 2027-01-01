@@ -1,18 +1,14 @@
 "use client"
 
-import * as React from "react"
 import { Dialog as SheetPrimitive } from "@base-ui/react/dialog"
 import { cn } from "cn"
+import { primitiveSlot, styledSlot } from "./styled-slot"
 
 import { Button } from "@/components/ui/button"
 import { XIcon } from "lucide-react"
 
 function Sheet({ ...props }: SheetPrimitive.Root.Props) {
   return <SheetPrimitive.Root data-slot="sheet" {...props} />
-}
-
-function SheetTrigger({ ...props }: SheetPrimitive.Trigger.Props) {
-  return <SheetPrimitive.Trigger data-slot="sheet-trigger" {...props} />
 }
 
 function SheetClose({ ...props }: SheetPrimitive.Close.Props) {
@@ -23,18 +19,11 @@ function SheetPortal({ ...props }: SheetPrimitive.Portal.Props) {
   return <SheetPrimitive.Portal data-slot="sheet-portal" {...props} />
 }
 
-function SheetOverlay({ className, ...props }: SheetPrimitive.Backdrop.Props) {
-  return (
-    <SheetPrimitive.Backdrop
-      data-slot="sheet-overlay"
-      className={cn(
-        "fixed inset-0 isolate z-50 overflow-hidden overscroll-contain bg-(--overlay-scrim) transition-opacity duration-(--motion-base) ease-(--motion-ease-enter) data-ending-style:opacity-0 data-starting-style:opacity-0 data-ending-style:duration-(--motion-fast) data-ending-style:ease-(--motion-ease-exit) supports-backdrop-filter:backdrop-blur-[2px]",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const SheetOverlay = primitiveSlot<SheetPrimitive.Backdrop.Props>(
+  () => SheetPrimitive.Backdrop,
+  "sheet-overlay",
+  "fixed inset-0 isolate z-50 overflow-hidden overscroll-contain bg-(--overlay-scrim) transition-opacity duration-(--motion-base) ease-(--motion-ease-enter) data-ending-style:opacity-0 data-starting-style:opacity-0 data-ending-style:duration-(--motion-fast) data-ending-style:ease-(--motion-ease-exit) supports-backdrop-filter:backdrop-blur-[2px]"
+)
 
 function SheetContent({
   className,
@@ -79,59 +68,29 @@ function SheetContent({
   )
 }
 
-function SheetHeader({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="sheet-header"
-      className={cn("flex flex-col gap-0.5 p-4", className)}
-      {...props}
-    />
-  )
-}
+const SheetHeader = styledSlot(
+  "div",
+  "sheet-header",
+  "flex flex-col gap-0.5 p-4"
+)
 
-function SheetFooter({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="sheet-footer"
-      className={cn("mt-auto flex flex-col gap-2 p-4", className)}
-      {...props}
-    />
-  )
-}
+const SheetTitle = primitiveSlot<SheetPrimitive.Title.Props>(
+  () => SheetPrimitive.Title,
+  "sheet-title",
+  "text-base font-medium text-foreground"
+)
 
-function SheetTitle({ className, ...props }: SheetPrimitive.Title.Props) {
-  return (
-    <SheetPrimitive.Title
-      data-slot="sheet-title"
-      className={cn(
-        "text-base font-medium text-foreground",
-        className
-      )}
-      {...props}
-    />
-  )
-}
-
-function SheetDescription({
-  className,
-  ...props
-}: SheetPrimitive.Description.Props) {
-  return (
-    <SheetPrimitive.Description
-      data-slot="sheet-description"
-      className={cn("text-sm text-muted-foreground", className)}
-      {...props}
-    />
-  )
-}
+const SheetDescription = primitiveSlot<SheetPrimitive.Description.Props>(
+  () => SheetPrimitive.Description,
+  "sheet-description",
+  "text-sm text-muted-foreground"
+)
 
 export {
   Sheet,
-  SheetTrigger,
   SheetClose,
   SheetContent,
   SheetHeader,
-  SheetFooter,
   SheetTitle,
   SheetDescription,
 }

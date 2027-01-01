@@ -1,9 +1,11 @@
 import { useState } from "react";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { api, queryClient } from "../src/api/client";
+import { api, queryClient, type SitePolicy } from "../src/api/client";
+import * as assets from "../src/lib/checkout-asset-upload";
+import * as logo from "../src/lib/logo-png";
 import { DirtyBar } from "../src/components/dirty-bar";
 import { CheckoutStudio } from "../src/features/checkout-studio/checkout-studio";
 import { normalizeSiteDisplay } from "../src/features/checkout-studio/normalize-display";
@@ -17,17 +19,22 @@ import {
 } from "../../src/shared/checkout-display";
 
 vi.mock("../src/context/workspace", () => ({
+  sitesKey: ["sites"],
   useWorkspace: () => ({
     sites: [],
   }),
 }));
 
 function StudioHarness({
+  siteId,
   initial,
+  orderPolicy,
   onSave,
 }: {
+  siteId?: string;
   initial?: Partial<SiteCheckoutDisplay>;
-  onSave?: () => void;
+  orderPolicy?: SitePolicy["orders"];
+  onSave?: (display: SiteCheckoutDisplay) => void;
 }) {
   const [display, setDisplay] = useState<SiteCheckoutDisplay>(() =>
     normalizeSiteDisplay({
@@ -40,10 +47,12 @@ function StudioHarness({
   return (
     <QueryClientProvider client={queryClient}>
       <CheckoutStudio
+        siteId={siteId}
         value={display}
+        orderPolicy={orderPolicy}
         onChange={setDisplay}
         dirty={true}
-        onSave={onSave}
+        onSave={onSave && (() => onSave(display))}
       />
     </QueryClientProvider>
   );
@@ -63,6 +72,156 @@ describe("CheckoutStudio 1:1 workbench", () => {
     vi.restoreAllMocks();
   });
 
+  it("offers a retry when the bound theme lookup fails before opening the library", async () => {
+    const list = vi.mocked(api.listCheckoutThemes);
+    list.mockRejectedValue(new Error("temporary read failure"));
+    render(<StudioHarness initial={{ checkout_theme_id: "bound-theme" }} />);
+    await waitFor(() => expect(list).toHaveBeenCalledOnce());
+    await userEvent.click(screen.getByRole("button", { name: "主题库" }));
+    expect(await screen.findByText("加载收银台主题库失败，请重试。")).toBeVisible();
+    expect(screen.queryByText("暂无主题")).not.toBeInTheDocument();
+
+    list.mockResolvedValue({
+      data: { data: [] },
+      response: Response.json({ data: [] }),
+    } as never);
+    await userEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByText("暂无主题")).toBeVisible();
+  });
+
+  function mockTheme() {
+    const theme = {
+      theme_id: "sample", name: "测试主题", revision: 1, bound_site_count: 1,
+      theme_config: {}, assets: {},
+    };
+    vi.mocked(api.listCheckoutThemes).mockResolvedValue({
+      data: { data: [theme] },
+      response: Response.json({ data: [theme] }),
+    } as never);
+    return theme;
+  }
+
+  it("binds a newly saved theme without reverting edits made after closing its dialog", async () => {
+    const user = userEvent.setup();
+    const data = mockTheme();
+    const pending = Promise.withResolvers<never>();
+    const create = vi.spyOn(api, "createCheckoutTheme").mockReturnValue(pending.promise);
+    render(<StudioHarness />);
+    await user.click(screen.getByRole("button", { name: "主题库" }));
+    await user.click(await screen.findByRole("button", { name: "保存为新主题" }));
+    fireEvent.change(screen.getByLabelText("主题名称"), { target: { value: data.name } });
+    await user.click(screen.getByRole("button", { name: "确认保存" }));
+    expect(create).toHaveBeenCalledOnce();
+    await user.click(screen.getByRole("button", { name: "关闭" }));
+    await waitFor(() => expect(screen.queryByText("收银台主题库")).not.toBeInTheDocument());
+
+    await user.click(screen.getByRole("tab", { name: "内容" }));
+    const name = screen.getByLabelText("收银台品牌名");
+    fireEvent.change(name, { target: { value: "改名后" } });
+    await act(async () => pending.resolve({ data: { data }, response: Response.json({ data }) } as never));
+    expect(name).toHaveValue("改名后");
+    await user.click(screen.getByRole("button", { name: "主题库" }));
+    expect(await screen.findByText("已选用")).toBeVisible();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByText("收银台主题库")).not.toBeInTheDocument());
+    expect(name).toHaveValue("改名后");
+    await user.click(screen.getByRole("button", { name: "撤销更改" }));
+    expect(name).toHaveValue("改名后");
+    await user.click(screen.getByRole("button", { name: "撤销更改" }));
+    expect(name).toHaveValue("星辰商店");
+  });
+
+  it("keeps the current confirmation when a dismissed update finishes", async () => {
+    const theme = mockTheme();
+    const pending = Promise.withResolvers<never>();
+    const update = vi.spyOn(api, "updateCheckoutTheme").mockReturnValue(pending.promise);
+    render(<StudioHarness />);
+    await userEvent.click(screen.getByRole("button", { name: "主题库" }));
+    await userEvent.click(await screen.findByRole("button", { name: "用当前草稿更新" }));
+    await userEvent.click(await screen.findByRole("button", { name: "确认更新" }));
+    expect(update).toHaveBeenCalledOnce();
+    const dialog = screen.getByRole("dialog", { name: "更新主题「测试主题」" });
+    await userEvent.click(within(dialog).getByRole("button", { name: "关闭对话框" }));
+    await waitFor(() => expect(dialog).not.toBeInTheDocument());
+    await userEvent.click(await screen.findByRole("button", { name: "删除主题 测试主题" }));
+    const next = await screen.findByRole("button", { name: "确认删除" });
+    expect(next).toBeDisabled();
+
+    const data = { theme };
+    await act(async () => pending.resolve({ data: { data }, response: Response.json({ data }) } as never));
+    await waitFor(() => expect(next).toBeEnabled());
+    expect(screen.getByRole("alertdialog")).toHaveAttribute("data-open");
+  });
+
+  it("keeps the library and pending sync open when the disabled submit button loses focus", async () => {
+    const user = userEvent.setup();
+    const theme = mockTheme();
+    const data = {
+      revision: 1,
+      preview_token: "sample-preview",
+      sites: [{ client_id: "a", name: "网站", changed_fields: ["checkout_desktop_layout"] }],
+    };
+    vi.spyOn(api, "previewCheckoutThemeSync").mockResolvedValue({
+      data: { data }, response: Response.json({ data }),
+    } as never);
+    const pending = Promise.withResolvers<never>();
+    const sync = vi.spyOn(api, "syncCheckoutTheme").mockReturnValue(pending.promise);
+    render(<StudioHarness />);
+    await user.click(screen.getByRole("button", { name: "主题库" }));
+    await user.click(await screen.findByRole("button", { name: "同步绑定站" }));
+    const submit = await screen.findByRole("button", { name: "确认同步到 1 个网站" });
+    const refresh = Promise.withResolvers<never>();
+    vi.mocked(api.listCheckoutThemes).mockReturnValueOnce(refresh.promise);
+    await user.click(submit);
+    expect(submit).toBeDisabled();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(screen.getByRole("dialog", { name: "同步主题「测试主题」" })).toBeVisible();
+    expect(sync).toHaveBeenCalledOnce();
+
+    const result = { data: { synced_site_count: 1 } };
+    await act(async () => pending.resolve({ data: result, response: Response.json(result) } as never));
+    await waitFor(() => expect(submit).not.toBeInTheDocument());
+    expect(screen.getByRole("dialog", { name: "收银台主题库" })).toBeVisible();
+    const trigger = screen.getByRole("button", { name: "同步绑定站" });
+    await waitFor(() => expect(trigger).toHaveFocus());
+    await user.keyboard("{Enter} ");
+    fireEvent.click(trigger);
+    expect(api.previewCheckoutThemeSync).toHaveBeenCalledOnce();
+
+    const list = { data: [theme] };
+    await act(async () => refresh.resolve({ data: list, response: Response.json(list) } as never));
+    await waitFor(() => expect(trigger).not.toHaveAttribute("aria-disabled", "true"));
+    expect(trigger).toHaveFocus();
+  });
+
+  it("does not reopen a synchronization prompt after closing the theme library", async () => {
+    mockTheme();
+    const pending = Promise.withResolvers<never>();
+    const preview = vi.spyOn(api, "previewCheckoutThemeSync").mockReturnValue(pending.promise);
+    render(<StudioHarness />);
+    await userEvent.click(screen.getByRole("button", { name: "主题库" }));
+    await userEvent.click(await screen.findByRole("button", { name: "同步绑定站" }));
+    expect(preview).toHaveBeenCalledOnce();
+    await userEvent.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByText("收银台主题库")).not.toBeInTheDocument());
+
+    const data = { revision: 1, sites: [], preview_token: "test-preview" };
+    await act(async () => pending.resolve({ data: { data }, response: Response.json({ data }) } as never));
+    expect(screen.queryByText("同步主题「测试主题」")).not.toBeInTheDocument();
+  });
+
+  it("previews the first available price under the site's current adjustment policy", () => {
+    const orderPolicy = { order_ttl_seconds: 300, amount_offset_maximum_cents: 3,
+      amount_reuse_cooldown_seconds: 600, pending_order_limit: null, amount_offset_mode: "DECREASE" as const };
+    const { container, rerender } = render(<StudioHarness orderPolicy={orderPolicy} />);
+    const guidance = () => container.querySelector("[data-preview-viewport] [data-checkout-payment-instructions]");
+    expect(guidance()).toHaveTextContent("¥98.99");
+    rerender(<StudioHarness orderPolicy={{ ...orderPolicy, amount_offset_mode: "BIDIRECTIONAL" }} />);
+    expect(guidance()).toHaveTextContent("¥99.01");
+    rerender(<StudioHarness orderPolicy={{ ...orderPolicy, allow_zero_amount_offset: true }} />);
+    expect(guidance()).toHaveTextContent("¥99.00");
+  });
+
   it("preserves hidden legacy copy through other edits without hiding the required payment guidance", async () => {
     const user = userEvent.setup();
     const { container } = render(<StudioHarness initial={{
@@ -80,7 +239,7 @@ describe("CheckoutStudio 1:1 workbench", () => {
     expect(preview.querySelector("[data-checkout-amount-hint]")).toBeNull();
     expect(preview.querySelector("[data-countdown]")).not.toBeNull();
     expect(preview).not.toHaveTextContent("旧版");
-    expect(screen.getByLabelText("尾数微调说明")).toHaveValue("旧版尾数说明");
+    expect(screen.getByLabelText("调价说明")).toHaveValue("旧版尾数说明");
     expect(screen.getByLabelText("扫码指引")).toHaveValue("旧版付款指引");
     expect(screen.getByLabelText("扫码指引")).toBeDisabled();
     fireEvent.click(preview.querySelector('[data-studio-target="instructions"]')!);
@@ -88,8 +247,66 @@ describe("CheckoutStudio 1:1 workbench", () => {
     await user.click(screen.getByRole("switch", { name: "显示自定义扫码指引" }));
     expect(preview).toHaveTextContent("旧版付款指引");
     expect(preview).not.toHaveTextContent("旧版尾数说明");
-    await user.click(screen.getByRole("switch", { name: "显示自定义尾数说明" }));
+    await user.click(screen.getByRole("switch", { name: "显示自定义调价说明" }));
     expect(preview).toHaveTextContent("旧版尾数说明");
+  });
+
+  it("keeps content lists independent and clears optional guide fields to null", async () => {
+    const onSave = vi.fn();
+    const initial = {
+      checkout_trust_badges: ["即时到账", "售后保障"],
+      checkout_highlights: ["保留凭证"],
+      checkout_confirmed_guide: { title: "确认收款", body: "说明", cta_label: "返回", cta_url: "https://example.com" },
+    };
+    render(<StudioHarness initial={initial} onSave={onSave} />);
+    await userEvent.click(screen.getByRole("tab", { name: "内容" }));
+    fireEvent.click(screen.getByLabelText("删除信任标签 1"));
+    fireEvent.change(screen.getByLabelText("权益条目 1"), { target: { value: "查询订单" } });
+    for (const label of ["补充说明", "按钮文字", "跳转链接"]) {
+      fireEvent.change(screen.getByLabelText(`付款成功引导${label}`), { target: { value: "" } });
+    }
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      checkout_trust_badges: ["售后保障"],
+      checkout_highlights: ["查询订单"],
+      checkout_confirmed_guide: { title: "确认收款", body: null, cta_label: null, cta_url: null },
+    }));
+  });
+
+  it("resets preview choices only on relevant site, locale or appearance changes", () => {
+    const onChange = vi.fn();
+    const editor = (siteId: string, locale: SiteCheckoutDisplay["checkout_locale"]) => (
+      <QueryClientProvider client={queryClient}>
+        <CheckoutStudio
+          siteId={siteId}
+          value={normalizeSiteDisplay({
+            checkout_name: siteId,
+            checkout_help_url: null,
+            checkout_show_product_name: true,
+            checkout_theme_mode: "light",
+            checkout_locale: locale,
+          })}
+          onChange={onChange}
+        />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(editor("a", "en"));
+    const button = (name: string) => screen.getByRole("button", { name });
+    const selected = (name: string) => expect(button(name)).toHaveAttribute("aria-pressed", "true");
+
+    fireEvent.click(button("繁"));
+    fireEvent.click(button("深色预览"));
+    rerender(editor("a", "en"));
+    selected("繁");
+    selected("深色预览");
+    rerender(editor("b", "en"));
+    selected("繁");
+    selected("浅色预览");
+    rerender(editor("b", "auto"));
+    selected("繁");
+    rerender(editor("b", "en"));
+    selected("EN");
+    expect(onChange).not.toHaveBeenCalled();
   });
 
   it("applies curated presets with distinct valid layouts, restores the preview theme and preserves custom CSS", async () => {
@@ -103,6 +320,9 @@ describe("CheckoutStudio 1:1 workbench", () => {
       expect(CHECKOUT_DESKTOP_LAYOUTS).toContain(layout);
     }
     expect(screen.getByRole("button", { name: /极简分屏/ })).toHaveAttribute("aria-pressed", "true");
+    await user.click(screen.getByRole("button", { name: "深色预览" }));
+    await user.click(screen.getByRole("button", { name: /极简分屏/ }));
+    expect(container.querySelector("[data-preview-theme]")).toHaveAttribute("data-preview-theme", "light");
     await user.click(screen.getByRole("button", { name: "深色预览" }));
     await user.click(screen.getByRole("button", { name: /纸质小票/ }));
     expect(container.querySelector("[data-preview-theme]")).toHaveAttribute("data-preview-theme", "light");
@@ -181,7 +401,7 @@ describe("CheckoutStudio 1:1 workbench", () => {
     await user.paste("请严格转账 {amount}");
     expect(frame).toHaveTextContent("请严格转账 ¥99.01");
 
-    const adjustmentHint = screen.getByLabelText("尾数微调说明");
+    const adjustmentHint = screen.getByLabelText("调价说明");
     await user.click(adjustmentHint);
     await user.paste("自动加价 +{offset}");
     expect(frame).toHaveTextContent("自动加价 +¥0.01");
@@ -207,6 +427,138 @@ describe("CheckoutStudio 1:1 workbench", () => {
     expect(screen.getByRole("button", { name: "移动快捷栏" })).toBeVisible();
     await user.click(screen.getByRole("button", { name: "已付款" }));
     expect(container.querySelector("[data-studio-canvas-dock]")).toBeNull();
+  });
+
+  it("accepts one asset at a time and cannot publish a preview that failed to open", async () => {
+    const user = userEvent.setup();
+    const versions = { own: { banner_version: null, background_version: null, support_qr_version: null } };
+    vi.spyOn(api, "getAdminCheckoutAssetVersions").mockResolvedValue({
+      data: { data: versions }, response: Response.json({ data: versions }),
+    } as never);
+    const pending = Promise.withResolvers<assets.ProcessedCheckoutAsset>();
+    const process = vi.spyOn(assets, "processCheckoutAssetFile").mockReturnValue(pending.promise);
+    const publish = vi.spyOn(assets, "uploadCheckoutAsset").mockResolvedValue({} as never);
+    const preview = vi.fn(() => { throw new Error("预览失败"); });
+    class PreviewURL extends URL {
+      static createObjectURL = preview;
+    }
+    vi.stubGlobal("URL", PreviewURL);
+    try {
+      render(<StudioHarness siteId="a" />);
+      await user.click(screen.getByRole("tab", { name: "素材" }));
+      const input = screen.getByLabelText("上传顶部横幅图");
+      await waitFor(() => expect(input).toBeEnabled());
+      const select = () => fireEvent.change(input, { target: { files: [new File(["test"], "image.png")] } });
+      select();
+      select();
+      expect(process).toHaveBeenCalledOnce();
+      await act(async () => pending.resolve({
+        bytes: new Uint8Array([1]), width: 400, height: 100, mimeType: "image/png",
+      }));
+      expect(preview).toHaveBeenCalledOnce();
+      expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+      expect(input).toBeEnabled();
+      expect(publish).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("refreshes the catalog after a submitted asset write outlives its editor", async () => {
+    const user = userEvent.setup();
+    const versions = { own: { banner_version: "123456789abc", background_version: null, support_qr_version: null } };
+    vi.spyOn(api, "getAdminCheckoutAssetVersions").mockResolvedValue({
+      data: { data: versions }, response: Response.json({ data: versions }),
+    } as never);
+    const done = Promise.withResolvers<void>();
+    const remove = vi.spyOn(assets, "deleteCheckoutAsset").mockReturnValue(done.promise);
+    const refresh = vi.spyOn(queryClient, "invalidateQueries");
+    const { unmount } = render(<StudioHarness siteId="sample" />);
+    await user.click(screen.getByRole("tab", { name: "素材" }));
+    await user.click(await screen.findByRole("button", { name: "删除顶部横幅图" }));
+    await user.click(screen.getByRole("button", { name: "立即移除" }));
+    expect(remove).toHaveBeenCalledExactlyOnceWith("site", "sample", "banner", versions.own.banner_version);
+    unmount();
+    expect(refresh).not.toHaveBeenCalledWith({ queryKey: ["checkout-assets"] });
+    await act(async () => done.resolve());
+    expect(refresh).toHaveBeenCalledWith({ queryKey: ["checkout-assets"] });
+  });
+
+  it("closes a bitmap decoded after leaving the asset panel without starting a new encoding", async () => {
+    const controller = new AbortController();
+    const close = vi.fn();
+    vi.stubGlobal("createImageBitmap", async () => {
+      controller.abort();
+      return { width: 1200, height: 800, close };
+    });
+    try {
+      const file = new File(["test"], "photo.jpg", { type: "image/jpeg" });
+      await expect(assets.processCheckoutAssetFile(file, "banner", controller.signal)).rejects.toMatchObject({
+        name: "AbortError",
+      });
+      expect(close).toHaveBeenCalledOnce();
+    } finally { vi.unstubAllGlobals(); }
+  });
+
+  it("merges a late logo into the current edit and abandons conversions on site change", async () => {
+    const user = userEvent.setup();
+    const pending = Promise.withResolvers<string>();
+    const abandoned = Promise.withResolvers<string>();
+    const convert = vi.spyOn(logo, "processCheckoutLogoFile")
+      .mockReturnValueOnce(pending.promise)
+      .mockReturnValueOnce(abandoned.promise);
+    const { rerender } = render(<StudioHarness siteId="a" />);
+    const select = async () => {
+      await user.click(screen.getByRole("tab", { name: "素材" }));
+      fireEvent.change(screen.getByLabelText("上传商户 Logo 图片文件"), {
+        target: { files: [new File(["test"], "logo.png")] },
+      });
+    };
+    await select();
+    await user.click(screen.getByRole("tab", { name: "内容" }));
+    const input = screen.getByLabelText("收银台品牌名");
+    fireEvent.change(input, { target: { value: "新名称" } });
+    expect(convert.mock.calls[0]?.[1]?.aborted).toBe(false);
+    await act(async () => pending.resolve("iVBORw0KGgoAAAANSUhEUg=="));
+    expect(input).toHaveValue("新名称");
+    await user.click(screen.getByRole("button", { name: "撤销更改" }));
+    expect(input).toHaveValue("新名称");
+    expect(screen.getByRole("button", { name: "重做更改" })).toBeEnabled();
+
+    await select();
+    rerender(<StudioHarness siteId="b" />);
+    expect(screen.getByLabelText("上传商户 Logo 图片文件")).toBeEnabled();
+    expect(convert.mock.calls[1]?.[1]?.aborted).toBe(true);
+    await act(async () => abandoned.resolve("iVBORw0KGgoAAAANSUhEUg=="));
+    expect(screen.getByText("默认图标")).toBeVisible();
+    expect(screen.getByRole("button", { name: "撤销更改" })).toBeDisabled();
+  });
+
+  it("honors repeated undo and redo commands received before the next render", async () => {
+    const user = userEvent.setup();
+    render(<StudioHarness />);
+    await user.click(screen.getByRole("tab", { name: "内容" }));
+    const name = screen.getByLabelText("收银台品牌名");
+    const subtitle = screen.getByLabelText("品牌副标题（可选）");
+    fireEvent.change(name, { target: { value: "新名称" } });
+    fireEvent.change(subtitle, { target: { value: "新文案" } });
+
+    function twice(key: string) {
+      act(() => {
+        for (let i = 0; i < 2; i++) {
+          fireEvent.keyDown(window, { key, ctrlKey: true });
+        }
+      });
+    }
+
+    twice("z");
+    expect(name).toHaveValue("星辰商店");
+    expect(subtitle).toHaveValue("");
+    expect(screen.getByRole("button", { name: "撤销更改" })).toBeDisabled();
+    twice("y");
+    expect(name).toHaveValue("新名称");
+    expect(subtitle).toHaveValue("新文案");
+    expect(screen.getByRole("button", { name: "重做更改" })).toBeDisabled();
   });
 
   it("isolates undo history across site switches, blocks Ctrl+S on invalid CSS, clears stale drafts on discard/blur, and coalesces rapid edits", async () => {
@@ -293,6 +645,11 @@ describe("CheckoutStudio 1:1 workbench", () => {
     fireEvent.change(hexInput, { target: { value: "#zzzzzz" } });
     expect(hexInput).toHaveAttribute("aria-invalid", "true");
     expect(container.querySelector('[data-rail-error-dot="style"]')).not.toBeNull();
+    const qrColor = screen.getByLabelText("自定义二维码前景色十六进制色值");
+    fireEvent.change(qrColor, { target: { value: "#123ABC" } });
+    expect(screen.getByLabelText("自定义二维码前景色")).toHaveValue("#123abc");
+    expect(hexInput).toHaveValue("#zzzzzz");
+    expect(hexInput).toHaveAttribute("aria-invalid", "true");
     fireEvent.blur(hexInput);
     expect(hexInput).toHaveValue("");
     expect(hexInput).not.toHaveAttribute("aria-invalid");
@@ -329,6 +686,64 @@ describe("CheckoutStudio 1:1 workbench", () => {
     expect(screen.getByRole("tab", { name: "内容" })).toHaveAttribute("aria-selected", "true");
   });
 
+  it("uses the release position for both a quick drop and a last-moment cancellation", () => {
+    const onReorder = vi.fn();
+    render(
+      <StudioBlockComposer
+        title="区块排序"
+        items={["A", "B", "C"].map((id) => ({ id, label: id }))}
+        onReorder={onReorder}
+      />,
+    );
+    const list = screen.getByRole("list", { name: "区块排序" });
+    vi.spyOn(list, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 200, 120));
+    screen.getAllByRole("listitem").forEach((row, index) => {
+      vi.spyOn(row, "getBoundingClientRect").mockReturnValue(new DOMRect(0, index * 40, 200, 40));
+    });
+    const handle = screen.getByRole("button", { name: /调整「A」顺序/ });
+    const point = { pointerId: 7, button: 0, clientX: 10, clientY: 10 };
+    fireEvent.pointerDown(handle, point);
+    fireEvent.pointerMove(handle, { ...point, clientY: 115 });
+    fireEvent.pointerUp(handle, { ...point, clientX: 300, clientY: 115 });
+    expect(onReorder).not.toHaveBeenCalled();
+    expect(screen.getByRole("status")).toHaveTextContent("已取消拖拽排序");
+
+    fireEvent.pointerDown(handle, point);
+    fireEvent.pointerUp(handle, { ...point, clientY: 115 });
+    expect(onReorder).toHaveBeenCalledExactlyOnceWith(["B", "C", "A"]);
+  });
+
+  it("commits keyboard focus before the next input and releases active capture on unmount", async () => {
+    function Editor() {
+      const [ids, setIds] = useState(["A", "B", "C"]);
+      return (
+        <>
+          <StudioBlockComposer
+            title="区块排序"
+            items={ids.map(id => ({ id, label: id }))}
+            onReorder={setIds}
+          />
+          <input aria-label="其他输入" />
+        </>
+      );
+    }
+    const { unmount } = render(<Editor />);
+    const handle = screen.getByRole("button", { name: /调整「A」顺序/ });
+    handle.focus();
+    fireEvent.keyDown(handle, { key: "ArrowDown" });
+    expect(handle).toHaveFocus();
+    const other = screen.getByRole("textbox", { name: "其他输入" });
+    other.focus();
+    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    expect(other).toHaveFocus();
+
+    const release = vi.fn();
+    Object.assign(handle, { setPointerCapture: vi.fn(), hasPointerCapture: () => true, releasePointerCapture: release });
+    fireEvent.pointerDown(handle, { pointerId: 7, button: 0 });
+    unmount();
+    expect(release).toHaveBeenCalledExactlyOnceWith(7);
+  });
+
   it("supports keyboard reordering in StudioBlockComposer without losing focus at boundaries", () => {
     const onReorder = vi.fn();
     render(
@@ -353,6 +768,31 @@ describe("CheckoutTemplateMenu safety, JSON import & 409 recovery", () => {
     queryClient.clear();
     vi.restoreAllMocks();
     document.documentElement.removeAttribute("style");
+  });
+
+  it("keeps pasted JSON when an earlier file finishes reading late", async () => {
+    const user = userEvent.setup();
+    const read = Promise.withResolvers<string>();
+    const file = Object.assign(new File(["first"], "first.json"), { text: () => read.promise });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CheckoutTemplateMenu
+          currentDisplay={normalizeSiteDisplay({
+            checkout_name: "测试网站",
+            checkout_help_url: null,
+            checkout_show_product_name: true,
+          })}
+          onApply={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+    await user.click(screen.getByRole("button", { name: "更多操作" }));
+    await user.click(await screen.findByRole("menuitem", { name: "导入主题 JSON…" }));
+    const input = await screen.findByLabelText("主题 JSON 内容");
+    fireEvent.change(screen.getByLabelText("选择 JSON 主题文件"), { target: { files: [file] } });
+    fireEvent.change(input, { target: { value: "pasted" } });
+    await act(async () => read.resolve("first"));
+    expect(input).toHaveValue("pasted");
   });
 
   it("preserves existing logo by default, supports JSON theme import, and recovers from 409 revision conflict", async () => {
@@ -381,7 +821,8 @@ describe("CheckoutTemplateMenu safety, JSON import & 409 recovery", () => {
     };
 
     let defaultsRevision = 3;
-    vi.spyOn(api, "getSiteDefaults").mockImplementation(async () => ({
+    const firstRead = Promise.withResolvers<never>();
+    const readDefaults = vi.spyOn(api, "getSiteDefaults").mockImplementation(async () => ({
       data: {
         data: {
           revision: defaultsRevision,
@@ -396,6 +837,7 @@ describe("CheckoutTemplateMenu safety, JSON import & 409 recovery", () => {
       }),
     }) as never);
 
+    readDefaults.mockReturnValueOnce(firstRead.promise);
     let updateCalls = 0;
     const updateSpy = vi.spyOn(api, "updateSiteDefaults").mockImplementation(async (args) => {
       updateCalls += 1;
@@ -438,6 +880,14 @@ describe("CheckoutTemplateMenu safety, JSON import & 409 recovery", () => {
     // 1. Applying logo-less defaults preserves the site's custom logo by default.
     await user.click(screen.getByRole("button", { name: "更多操作" }));
     await user.click(await screen.findByRole("menuitem", { name: "套用新站点默认模板" }));
+    const loading = await screen.findByRole("dialog");
+    await user.click(within(loading).getByRole("button", { name: "取消" }));
+    await waitFor(() => expect(loading).not.toBeInTheDocument());
+    await user.click(screen.getByRole("button", { name: "更多操作" }));
+    await user.click(await screen.findByRole("menuitem", { name: "套用新站点默认模板" }));
+    expect(readDefaults).toHaveBeenCalledOnce();
+    const initial = { data: { revision: defaultsRevision, policy: basePolicy } };
+    await act(async () => firstRead.resolve({ data: initial, response: Response.json(initial) } as never));
     const logoCheckbox = await screen.findByRole("checkbox", { name: /同时复制商户 Logo/ });
     expect(logoCheckbox).not.toBeChecked();
     await user.click(screen.getByRole("button", { name: "套用到草稿" }));

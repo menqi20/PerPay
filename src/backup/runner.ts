@@ -10,8 +10,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
-import { fileIdentity } from "./catalog.ts";
+import { join, resolve } from "node:path";
 import { readDatabaseMetadata, type SourceStatus } from "./metadata.ts";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
@@ -36,9 +35,7 @@ import {
   hasPublishedBackupFiles,
   inspectLocalBackup,
   listLocalBackupArtifacts,
-  LOCAL_BACKUP_NAME_PATTERN,
   listLocalBackups,
-  parseBackupFilenameTimestamp,
   pruneLocalBackups,
   preserveRestoreSafetyBackup,
   recoverInterruptedBackupFiles,
@@ -48,16 +45,15 @@ import {
   type LocalBackupArtifact,
   type LocalBackupRetentionResult,
 } from "./repository.ts";
-import { isFileSystemError, sha256FileStream, syncDirectory } from "../infrastructure/storage/fs.ts";
-import { inspectFileLock } from "../infrastructure/storage/file-lock.ts";
+import { isFileSystemError, syncDirectory } from "../infrastructure/storage/fs.ts";
+import { inspectFileLock, type FileLockInspection } from "../infrastructure/storage/file-lock.ts";
 import {
   artifactLogTarget,
   clearStalePublicationLock,
-  emitMaintenanceLog,
+  logMaintenanceResult,
   inspectPublicationLock,
   lockLogTarget,
   publicationLockPath,
-  verifyBackupRestoreReadiness,
   type MaintenanceLogTarget,
 } from "../database/maintenance.ts";
 import { DATABASE_MAINTENANCE_LOCK_STALE_MILLISECONDS } from "../database/maintenance-lock.ts";
@@ -68,6 +64,16 @@ import {
   hardenExistingPrivateFile,
   hardenProcessFileCreation,
 } from "../infrastructure/storage/permissions.ts";
+import {
+  assertExpectedSha256,
+  fileIdentity,
+  inspectBackupFile,
+  INSTANCE_ID_PATTERN,
+  LOCAL_BACKUP_NAME_PATTERN,
+  parseBackupFilenameTimestamp,
+  safeBackupPath,
+  SHA256_PATTERN,
+} from "./files.ts";
 
 const BACKUP_STATE_VERSION = 2;
 const RETRY_DELAY_MILLISECONDS = 5 * 60 * 1_000;
@@ -78,11 +84,10 @@ const QUARANTINE_UNREADABLE_ARGUMENT = "--quarantine-unreadable-current";
 const CLEAR_LOCK_CONFIRMATION_ARGUMENT = "--confirm-no-backup-process";
 const CLEAR_PUBLICATION_LOCK_CONFIRMATION_ARGUMENT = "--confirm-no-maintenance-process";
 const FORCE_UNREADABLE_LOCK_ARGUMENT = "--force-unreadable-lock";
-const INSTANCE_ID_PATTERN = /^[0-9a-f]{32}$/u;
-const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
 const nullableNonnegativeInt = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).nullable();
 const backupStateSchema = z.object({
   version: z.literal(BACKUP_STATE_VERSION),
+  // Current policy acknowledged by the backup process, independent of backup age.
   intervalMilliseconds: z.number().int().min(60 * 60 * 1_000).max(7 * 24 * 60 * 60 * 1_000).nullable(),
   keepCount: z.number().int().min(1).max(365).nullable(),
   lastAttemptAt: nullableNonnegativeInt,
@@ -110,13 +115,8 @@ const backupStateSchema = z.object({
   },
 );
 
-export type BackupFailureStage =
-  | "state"
-  | "database_backup"
-  | "verification"
-  | "retention"
-  | "restore"
-  | "unknown";
+type BackupState = Readonly<z.infer<typeof backupStateSchema>>;
+export type BackupFailureStage = NonNullable<BackupState["lastErrorStage"]>;
 
 export class BackupCycleError extends Error {
   readonly stage: BackupFailureStage;
@@ -126,24 +126,6 @@ export class BackupCycleError extends Error {
     this.name = "BackupCycleError";
     this.stage = stage;
   }
-}
-
-interface BackupState {
-  readonly version: typeof BACKUP_STATE_VERSION;
-  /** Current policy acknowledged by the backup process, independent of backup age. */
-  readonly intervalMilliseconds: number | null;
-  readonly keepCount: number | null;
-  readonly lastAttemptAt: number | null;
-  readonly lastSuccessAt: number | null;
-  readonly lastErrorAt: number | null;
-  readonly lastErrorStage: BackupFailureStage | null;
-  readonly backupName: string | null;
-  readonly backupRequired: boolean;
-  readonly backupSha256: string | null;
-  readonly backupSizeBytes: number | null;
-  readonly instanceId: string | null;
-  readonly schemaVersion: number | null;
-  readonly retainedCount: number | null;
 }
 
 const emptyBackupState: BackupState = Object.freeze({
@@ -163,45 +145,7 @@ const emptyBackupState: BackupState = Object.freeze({
   retainedCount: null,
 });
 
-export interface BackupOperations {
-  create(config: BackupConfig, options: CreateLocalBackupOptions): Promise<LocalBackup>;
-  inspect(backupDirectory: string, backupName: string, now: number): LocalBackup;
-  list(backupDirectory: string, now: number): readonly LocalBackup[];
-  listArtifacts(backupDirectory: string, now: number): readonly LocalBackupArtifact[];
-  deleteArtifact(
-    backupDirectory: string,
-    backupName: string,
-    expectedSha256: string,
-    protectedBackupName?: string,
-  ): LocalBackupArtifact;
-  prune(
-    backupDirectory: string,
-    keepCount: number,
-    now: number,
-    protectedBackupName?: string,
-    expectedInstanceId?: string,
-    expectedSha256?: string,
-    expectedSizeBytes?: number,
-  ): LocalBackupRetentionResult;
-  recover(backupDirectory: string): readonly string[];
-  restore(
-    config: BackupConfig,
-    backupName: string,
-    expectedSha256: string,
-    expectedInstanceId: string | undefined,
-    now: number,
-    quarantineUnreadableCurrent?: boolean,
-    options?: {
-      readonly preserveCurrentDatabase?: boolean | undefined;
-      readonly onBeforePublish?: (() => void) | undefined;
-    },
-  ): Readonly<{
-    backupName: string;
-    restoredSchemaVersion: number;
-    sha256: string;
-    quarantinedDatabaseName: string | null;
-  }>;
-}
+export type BackupOperations = typeof defaultBackupOperations;
 
 function createInitializedBackup(config: BackupConfig, options: CreateLocalBackupOptions) {
   const source = readDatabaseMetadata(join(config.dataDirectory, "perpay.sqlite3"));
@@ -209,7 +153,7 @@ function createInitializedBackup(config: BackupConfig, options: CreateLocalBacku
   return createLocalBackup(config, options);
 }
 
-const defaultBackupOperations: BackupOperations = Object.freeze({
+const defaultBackupOperations = Object.freeze({
   create: createInitializedBackup,
   inspect: inspectLocalBackup,
   list: listLocalBackups,
@@ -270,39 +214,28 @@ export async function runBackupCommand(
   try {
     const code = await executeBackupCommand(arguments_, environment, operations, value => { target = value; });
     if ((command === "health" || command === "probe") && code === 0) return code;
-    emitMaintenanceLog({
-      level: code === 0 ? "info" : "error",
-      action,
-      outcome: code === 0 ? "SUCCESS" : "FAILURE",
-      duration_ms: Math.max(0, Date.now() - startedAt),
-      subject_type: target?.subjectType ?? null,
-      subject_id: target?.subjectId ?? null,
-      details: {
-        ...target?.details,
-        command: action,
-        exit_code: code,
-        rebuild_state: arguments_.includes(REBUILD_STATE_ARGUMENT),
-        quarantine_unreadable: arguments_.includes(QUARANTINE_UNREADABLE_ARGUMENT),
-        force_unreadable_lock: arguments_.includes(FORCE_UNREADABLE_LOCK_ARGUMENT),
-      },
+    logMaintenanceResult(action, startedAt, code === 0, target, {
+      exit_code: code,
+      rebuild_state: arguments_.includes(REBUILD_STATE_ARGUMENT),
+      quarantine_unreadable: arguments_.includes(QUARANTINE_UNREADABLE_ARGUMENT),
+      force_unreadable_lock: arguments_.includes(FORCE_UNREADABLE_LOCK_ARGUMENT),
     });
     return code;
   } catch (error) {
-    emitMaintenanceLog({
-      level: "error",
-      action,
-      outcome: "FAILURE",
-      duration_ms: Math.max(0, Date.now() - startedAt),
-      subject_type: target?.subjectType ?? null,
-      subject_id: target?.subjectId ?? null,
-      details: {
-        ...target?.details,
-        command: action,
-        stage: error instanceof BackupCycleError ? error.stage : "unknown",
-      },
+    logMaintenanceResult(action, startedAt, false, target, {
+      stage: error instanceof BackupCycleError ? error.stage : "unknown",
     });
     throw error;
   }
+}
+
+function serializeLockInspection(inspection: FileLockInspection): Readonly<Record<string, unknown>> {
+  return Object.freeze({
+    status: inspection.status,
+    record: inspection.record,
+    age_milliseconds: inspection.ageMilliseconds,
+    cleanup_eligible: inspection.cleanupEligible,
+  });
 }
 
 async function executeBackupCommand(
@@ -318,28 +251,7 @@ async function executeBackupCommand(
   if (command === "inspect-publication-lock" && arguments_.length === 1) {
     const backupDirectory = resolveBackupDirectoryForLock(environment);
     const inspection = inspectPublicationLock(backupDirectory, Date.now());
-    process.stdout.write(`${JSON.stringify({
-      status: inspection.status,
-      record: inspection.record,
-      age_milliseconds: inspection.ageMilliseconds,
-      cleanup_eligible: inspection.cleanupEligible,
-    })}\n`);
-    return 0;
-  }
-  if (
-    command === "clear-stale-publication-lock" &&
-    arguments_.length === 3 &&
-    arguments_[1] === FORCE_UNREADABLE_LOCK_ARGUMENT &&
-    arguments_[2] === CLEAR_PUBLICATION_LOCK_CONFIRMATION_ARGUMENT
-  ) {
-    const result = clearStalePublicationLock({
-      backupDirectory: resolveBackupDirectoryForLock(environment),
-      confirmNoMaintenanceProcess: true,
-      forceUnreadableLock: true,
-      now: Date.now(),
-    });
-    setTarget(lockLogTarget("publication", result));
-    process.stdout.write(`${JSON.stringify(result)}\n`);
+    process.stdout.write(`${JSON.stringify(serializeLockInspection(inspection))}\n`);
     return 0;
   }
   if (
@@ -350,8 +262,10 @@ async function executeBackupCommand(
   ) {
     const result = clearStalePublicationLock({
       backupDirectory: resolveBackupDirectoryForLock(environment),
-      lockToken: arguments_[1],
       confirmNoMaintenanceProcess: true,
+      ...(arguments_[1] === FORCE_UNREADABLE_LOCK_ARGUMENT
+        ? { forceUnreadableLock: true }
+        : { lockToken: arguments_[1] }),
       now: Date.now(),
     });
     setTarget(lockLogTarget("publication", result));
@@ -364,7 +278,7 @@ async function executeBackupCommand(
       (arguments_.length === 4 && arguments_[3] === REBUILD_STATE_ARGUMENT))) {
     const name = arguments_[1]!;
     const digest = arguments_[2]!;
-    if (!SHA256_PATTERN.test(digest)) throw new TypeError("expected backup SHA-256 must be 64 lowercase hexadecimal characters");
+    assertExpectedSha256(digest);
     const source = readDatabaseMetadata(join(baseConfig.dataDirectory, "perpay.sqlite3"));
     if (source.status !== "ready") throw new Error(`backup source is not ready: ${source.status}`);
     const { preflightRestore } = await import("./health.ts");
@@ -385,15 +299,11 @@ async function executeBackupCommand(
         : baseConfig;
   if (arguments_.length === 1 && command === "run-once") {
     const result = await runTrackedCycle(config, operations);
+    const target = artifactLogTarget("backup", result.backup);
     setTarget({
-      subjectType: "backup",
-      subjectId: result.backup.name,
+      ...target,
       details: {
-        backup_name: result.backup.name,
-        backup_sha256: result.backup.sha256,
-        backup_size_bytes: result.backup.sizeBytes,
-        instance_id: result.backup.instanceId,
-        schema_version: result.backup.schemaVersion,
+        ...target.details,
         deleted_backups: result.deletedBackups,
         recovered_temporary_files: result.recoveredTemporaryFiles,
       },
@@ -407,62 +317,22 @@ async function executeBackupCommand(
     return health.ok ? 0 : 1;
   }
   if (arguments_.length === 1 && command === "health") {
-    const now = Date.now();
-    let health = inspectBackupHealth(config, now);
-    if (
-      health.backup_available &&
-      health.backup_name !== null &&
-      health.backup_sha256 !== null &&
-      health.backup_size_bytes !== null
-    ) {
-      const verifiedAt = await verifyBackupFileForCliHealth(
-        config.backupDirectory,
-        health.backup_name,
-        health.backup_sha256,
-        health.backup_size_bytes,
-        health.schema_version,
-        health.instance_id,
-        now,
-      );
-      health = verifiedAt !== null
-        ? Object.freeze({ ...health, content_verified_at: verifiedAt })
-        : Object.freeze({
-            ...health,
-            ok: false,
-            status: "unhealthy",
-            backup_available: false,
-            content_verified_at: null,
-          });
-    }
+    const { checkCliHealth } = await import("./health.ts");
+    const health = await checkCliHealth(config, Date.now());
     process.stdout.write(`${JSON.stringify(health)}\n`);
     return health.ok ? 0 : 1;
   }
   if (arguments_.length === 1 && command === "inspect-lock") {
     const inspection = inspectBackupLock(config, Date.now());
-    process.stdout.write(`${JSON.stringify({
-      status: inspection.status,
-      record: inspection.record,
-      age_milliseconds: inspection.ageMilliseconds,
-      cleanup_eligible: inspection.cleanupEligible,
-    })}\n`);
+    process.stdout.write(`${JSON.stringify(serializeLockInspection(inspection))}\n`);
     return 0;
   }
   if (arguments_.length === 1 && command === "list-backups") {
     const artifacts = await withBackupLock(config, "list-backups", undefined, () =>
       operations.listArtifacts(config.backupDirectory, Date.now()));
-    const verified = artifacts.filter(
-      (artifact): artifact is LocalBackupArtifact & {
-        readonly status: "verified";
-        readonly sha256: string;
-        readonly sizeBytes: number;
-        readonly schemaVersion: number;
-        readonly instanceId: string;
-      } =>
-        artifact.status === "verified" &&
-        artifact.sha256 !== null &&
-        artifact.sizeBytes !== null &&
-        artifact.schemaVersion !== null &&
-        artifact.instanceId !== null,
+    const verified = artifacts.filter((item): item is LocalBackupArtifact & LocalBackup =>
+      item.status === "verified" && item.sha256 !== null && item.sizeBytes !== null &&
+      item.schemaVersion !== null && item.instanceId !== null,
     );
     const invalid = artifacts.filter((artifact) => artifact.status !== "verified");
     process.stdout.write(`${JSON.stringify({
@@ -484,27 +354,14 @@ async function executeBackupCommand(
   if (
     arguments_.length === 3 &&
     command === "clear-lock" &&
-    arguments_[1] === FORCE_UNREADABLE_LOCK_ARGUMENT &&
-    arguments_[2] === CLEAR_LOCK_CONFIRMATION_ARGUMENT
-  ) {
-    const result = clearStaleBackupLock(config, {
-      confirmNoBackupProcess: true,
-      forceUnreadableLock: true,
-      now: Date.now(),
-    });
-    setTarget(lockLogTarget("backup", result));
-    process.stdout.write(`${JSON.stringify(result)}\n`);
-    return 0;
-  }
-  if (
-    arguments_.length === 3 &&
-    command === "clear-lock" &&
     arguments_[1] !== undefined &&
     arguments_[2] === CLEAR_LOCK_CONFIRMATION_ARGUMENT
   ) {
     const result = clearStaleBackupLock(config, {
-      expectedToken: arguments_[1],
       confirmNoBackupProcess: true,
+      ...(arguments_[1] === FORCE_UNREADABLE_LOCK_ARGUMENT
+        ? { forceUnreadableLock: true }
+        : { expectedToken: arguments_[1] }),
       now: Date.now(),
     });
     setTarget(lockLogTarget("backup", result));
@@ -527,76 +384,25 @@ async function executeBackupCommand(
     const result = await withBackupLock(restoreConfig, "restore", undefined, () => {
       const startedAt = Date.now();
       operations.recover(config.backupDirectory);
-      if (!SHA256_PATTERN.test(expectedSha256)) {
-        throw new TypeError(
-          "expected backup SHA-256 must be 64 lowercase hexadecimal characters",
-        );
-      }
+      assertExpectedSha256(expectedSha256);
       const previousState = readBackupStateForRestore(
         config.backupDirectory,
         restoreFlags.includes(REBUILD_STATE_ARGUMENT),
       );
-      const selected = operations.inspect(
-        config.backupDirectory,
-        backupName,
-        startedAt,
-      );
+      const selected = operations.inspect(config.backupDirectory, backupName, startedAt);
       if (selected.sha256 !== expectedSha256) {
         throw new Error("backup SHA-256 does not match the expected value");
       }
-      if (
-        previousState !== null &&
-        previousState.instanceId !== null &&
-        previousState.instanceId !== selected.instanceId
-      ) {
+      if (previousState?.instanceId && previousState.instanceId !== selected.instanceId) {
         throw new Error("backup belongs to another application instance");
       }
-      const selectedTarget = artifactLogTarget("backup", selected);
-      setTarget(selectedTarget);
-      let state = restoredBackupState(config, selected, startedAt);
-      let statePublished = false;
-      try {
-        const restored = operations.restore(
-          restoreConfig,
-          backupName,
-          expectedSha256,
-          selected.instanceId,
-          startedAt,
-          quarantineUnreadableCurrent,
-          {
-            // Protect the selected recovery point only after every source/target
-            // preflight check succeeds and immediately before quarantine/publish,
-            // so failed preflight attempts never poison persisted backup state.
-            onBeforePublish: () => {
-              writeBackupState(config.backupDirectory, state);
-              statePublished = true;
-            },
-          },
-        );
-        setTarget({ ...selectedTarget, details: { ...selectedTarget.details,
-          schema_version: restored.restoredSchemaVersion, quarantined_database_name: restored.quarantinedDatabaseName,
-          restore_completed: true } });
-        const succeededAt = Math.max(Date.now(), startedAt);
-        state = Object.freeze({
-          ...state,
-          lastSuccessAt: succeededAt,
-          lastErrorAt: null,
-          lastErrorStage: null,
-        });
-        writeBackupState(config.backupDirectory, state);
-        return restored;
-      } catch (error) {
-        if (statePublished) {
-          const failedAt = Math.max(Date.now(), startedAt);
-          state = Object.freeze({
-            ...state,
-            lastErrorAt: failedAt,
-            lastErrorStage: "restore",
-          });
-          writeBackupState(config.backupDirectory, state);
-        }
-        throw asBackupError("restore", error);
-      }
+      return publishRestore(restoreConfig, selected, startedAt, {
+        kind: "cli",
+        operations,
+        name: backupName,
+        quarantineUnreadable: quarantineUnreadableCurrent,
+        setTarget,
+      });
     });
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return 0;
@@ -623,6 +429,11 @@ async function schedule(config: BackupConfig, operations: BackupOperations): Pro
     dataDirectory: config.dataDirectory, backupDirectory: config.backupDirectory,
   });
   let probe: Promise<void> | null = null;
+  let generation = 0;
+  function invalidateProbe() {
+    generation++;
+    health.invalidate();
+  }
   const controller = new AbortController();
   const stop = () => controller.abort();
   process.once("SIGINT", stop);
@@ -647,6 +458,7 @@ async function schedule(config: BackupConfig, operations: BackupOperations): Pro
           state.keepCount !== activeConfig.keepCount
         ) {
           reconcileBeforeDelay = false;
+          invalidateProbe();
           try {
             await reconcileBackupRetention(activeConfig, operations, controller.signal);
             // Re-read the policy after retention before selecting a deadline.
@@ -664,19 +476,26 @@ async function schedule(config: BackupConfig, operations: BackupOperations): Pro
         const delayMilliseconds = nextScheduledDelayMilliseconds(activeConfig, Date.now());
         if (delayMilliseconds > 0) {
           // A slow disk check must not postpone a newly due backup or policy change.
-          probe ??= health()
-            .then(verified => recordSchedulerProbe(activeConfig, verified, Date.now()))
-            .catch(error => {
-              process.stderr.write(`${JSON.stringify({ event: "backup_probe_failed", ...backupErrorDetails(error) })}\n`);
-            })
-            .finally(() => { probe = null; });
+          if (!probe) {
+            const started = generation;
+            const current = () => !controller.signal.aborted && generation === started;
+            probe = health()
+              .then(verified => {
+                if (current()) recordSchedulerProbe(activeConfig, verified, Date.now());
+              })
+              .catch(error => {
+                if (!current()) return;
+                process.stderr.write(`${JSON.stringify({ event: "backup_probe_failed", ...backupErrorDetails(error) })}\n`);
+              })
+              .finally(() => { probe = null; });
+          }
           // A policy saved during the wait may move the deadline in either
           // direction. Re-read it before deciding whether to start a cycle.
           await waitFor(Math.min(delayMilliseconds, POLICY_REFRESH_MILLISECONDS), controller.signal);
           continue;
         }
+        invalidateProbe();
         const result = await runTrackedCycle(activeConfig, operations, controller.signal);
-        health.invalidate();
         process.stdout.write(`${JSON.stringify({
           level: "info",
           event: "backup_cycle_succeeded",
@@ -743,6 +562,64 @@ function resolveBackupDirectoryForLock(environment: NodeJS.ProcessEnv): string {
   return resolve(trimmed);
 }
 
+// The policy is acknowledged even when recovery fails. Persist only policy
+// fields here, never the master key that a restore config may contain.
+function readCycleState(config: BackupConfig): BackupState {
+  try {
+    return {
+      ...readBackupState(config.backupDirectory),
+      intervalMilliseconds: config.intervalMilliseconds,
+      keepCount: config.keepCount,
+    };
+  } catch (error) {
+    throw asBackupError("state", error);
+  }
+}
+
+function assertStateClock(state: BackupState, now: number): void {
+  if (now < latestStateTimestamp(state)) {
+    throw new Error("system clock moved backwards relative to persisted backup state");
+  }
+}
+
+function hasRecentFailure(state: BackupState): boolean {
+  return state.lastErrorAt !== null && (state.lastSuccessAt === null || state.lastErrorAt >= state.lastSuccessAt);
+}
+
+function recordFailure(config: BackupConfig, state: BackupState, stage: BackupFailureStage, since: number): void {
+  writeBackupState(config.backupDirectory, {
+    ...state,
+    lastErrorAt: Math.max(Date.now(), since),
+    lastErrorStage: stage,
+  });
+}
+
+function applyRetention(
+  operations: BackupOperations,
+  config: BackupConfig,
+  state: BackupState,
+  now: number,
+) {
+  // Both a new recovery point and a policy refresh protect the same fields.
+  // Reconciliation may clear a retention failure, never a failed backup.
+  let result: LocalBackupRetentionResult;
+  try {
+    if (state.backupName === null || state.instanceId === null) throw new Error("missing protected backup");
+    result = operations.prune(
+      config.backupDirectory, config.keepCount, now, state.backupName, state.instanceId,
+      state.backupSha256 ?? undefined, state.backupSizeBytes ?? undefined,
+    );
+  } catch (error) {
+    throw asBackupError("retention", error);
+  }
+  const failure = result.blocked.length
+    ? new BackupCycleError("retention", new Error("backup retention contains files requiring explicit cleanup"))
+    : null;
+  let next: BackupState = { ...state, retainedCount: result.retainedCount };
+  if (!failure && state.lastErrorStage === "retention") next = { ...next, lastErrorAt: null, lastErrorStage: null };
+  return { next, failure, deletedBackups: result.deleted.length };
+}
+
 export async function reconcileBackupRetention(
   config: BackupConfig,
   operations: BackupOperations = defaultBackupOperations,
@@ -750,102 +627,34 @@ export async function reconcileBackupRetention(
 ): Promise<number> {
   return withBackupLock(config, "retention-recovery", signal, (cycleSignal) => {
     cycleSignal.throwIfAborted();
-    let state: BackupState;
-    try {
-      state = readBackupState(config.backupDirectory);
-    } catch (error) {
-      throw asBackupError("state", error);
-    }
-    // Policy reconciliation cannot resolve an earlier backup failure or move
-    // its retry deadline, even when recovery or retention also fails.
-    const pendingFailure =
-      state.lastErrorAt !== null &&
-      state.lastErrorStage !== "retention" &&
-      (state.lastSuccessAt === null || state.lastErrorAt >= state.lastSuccessAt)
-        ? { lastErrorAt: state.lastErrorAt, lastErrorStage: state.lastErrorStage }
-        : null;
+    let state = readCycleState(config);
+    // A policy change cannot clear an earlier backup failure or postpone its retry.
+    const keepFailure = hasRecentFailure(state) && state.lastErrorStage !== "retention";
     const startedAt = Date.now();
-    const latestRecordedAt = latestStateTimestamp(state);
-    if (latestRecordedAt !== null && startedAt < latestRecordedAt) {
-      const failedAt = Math.max(Date.now(), startedAt);
-      state = Object.freeze({
-        ...state,
-        intervalMilliseconds: config.intervalMilliseconds,
-        keepCount: config.keepCount,
-        ...(pendingFailure ?? { lastErrorAt: failedAt, lastErrorStage: "state" as const }),
-      });
-      writeBackupState(config.backupDirectory, state);
-      throw asBackupError(
-        "state",
-        new Error("system clock moved backwards relative to persisted backup state"),
-      );
-    }
     try {
+      assertStateClock(state, startedAt);
       operations.recover(config.backupDirectory);
     } catch (error) {
-      state = Object.freeze({
-        ...state,
-        intervalMilliseconds: config.intervalMilliseconds,
-        keepCount: config.keepCount,
-        ...(pendingFailure ?? {
-          lastErrorAt: Math.max(Date.now(), startedAt),
-          lastErrorStage: "state" as const,
-        }),
-      });
-      writeBackupState(config.backupDirectory, state);
+      if (keepFailure) writeBackupState(config.backupDirectory, state);
+      else recordFailure(config, state, "state", startedAt);
       throw asBackupError("state", error);
     }
-    if (
-      state.backupRequired ||
-      state.backupName === null ||
-      state.instanceId === null
-    ) {
-      writeBackupState(config.backupDirectory, Object.freeze({
-        ...state,
-        intervalMilliseconds: config.intervalMilliseconds,
-        keepCount: config.keepCount,
-      }));
+
+    if (state.backupRequired || state.backupName === null || state.instanceId === null) {
+      writeBackupState(config.backupDirectory, state);
       return 0;
     }
+
     const now = Math.max(Date.now(), startedAt);
     try {
-      const retention = operations.prune(
-        config.backupDirectory,
-        config.keepCount,
-        now,
-        state.backupName,
-        state.instanceId,
-        state.backupSha256 ?? undefined,
-        state.backupSizeBytes ?? undefined,
-      );
-      state = Object.freeze({
-        ...state,
-        intervalMilliseconds: config.intervalMilliseconds,
-        keepCount: config.keepCount,
-        retainedCount: retention.retainedCount,
-      });
-      if (retention.blocked.length > 0) {
-        throw new Error("backup retention contains files requiring explicit cleanup");
-      }
-      state = Object.freeze({
-        ...state,
-        // Policy reconciliation only resolves retention failures. A failed
-        // backup or verification still needs its scheduled retry to succeed.
-        ...(state.lastErrorStage === "retention"
-          ? { lastErrorAt: null, lastErrorStage: null }
-          : {}),
-      });
+      const { next, failure, deletedBackups } = applyRetention(operations, config, state, now);
+      state = next;
+      if (failure) throw failure;
       writeBackupState(config.backupDirectory, state);
-      return retention.deleted.length;
+      return deletedBackups;
     } catch (error) {
-      const failedAt = Math.max(Date.now(), now);
-      state = Object.freeze({
-        ...state,
-        intervalMilliseconds: config.intervalMilliseconds,
-        keepCount: config.keepCount,
-        ...(pendingFailure ?? { lastErrorAt: failedAt, lastErrorStage: "retention" as const }),
-      });
-      writeBackupState(config.backupDirectory, state);
+      if (keepFailure) writeBackupState(config.backupDirectory, state);
+      else recordFailure(config, state, "retention", now);
       throw asBackupError("retention", error);
     }
   });
@@ -855,46 +664,64 @@ export function nextScheduledDelayMilliseconds(
   config: Pick<BackupConfig, "backupDirectory" | "intervalMilliseconds">,
   now: number,
 ): number {
-  if (!Number.isSafeInteger(now) || now < 0) {
-    throw new RangeError("backup schedule clock is invalid");
-  }
+  if (!Number.isSafeInteger(now) || now < 0) throw new RangeError("backup schedule clock is invalid");
   const state = readBackupState(config.backupDirectory);
-  const latestRecordedAt = latestStateTimestamp(state);
-  if (latestRecordedAt !== null && now < latestRecordedAt) {
-    throw new Error("system clock moved backwards relative to persisted backup state");
-  }
+  assertStateClock(state, now);
   if (state.backupRequired) return 0;
-  if (state.backupName && inspectLastBackupAvailability(config.backupDirectory, state, now) &&
-      readDatabaseMetadata(join(config.backupDirectory, state.backupName)).status === "uninitialized" &&
-      state.lastErrorAt === null) return 0;
-  const recentFailure =
-    state.lastErrorAt !== null &&
-    (state.lastSuccessAt === null || state.lastErrorAt >= state.lastSuccessAt);
-  const interruptedAttempt =
-    state.lastAttemptAt !== null &&
-    (state.lastSuccessAt === null || state.lastAttemptAt > state.lastSuccessAt) &&
-    (state.lastErrorAt === null || state.lastErrorAt < state.lastAttemptAt ||
-      // Older reconciliation could overwrite an unfinished backup's error.
-      state.lastErrorStage === "retention");
-  if (interruptedAttempt) {
-    return Math.max(
-      0,
-      state.lastAttemptAt! + Math.min(config.intervalMilliseconds, RETRY_DELAY_MILLISECONDS) - now,
-    );
+  const { lastAttemptAt, lastSuccessAt, lastErrorAt, lastErrorStage, backupName } = state;
+  if (lastErrorAt === null && backupName && inspectLastBackupAvailability(config.backupDirectory, state, now) &&
+      readDatabaseMetadata(join(config.backupDirectory, backupName)).status === "uninitialized") return 0;
+
+  const retryDelay = Math.min(config.intervalMilliseconds, RETRY_DELAY_MILLISECONDS);
+  // Older reconciliation could overwrite an unfinished backup's error.
+  if (lastAttemptAt !== null && (lastSuccessAt === null || lastAttemptAt > lastSuccessAt) &&
+      (lastErrorAt === null || lastErrorAt < lastAttemptAt || lastErrorStage === "retention")) {
+    return Math.max(0, lastAttemptAt + retryDelay - now);
   }
-  if (recentFailure) {
-    // A retention problem must not create a new full backup every five
-    // minutes, but it also must not gate the next scheduled recovery point.
-    if (state.lastErrorStage === "retention" && state.lastSuccessAt !== null) {
-      return Math.max(0, state.lastSuccessAt + config.intervalMilliseconds - now);
+  // Retention trouble alone does not justify creating a fresh backup every five minutes.
+  if (lastErrorAt !== null && hasRecentFailure(state) && (lastErrorStage !== "retention" || lastSuccessAt === null)) {
+    return Math.max(0, lastErrorAt + retryDelay - now);
+  }
+  return lastSuccessAt === null ? 0 : Math.max(0, lastSuccessAt + config.intervalMilliseconds - now);
+}
+
+async function createVerifiedBackup(
+  config: BackupConfig,
+  operations: BackupOperations,
+  instanceId: string | null,
+  now: number,
+  signal: AbortSignal,
+): Promise<LocalBackup> {
+  signal.throwIfAborted();
+  let backup: LocalBackup;
+  try {
+    backup = await operations.create(config, {
+      now,
+      signal,
+      ...(instanceId === null ? {} : { expectedInstanceId: instanceId }),
+    });
+  } catch (error) {
+    throw asBackupError("database_backup", error);
+  }
+  signal.throwIfAborted();
+  try {
+    if (instanceId !== null && backup.instanceId !== instanceId) {
+      throw new Error("application instance identity changed");
     }
-    return Math.max(
-      0,
-      state.lastErrorAt! + Math.min(config.intervalMilliseconds, RETRY_DELAY_MILLISECONDS) - now,
-    );
+    const verified = operations.inspect(config.backupDirectory, backup.name, Math.max(Date.now(), now));
+    if (
+      verified.name !== backup.name ||
+      verified.sha256 !== backup.sha256 ||
+      verified.sizeBytes !== backup.sizeBytes ||
+      verified.schemaVersion !== backup.schemaVersion ||
+      verified.instanceId !== backup.instanceId
+    ) {
+      throw new Error("backup repository verification does not match the new recovery point");
+    }
+    return backup;
+  } catch (error) {
+    throw asBackupError("verification", error);
   }
-  if (state.lastSuccessAt === null) return 0;
-  return Math.max(0, state.lastSuccessAt + config.intervalMilliseconds - now);
 }
 
 export async function runTrackedCycle(
@@ -902,163 +729,113 @@ export async function runTrackedCycle(
   operations: BackupOperations = defaultBackupOperations,
   signal?: AbortSignal,
 ): Promise<BackupCycleResult> {
-  return executeTrackedCycle(config, operations, signal);
-}
-
-async function executeTrackedCycle(config: BackupConfig, operations: BackupOperations, signal?: AbortSignal): Promise<BackupCycleResult> {
   return withBackupLock(config, "backup-cycle", signal, async (cycleSignal) => {
     cycleSignal.throwIfAborted();
     const startedAt = Date.now();
-    let current: BackupState;
+    const previous = readCycleState(config);
+    let current: BackupState = { ...previous, lastAttemptAt: startedAt };
+    let recoveredTemporaryFiles: number;
     try {
-      current = readBackupState(config.backupDirectory);
-    } catch (error) {
-      throw asBackupError("state", error);
-    }
-    let recoveredTemporaryFiles: readonly string[] = Object.freeze([]);
-    let deletedBackups = 0;
-    try {
-      const latestRecordedAt = latestStateTimestamp(current);
-      if (latestRecordedAt !== null && startedAt < latestRecordedAt) {
-        throw new Error("system clock moved backwards relative to persisted backup state");
-      }
-      current = Object.freeze({
-        ...current,
-        intervalMilliseconds: config.intervalMilliseconds,
-        keepCount: config.keepCount,
-        lastAttemptAt: startedAt,
-      });
+      assertStateClock(previous, startedAt);
       writeBackupState(config.backupDirectory, current);
-      recoveredTemporaryFiles = operations.recover(config.backupDirectory);
+      recoveredTemporaryFiles = operations.recover(config.backupDirectory).length;
     } catch (error) {
-      const failedAt = Math.max(Date.now(), startedAt);
-      current = Object.freeze({
-        ...current,
-        intervalMilliseconds: config.intervalMilliseconds,
-        keepCount: config.keepCount,
-        lastAttemptAt: startedAt,
-        lastErrorAt: failedAt,
-        lastErrorStage: "state",
-      });
-      writeBackupState(config.backupDirectory, current);
+      recordFailure(config, current, "state", startedAt);
       throw asBackupError("state", error);
     }
 
     try {
-      cycleSignal.throwIfAborted();
-      let backup: LocalBackup;
-      try {
-        backup = await operations.create(config, {
-          now: startedAt,
-          signal: cycleSignal,
-          ...(current.instanceId === null
-            ? {}
-            : { expectedInstanceId: current.instanceId }),
-        });
-      } catch (error) {
-        throw asBackupError("database_backup", error);
-      }
-      cycleSignal.throwIfAborted();
-      if (current.instanceId !== null && backup.instanceId !== current.instanceId) {
-        throw asBackupError("verification", new Error("application instance identity changed"));
-      }
-      let verified: LocalBackup;
-      try {
-        verified = operations.inspect(
-          config.backupDirectory,
-          backup.name,
-          Math.max(Date.now(), startedAt),
-        );
-      } catch (error) {
-        throw asBackupError("verification", error);
-      }
-      if (
-        verified.name !== backup.name ||
-        verified.sha256 !== backup.sha256 ||
-        verified.sizeBytes !== backup.sizeBytes ||
-        verified.schemaVersion !== backup.schemaVersion ||
-        verified.instanceId !== backup.instanceId
-      ) {
-        throw asBackupError(
-          "verification",
-          new Error("backup repository verification does not match the new recovery point"),
-        );
-      }
-      const succeededAt = Date.now();
-      if (succeededAt < startedAt) {
+      const backup = await createVerifiedBackup(config, operations, current.instanceId, startedAt, cycleSignal);
+      const verifiedAt = Date.now();
+      if (verifiedAt < startedAt) {
         throw asBackupError("state", new Error("system clock moved backwards during backup"));
       }
-      // Persist the new recovery point before retention. A crash or retention
-      // failure can leave extra old backups, but can never lose the new one.
-      current = Object.freeze({
-        version: BACKUP_STATE_VERSION,
-        intervalMilliseconds: config.intervalMilliseconds,
-        keepCount: config.keepCount,
-        lastAttemptAt: startedAt,
-        lastSuccessAt: succeededAt,
-        lastErrorAt: succeededAt,
-        lastErrorStage: "retention",
-        backupName: backup.name,
-        backupRequired: false,
-        backupSha256: backup.sha256,
-        backupSizeBytes: backup.sizeBytes,
-        instanceId: backup.instanceId,
-        schemaVersion: backup.schemaVersion,
+
+      // Publish the verified recovery point before pruning. On interruption
+      // it remains protected, with retention still pending.
+      current = pendingRecoveryPoint(config, backup, startedAt, {
+        stage: "retention",
+        verifiedAt,
         retainedCount: Math.min(4_096, (current.retainedCount ?? 0) + 1),
       });
       writeBackupState(config.backupDirectory, current);
-      let retention;
-      try {
-        retention = operations.prune(
-          config.backupDirectory,
-          config.keepCount,
-          Math.max(Date.now(), startedAt),
-          backup.name,
-          backup.instanceId,
-          backup.sha256,
-          backup.sizeBytes,
-        );
-      } catch (error) {
-        throw asBackupError("retention", error);
-      }
-      deletedBackups += retention.deleted.length;
-      if (retention.blocked.length > 0) {
-        current = Object.freeze({
-          ...current,
-          retainedCount: retention.retainedCount,
-        });
-        writeBackupState(config.backupDirectory, current);
-        throw asBackupError(
-          "retention",
-          new Error("backup retention contains files requiring explicit cleanup"),
-        );
-      }
-      current = Object.freeze({
-        ...current,
-        backupRequired: false,
-        lastErrorAt: null,
-        lastErrorStage: null,
-        retainedCount: retention.retainedCount,
-      });
+      const { next, failure, deletedBackups } = applyRetention(operations, config, current, Math.max(Date.now(), startedAt));
+      current = next;
       writeBackupState(config.backupDirectory, current);
-      return Object.freeze({
-        backup,
-        deletedBackups,
-        recoveredTemporaryFiles: recoveredTemporaryFiles.length,
-        verifiedAt: succeededAt,
-      });
+      if (failure) throw failure;
+      return Object.freeze({ backup, deletedBackups, recoveredTemporaryFiles, verifiedAt });
     } catch (error) {
-      const failedAt = Math.max(Date.now(), startedAt);
-      current = Object.freeze({
-        ...current,
-        lastAttemptAt: startedAt,
-        lastErrorAt: failedAt,
-        lastErrorStage: error instanceof BackupCycleError ? error.stage : "unknown",
-      });
-      writeBackupState(config.backupDirectory, current);
+      recordFailure(config, current, error instanceof BackupCycleError ? error.stage : "unknown", startedAt);
       throw error;
     }
   });
+}
+
+type RestoreContext =
+  | {
+      kind: "cli";
+      operations: BackupOperations;
+      name: string;
+      quarantineUnreadable: boolean;
+      setTarget: (target: MaintenanceLogTarget) => void;
+    }
+  | { kind: "managed"; result: MaintenanceResult };
+
+function publishRestore(config: BackupConfig, selected: LocalBackup, startedAt: number, context: RestoreContext) {
+  const managed = context.kind === "managed";
+  const directory = config.backupDirectory;
+  const target = artifactLogTarget("backup", selected);
+  if (!managed) context.setTarget(target);
+  let state = pendingRecoveryPoint(config, selected, startedAt, {
+    stage: "restore",
+    verifiedAt: startedAt,
+    retainedCount: managed ? countBackupFiles(directory) : 1,
+  });
+  const completionTime = () => managed ? Date.now() : Math.max(Date.now(), startedAt);
+  let published = false;
+  try {
+    const operations = managed ? defaultBackupOperations : context.operations;
+    const restored = operations.restore(
+      config,
+      managed ? selected.name : context.name,
+      selected.sha256,
+      selected.instanceId,
+      managed ? Date.now() : startedAt,
+      !managed && context.quarantineUnreadable,
+      {
+        // Managed restore has already preserved a verified safety backup.
+        ...(managed ? { preserveCurrentDatabase: false } : {}),
+        onBeforePublish() {
+          // Only protect the selected point after every source and target check.
+          writeBackupState(directory, state);
+          published = true;
+          // Reopening must revoke sessions even if releasing the locks fails.
+          if (managed) context.result.requires_login = true;
+        },
+      },
+    );
+    if (managed) {
+      context.result.backup_name = selected.name;
+    } else {
+      context.setTarget({
+        ...target,
+        details: {
+          ...target.details,
+          schema_version: restored.restoredSchemaVersion,
+          quarantined_database_name: restored.quarantinedDatabaseName,
+          restore_completed: true,
+        },
+      });
+    }
+    state = { ...state, lastSuccessAt: completionTime(), lastErrorAt: null, lastErrorStage: null };
+    writeBackupState(directory, state);
+    return restored;
+  } catch (error) {
+    if (published) {
+      writeBackupState(directory, { ...state, lastErrorAt: completionTime(), lastErrorStage: "restore" });
+    }
+    throw managed ? error : asBackupError("restore", error);
+  }
 }
 
 export async function runManagedMaintenance(
@@ -1082,7 +859,7 @@ export async function runManagedMaintenance(
         return pruneLocalBackups(...arguments_);
       },
     };
-    const result = await executeTrackedCycle(config, operations);
+    const result = await runTrackedCycle(config, operations);
     return { backup_name: result.backup.name };
   }
   if (request.kind === "DELETE_BACKUP") {
@@ -1107,31 +884,9 @@ export async function runManagedMaintenance(
       result.safety_backup_name = safety.name;
       preserveRestoreSafetyBackup(config.backupDirectory, safety.name);
       signal.throwIfAborted();
-      let state = { ...restoredBackupState(config, selected, startedAt), retainedCount: countBackupFiles(config.backupDirectory) };
-      let statePublished = false;
-      try {
-        progress("RESTORING", "正在恢复所选备份");
-        // 已有已验证且保留的安全副本。
-        restoreLocalBackup(config, selected.name, selected.sha256, selected.instanceId, Date.now(), false, {
-          preserveCurrentDatabase: false,
-          onBeforePublish: () => {
-            writeBackupState(config.backupDirectory, state);
-            statePublished = true;
-            // A restore can publish the replacement and then fail while releasing its locks.
-            // Require session revocation on reopening once replacement begins.
-            result.requires_login = true;
-          },
-        });
-        result.backup_name = selected.name;
-        state = { ...state, lastSuccessAt: Date.now(), lastErrorAt: null, lastErrorStage: null };
-        writeBackupState(config.backupDirectory, state);
-        return result;
-      } catch (error) {
-        if (statePublished) {
-          writeBackupState(config.backupDirectory, { ...state, lastErrorAt: Date.now(), lastErrorStage: "restore" });
-        }
-        throw error;
-      }
+      progress("RESTORING", "正在恢复所选备份");
+      publishRestore(config, selected, startedAt, { kind: "managed", result });
+      return result;
     });
   } catch (error) {
     throw Object.assign(new Error("恢复失败", { cause: error }), { result });
@@ -1142,44 +897,49 @@ async function deleteTrackedBackup(
   config: BackupConfig,
   name: string,
   expectedSha256: string,
-  operations: BackupOperations = defaultBackupOperations,
 ): Promise<LocalBackupArtifact> {
   return withBackupLock(config, "delete-backup-file", undefined, () => {
     const state = readBackupState(config.backupDirectory);
-    const artifacts = operations.listArtifacts(config.backupDirectory, Date.now());
+    const artifacts = listLocalBackupArtifacts(config.backupDirectory, Date.now());
     const selected = artifacts.find(artifact => artifact.name === name);
     if (!selected) throw new Error("备份文件已不存在，请刷新列表。");
     if (selected.sha256 !== expectedSha256) throw new Error("备份校验值已变化，请刷新列表后重试。");
     const remaining = artifacts.filter(artifact => artifact.name !== name);
-    const retentionCleared =
-      state.lastErrorStage === "retention" &&
-      state.instanceId !== null &&
-      remaining.every(artifact => artifact.status === "verified" && artifact.instanceId === state.instanceId);
-    const clearedError = retentionCleared
-      ? { lastErrorAt: null, lastErrorStage: null as BackupState["lastErrorStage"] }
+    const sameInstance = (item: LocalBackupArtifact) => item.status === "verified" && item.instanceId === state.instanceId;
+    const cleared = state.lastErrorStage === "retention" && state.instanceId !== null && remaining.every(sameInstance);
+    const error = cleared
+      ? { lastErrorAt: null, lastErrorStage: null }
       : { lastErrorAt: state.lastErrorAt, lastErrorStage: state.lastErrorStage };
+    const withoutBackup: BackupState = {
+      ...emptyBackupState,
+      intervalMilliseconds: config.intervalMilliseconds,
+      keepCount: config.keepCount,
+      lastAttemptAt: state.lastAttemptAt,
+      ...error,
+      backupRequired: true,
+    };
     if (state.backupName === name) {
-      const replacement = remaining.find(artifact => artifact.status === "verified" && artifact.instanceId === state.instanceId);
-      // Change the pointer before unlinking so an interrupted deletion cannot leave it dangling.
-      const next: BackupState = replacement ? {
-        ...state, ...clearedError, backupName: replacement.name, backupSha256: replacement.sha256, backupSizeBytes: replacement.sizeBytes,
-        instanceId: replacement.instanceId, schemaVersion: replacement.schemaVersion,
-        lastSuccessAt: Date.parse(replacement.createdAt), retainedCount: remaining.length, backupRequired: true,
-      } : {
-        ...emptyBackupState, intervalMilliseconds: config.intervalMilliseconds, keepCount: config.keepCount,
-        lastAttemptAt: state.lastAttemptAt, ...clearedError, backupRequired: true,
-      };
-      writeBackupState(config.backupDirectory, next);
+      // Move the pointer before unlinking so a crash cannot leave it dangling.
+      const replacement = remaining.find(sameInstance);
+      writeBackupState(config.backupDirectory, replacement ? {
+        ...state,
+        ...error,
+        backupName: replacement.name,
+        backupSha256: replacement.sha256,
+        backupSizeBytes: replacement.sizeBytes,
+        instanceId: replacement.instanceId,
+        schemaVersion: replacement.schemaVersion,
+        lastSuccessAt: Date.parse(replacement.createdAt),
+        retainedCount: remaining.length,
+        backupRequired: true,
+      } : withoutBackup);
     }
-    const deleted = operations.deleteArtifact(config.backupDirectory, name, expectedSha256);
+
+    const deleted = deleteLocalBackupArtifact(config.backupDirectory, name, expectedSha256);
     if (state.backupName !== name && state.backupName !== null) {
-      const next: BackupState = remaining.length > 0
-        ? { ...state, ...clearedError, retainedCount: remaining.length }
-        : {
-            ...emptyBackupState, intervalMilliseconds: config.intervalMilliseconds, keepCount: config.keepCount,
-            lastAttemptAt: state.lastAttemptAt, ...clearedError, backupRequired: true,
-          };
-      writeBackupState(config.backupDirectory, next);
+      writeBackupState(config.backupDirectory, remaining.length
+        ? { ...state, ...error, retainedCount: remaining.length }
+        : withoutBackup);
     }
     return deleted;
   });
@@ -1195,7 +955,7 @@ function backupCommandAction(command: string): string {
     restore: "backup.restore", "clear-lock": "backup.lock.clear",
     "clear-stale-publication-lock": "maintenance.publication_lock.clear", "list-backups": "backup.list",
     "inspect-lock": "backup.lock.inspect", "inspect-publication-lock": "maintenance.publication_lock.inspect" };
-  return actions[command] ?? "backup.command.invalid";
+  return Object.hasOwn(actions, command) ? actions[command]! : "backup.command.invalid";
 }
 
 export function inspectBackupHealth(
@@ -1223,12 +983,8 @@ export function inspectBackupHealth(
     (config.keepCount !== undefined &&
       state.keepCount !== null &&
       state.keepCount !== config.keepCount);
-  const latestRecordedAt = latestStateTimestamp(state);
-  const clockMovedBackwards = latestRecordedAt !== null && now < latestRecordedAt;
+  const clockMovedBackwards = now < latestStateTimestamp(state);
   const age = state.lastSuccessAt === null ? null : now - state.lastSuccessAt;
-  const recentFailure =
-    state.lastErrorAt !== null &&
-    (state.lastSuccessAt === null || state.lastErrorAt >= state.lastSuccessAt);
   const source = config.dataDirectory === undefined ? null
     : readDatabaseMetadata(join(config.dataDirectory, "perpay.sqlite3"));
   const activeInstanceId = source && "instanceId" in source ? source.instanceId : null;
@@ -1264,7 +1020,7 @@ export function inspectBackupHealth(
     age !== null &&
     age >= 0 &&
     age <= maximumAge &&
-    !recentFailure &&
+    !hasRecentFailure(state) &&
     !clockMovedBackwards &&
     !configurationMismatch &&
     !state.backupRequired &&
@@ -1368,27 +1124,28 @@ export function readBackupStateForRestore(
   return state;
 }
 
-function restoredBackupState(
+function pendingRecoveryPoint(
   config: BackupConfig,
   backup: LocalBackup,
-  now: number,
+  startedAt: number,
+  pending: { stage: "retention" | "restore"; verifiedAt: number; retainedCount: number },
 ): BackupState {
-  return Object.freeze({
+  return {
     version: BACKUP_STATE_VERSION,
     intervalMilliseconds: config.intervalMilliseconds,
     keepCount: config.keepCount,
-    lastAttemptAt: now,
-    lastSuccessAt: now,
-    lastErrorAt: now,
-    lastErrorStage: "restore",
+    lastAttemptAt: startedAt,
+    lastSuccessAt: pending.verifiedAt,
+    lastErrorAt: pending.verifiedAt,
+    lastErrorStage: pending.stage,
     backupName: backup.name,
-    backupRequired: true,
+    backupRequired: pending.stage === "restore",
     backupSha256: backup.sha256,
     backupSizeBytes: backup.sizeBytes,
     instanceId: backup.instanceId,
     schemaVersion: backup.schemaVersion,
-    retainedCount: 1,
-  });
+    retainedCount: pending.retainedCount,
+  };
 }
 
 function writeBackupState(backupDirectory: string, state: BackupState): void {
@@ -1494,88 +1251,14 @@ function inspectLastBackupAvailability(
   if (parsed === null || parsed[1] === undefined) return false;
   const canonicalTimestamp = parseBackupFilenameTimestamp(parsed[1]);
   if (canonicalTimestamp === null || Date.parse(canonicalTimestamp) > now) return false;
-  const directory = resolve(directoryInput);
-  const path = resolve(directory, state.backupName);
-  if (basename(state.backupName) !== state.backupName || dirname(path) !== directory) return false;
+  const path = safeBackupPath(directoryInput, state.backupName);
+  if (!path) return false;
+  // Bound status reads to metadata. Hashing runs off the HTTP path.
   try {
-    const stat = lstatSync(path);
-    if (
-      stat.isSymbolicLink() ||
-      !stat.isFile() ||
-      stat.nlink !== 1 ||
-      stat.size !== state.backupSizeBytes ||
-      (process.platform !== "win32" && (stat.mode & 0o077) !== 0)
-    ) return false;
-    // Restore preflight rejects any backup with lingering SQLite sidecars.
-    for (const suffix of ["-wal", "-shm", "-journal"] as const) {
-      try {
-        lstatSync(`${path}${suffix}`);
-        return false;
-      } catch (sidecarError) {
-        if (!isFileSystemError(sidecarError, "ENOENT")) return false;
-      }
-    }
-    // Content verification is performed by the asynchronous health provider
-    // (and by CLI health / every backup cycle) rather than on the HTTP request
-    // path. A bounded identity check here keeps probes responsive for large
-    // SQLite files; the persisted digest remains the evidence compared.
+    inspectBackupFile(path, state.backupSizeBytes);
     return true;
   } catch {
     return false;
-  }
-}
-
-async function verifyBackupFileForCliHealth(
-  directoryInput: string,
-  backupName: string,
-  expectedSha256: string,
-  expectedSizeBytes: number,
-  expectedSchemaVersion: number | null,
-  expectedInstanceId: string | null,
-  now: number,
-): Promise<number | null> {
-  const directory = resolve(directoryInput);
-  const path = resolve(directory, backupName);
-  if (basename(backupName) !== backupName || dirname(path) !== directory) return null;
-  try {
-    const before = lstatSync(path, { bigint: true });
-    if (
-      before.isSymbolicLink() ||
-      !before.isFile() ||
-      before.nlink !== 1n ||
-      before.size !== BigInt(expectedSizeBytes) ||
-      (process.platform !== "win32" && (before.mode & 0o077n) !== 0n)
-    ) {
-      return null;
-    }
-    const digest = await sha256FileStream(path);
-    if (digest !== expectedSha256) return null;
-    verifyBackupRestoreReadiness(path, {
-      now,
-      expectedSchemaVersion,
-      expectedInstanceId,
-    });
-    for (const suffix of ["-wal", "-shm", "-journal"] as const) {
-      try {
-        lstatSync(`${path}${suffix}`);
-        return null;
-      } catch (sidecarError) {
-        if (!isFileSystemError(sidecarError, "ENOENT")) return null;
-      }
-    }
-    const after = lstatSync(path, { bigint: true });
-    if (
-      after.dev !== before.dev ||
-      after.ino !== before.ino ||
-      after.size !== before.size ||
-      after.mtimeNs !== before.mtimeNs ||
-      after.ctimeNs !== before.ctimeNs
-    ) {
-      return null;
-    }
-    return Date.now();
-  } catch {
-    return null;
   }
 }
 
@@ -1587,24 +1270,20 @@ async function withBackupLock<T>(
 ): Promise<T> {
   ensurePrivateDirectory(config.backupDirectory);
   const lock = acquireBackupLock(config, operation, Date.now());
-  const timeout = AbortSignal.timeout(BACKUP_CYCLE_TIMEOUT_MILLISECONDS);
-  const combined = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
-  let result: T | undefined;
-  let primaryError: unknown;
+  let result: T;
   try {
-    result = await action(combined);
+    const timeout = AbortSignal.timeout(BACKUP_CYCLE_TIMEOUT_MILLISECONDS);
+    result = await action(signal === undefined ? timeout : AbortSignal.any([signal, timeout]));
   } catch (error) {
-    primaryError = error;
+    try {
+      lock.release();
+    } catch (releaseError) {
+      throw new AggregateError([error, releaseError], "backup operation and lock release failed");
+    }
+    throw error;
   }
-  try {
-    lock.release();
-  } catch (error) {
-    primaryError = primaryError === undefined
-      ? error
-      : new AggregateError([primaryError, error], "backup operation and lock release failed");
-  }
-  if (primaryError !== undefined) throw primaryError;
-  return result as T;
+  lock.release();
+  return result;
 }
 
 function asBackupError(stage: BackupFailureStage, error: unknown): BackupCycleError {
@@ -1615,10 +1294,8 @@ function backupStatePath(backupDirectory: string): string {
   return join(resolve(backupDirectory), "perpay-local-backup-state.json");
 }
 
-function latestStateTimestamp(state: BackupState): number | null {
-  const timestamps = [state.lastAttemptAt, state.lastSuccessAt, state.lastErrorAt]
-    .filter((value): value is number => value !== null);
-  return timestamps.length === 0 ? null : Math.max(...timestamps);
+function latestStateTimestamp(state: BackupState): number {
+  return Math.max(state.lastAttemptAt ?? 0, state.lastSuccessAt ?? 0, state.lastErrorAt ?? 0);
 }
 
 function serializeResult(result: BackupCycleResult): Readonly<Record<string, unknown>> {

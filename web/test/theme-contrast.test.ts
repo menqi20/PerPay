@@ -1,7 +1,11 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { runInNewContext } from "node:vm";
+import { compile } from "tailwindcss";
 import { describe, expect, it } from "vitest";
-const css = readFileSync(resolve(process.cwd(), "web/src/styles/theme.css"), "utf8");
+
+const source = readFileSync(resolve(process.cwd(), "web/src/styles/theme.css"), "utf8");
+const css = (await compile(source)).build([]);
 function rawVariables(selector: string) {
   const index = css.indexOf(selector + " {");
   if (index === -1) throw new Error("Selector not found: " + selector);
@@ -14,9 +18,8 @@ function rawVariables(selector: string) {
   );
 }
 const rootRaw = rawVariables(":root");
-function variables(selector: string) {
-  const raw = rawVariables(selector);
-  const merged = { ...rootRaw, ...raw };
+function resolveVariables(raw: Record<string, string>, inherited: Record<string, string> = {}) {
+  const merged = { ...inherited, ...raw };
   const resolveToken = (value: string, depth = 0): string => {
     if (depth > 4) return value;
     const ref = /^var\(--([\w-]+)\)$/.exec(value.trim());
@@ -26,6 +29,9 @@ function variables(selector: string) {
   return Object.fromEntries(
     Object.entries(raw).map(([key, value]) => [key, key === "sidebar-ring" ? value : resolveToken(value)]),
   );
+}
+function variables(selector: string) {
+  return resolveVariables(rawVariables(selector), rootRaw);
 }
 function luminance(color: string) {
   const match = color.match(/oklch\(([\d.]+) ([\d.]+) ([\d.]+)/);
@@ -117,6 +123,7 @@ describe("official Neutral theme", () => {
     );
     const darkRaw = rawVariables(".dark");
     const fallbackRaw = rawVariables(":root:not([data-theme])");
+    expect(Object.keys(darkRaw).sort()).toEqual(Object.keys(supportsVars).sort());
     for (const [name, darkValue] of Object.entries(darkRaw)) {
       expect(fallbackRaw[name]).toBe(darkValue);
       if (name === "sidebar-ring") {
@@ -217,13 +224,21 @@ describe("checkout brand accent presets", () => {
     );
   }
 
+  const surface = ":is(.checkout-qr-dialog, [data-checkout-page])";
+  const preset = surface + '[data-checkout-accent]:where(:not([data-checkout-accent="custom"]))';
   for (const accent of accents) {
     it.each([
-      ["light", `[data-checkout-page][data-checkout-accent="${accent}"]`, ":root"],
-      ["dark", `.dark [data-checkout-page][data-checkout-accent="${accent}"]`, ".dark"],
-      ["system-dark", `:root:not([data-theme]) [data-checkout-page][data-checkout-accent="${accent}"]`, ":root:not([data-theme])"],
-    ] as const)(`${accent} (%s) keeps primary-foreground readable on idle and hover primary (>= 4.5:1)`, (_mode, selector, themeMode) => {
-      const tokens = blockVars(selector);
+      ["light", "", ":root"],
+      ["dark", ".dark ", ".dark"],
+      ["system-dark", ":root:not([data-theme]) ", ":root:not([data-theme])"],
+    ] as const)(`${accent} (%s) keeps primary-foreground readable on idle and hover primary (>= 4.5:1)`, (_mode, prefix, themeMode) => {
+      const colors = blockVars(`${surface}[data-checkout-accent="${accent}"]`);
+      const mode = blockVars(prefix + preset);
+      const tokens = resolveVariables({ ...colors, ...mode });
+      if (prefix) expect(mode.primary).toBe("var(--checkout-preset-dark)");
+      for (const name of ["checkout-accent-text", "checkout-accent-border", "checkout-accent-soft", "checkout-gradient-end"]) {
+        expect(tokens[name]).toMatch(/^oklch\(/);
+      }
       const themeTokens = variables(themeMode);
       const fgLum = luminance(tokens["primary-foreground"]!);
       expect(contrast(fgLum, luminance(tokens.primary!))).toBeGreaterThanOrEqual(4.5);
@@ -236,4 +251,27 @@ describe("checkout brand accent presets", () => {
     expect(checkoutCss).toContain('[data-slot="button"][data-variant="default"]');
     expect(checkoutCss).not.toMatch(/\[data-checkout-accent\][^\{]*(?<!\[data-slot="button"\])\[data-variant="default"\]/);
   });
+});
+
+it.each([
+  { enabled: true, media: true },
+  { enabled: false, media: true },
+  { enabled: true, media: false },
+  { enabled: false, media: false },
+])("respects saved system mode only when theme selection is enabled ($enabled, matchMedia $media)", ({ enabled, media }) => {
+  const script = readFileSync(resolve(process.cwd(), "web/public/theme.js"), "utf8");
+  const page = document.implementation.createHTMLDocument();
+  page.head.innerHTML = `<meta name="perpay-default-theme" content="dark">
+    <meta name="perpay-theme-toggle" content="${enabled}">`;
+  const tab = Object.assign(new EventTarget(), {
+    matchMedia: media ? () => Object.assign(new EventTarget(), { matches: false }) : undefined,
+    localStorage: { getItem: () => "system" },
+  });
+  runInNewContext(script, { window: tab, document: page });
+  const expected = enabled ? "light" : "dark";
+  expect(page.documentElement.dataset.theme).toBe(expected);
+  for (const newValue of ["dark", "system", "invalid", null]) {
+    tab.dispatchEvent(new StorageEvent("storage", { key: "perpay:theme", newValue }));
+    expect(page.documentElement.dataset.theme).toBe(newValue === "system" ? expected : "dark");
+  }
 });

@@ -13,13 +13,17 @@ import { useQuery } from "@tanstack/react-query";
 import {
   api,
   ApiError,
+  checkedJson,
   getRestoreSessionHold,
+  getSessionRequestGeneration,
   invalidateSessionRequests,
+  isAccessLostError,
   queryClient,
   result,
   sessionKey,
   setLoggingOut,
   subscribeRestoreSessionHold,
+  type SdkReply,
 } from "@/api/client";
 import { isReadOnlyDemo, previewInstanceChanged } from "@/demo-mode";
 
@@ -30,33 +34,43 @@ export interface AdminSession {
   readonly temporaryPreview?: boolean;
 }
 
-function isTemporaryPreview(response: Response): boolean {
-  return response.headers?.get("X-PerPay-Demo")?.includes("storage=temporary") === true;
+function readSession(reply: SdkReply<{ data: AdminSession }>, generation: number) {
+  const { data: envelope, response } = checkedJson(reply, generation);
+  const data = envelope?.data;
+  if (!data || !data.username || typeof data.username !== "string" ||
+      typeof data.idle_expires_at !== "string" || typeof data.absolute_expires_at !== "string") {
+    throw new ApiError(response, { error: { code: "invalid_response", message: "登录会话信息不完整，请重新登录。" } });
+  }
+  // Never put the login response's CSRF token in the query cache.
+  const session: AdminSession = {
+    temporaryPreview: response.headers.get("X-PerPay-Demo")?.includes("storage=temporary") === true,
+    username: data.username,
+    idle_expires_at: data.idle_expires_at,
+    absolute_expires_at: data.absolute_expires_at,
+  };
+  return { session, response };
 }
 
-interface AuthContextValue {
-  readonly initialized: boolean;
-  readonly setupTokenRequired: boolean;
-  readonly demoReadOnly: boolean;
-  readonly restoreHold: string | null;
-  readonly session: AdminSession | null;
-  readonly sessionError: unknown;
-  readonly retrySession: () => void;
-  readonly loading: boolean;
-  readonly expiredNotice: string | null;
-  readonly clearExpiredNotice: () => void;
-  readonly markInitialized: () => void;
-  readonly login: (password: string, rememberMe: boolean) => Promise<{ previewReset: boolean }>;
-  readonly setup: (
-    password: string,
-    setupToken?: string,
-    options?: { markInitialized?: boolean },
-  ) => Promise<void>;
-  readonly logout: () => Promise<void>;
-  readonly forceSignedOut: (notice?: string) => void;
+function clearWorkspace() {
+  queryClient.removeQueries({ predicate: (query) => query.queryKey[0] !== sessionKey[0] });
+  queryClient.getMutationCache().clear();
 }
 
-const AuthContext = createContext<AuthContextValue | null>(null);
+function replaceSession(session: AdminSession | null) {
+  // A late refetch must not replace the new identity with an abort error.
+  if (queryClient.getQueryState(sessionKey)?.fetchStatus !== "idle") {
+    void queryClient.cancelQueries({ queryKey: sessionKey, exact: true });
+  }
+  clearWorkspace();
+  queryClient.setQueryData(sessionKey, session);
+}
+
+async function setup(password: string, setupToken?: string) {
+  const token = setupToken?.trim();
+  await result(api.setupAdministrator({
+    body: token ? { password, setup_token: token } : { password },
+  }));
+}
 
 function readMetaFlag(name: string, fallback: boolean): boolean {
   if (typeof document === "undefined") return fallback;
@@ -66,7 +80,7 @@ function readMetaFlag(name: string, fallback: boolean): boolean {
   return fallback;
 }
 
-export function AuthProvider({ children }: { children: ReactNode }) {
+function useAdminSession() {
   const [initialized, setInitialized] = useState<boolean>(() => readMetaFlag("perpay-initialized", true));
   const [setupTokenRequired, setSetupTokenRequired] = useState<boolean>(() =>
     readMetaFlag("perpay-setup-token-required", false),
@@ -75,55 +89,39 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const restoreHold = useSyncExternalStore(subscribeRestoreSessionHold, getRestoreSessionHold, () => null);
   const demoReadOnly = isReadOnlyDemo();
 
-  const sessionQuery = useQuery({
+  const { data: session = null, error: sessionError, isPending, refetch } = useQuery({
     queryKey: sessionKey,
     enabled: initialized && restoreHold === null,
     staleTime: 60_000,
     retry: false,
     refetchOnWindowFocus: false,
     queryFn: async ({ signal }): Promise<AdminSession | null> => {
+      const generation = getSessionRequestGeneration();
       try {
-        const res = await api.getAdministratorSession({ signal });
-        if (res.error instanceof Error && res.error.name === "AbortError") {
-          throw res.error;
-        }
-        if (signal.aborted) {
-          throw new DOMException("The operation was aborted.", "AbortError");
-        }
-        if (res.response?.status === 401) return null;
-        if (!res.response?.ok || !res.data?.data) {
-          throw new ApiError(res.response, res.error);
-        }
-        return {
-          temporaryPreview: isTemporaryPreview(res.response),
-          username: res.data.data.username,
-          idle_expires_at: res.data.data.idle_expires_at,
-          absolute_expires_at: res.data.data.absolute_expires_at,
-        };
+        const reply = await api.getAdministratorSession({ signal });
+        signal.throwIfAborted();
+        return readSession(reply, generation).session;
       } catch (err) {
+        // A session check can be the first request to discover lost access.
+        if (
+          isAccessLostError(err) && !signal.aborted &&
+          generation === getSessionRequestGeneration() &&
+          getRestoreSessionHold() === null && queryClient.getQueryData(sessionKey)
+        ) {
+          invalidateSessionRequests();
+          clearWorkspace();
+        }
         if (err instanceof ApiError && err.status === 401) return null;
-        if (err instanceof Error && err.name === "AbortError") throw err;
         throw err;
       }
     },
   });
 
-  const clearNonSessionCache = useCallback(() => {
-    queryClient.removeQueries({
-      predicate: (query) => query.queryKey[0] !== sessionKey[0],
-    });
-    queryClient.getMutationCache().clear();
+  const forceSignedOut = useCallback((notice?: string) => {
+    invalidateSessionRequests();
+    replaceSession(null);
+    if (notice) setExpiredNotice(notice);
   }, []);
-
-  const forceSignedOut = useCallback(
-    (notice?: string) => {
-      invalidateSessionRequests();
-      clearNonSessionCache();
-      queryClient.setQueryData<AdminSession | null>(sessionKey, null);
-      if (notice) setExpiredNotice(notice);
-    },
-    [clearNonSessionCache],
-  );
 
   useEffect(() => {
     const onExpired = () => {
@@ -141,50 +139,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (meta) meta.content = "true";
   }, []);
 
-  const setup = useCallback(
-    async (
-      password: string,
-      setupToken?: string,
-      options?: { markInitialized?: boolean },
-    ) => {
-      await result(
-        api.setupAdministrator({
-          body: {
-            password,
-            ...(setupToken?.trim() ? { setup_token: setupToken.trim() } : {}),
-          },
-        }),
-      );
-      if (options?.markInitialized !== false) {
-        markInitialized();
-      }
-    },
-    [markInitialized],
-  );
-
-  const login = useCallback(
-    async (password: string, rememberMe: boolean) => {
-      const response = await api.loginAdministrator({
-        body: { password, remember_me: rememberMe },
-      });
-      if (!response.response?.ok || !response.data?.data) {
-        throw new ApiError(response.response, response.error);
-      }
-      const previewReset = previewInstanceChanged(response.response);
-      invalidateSessionRequests();
-      clearNonSessionCache();
-      setExpiredNotice(null);
-      const data = response.data.data;
-      queryClient.setQueryData<AdminSession>(sessionKey, {
-        temporaryPreview: isTemporaryPreview(response.response),
-        username: data.username,
-        idle_expires_at: data.idle_expires_at,
-        absolute_expires_at: data.absolute_expires_at,
-      });
-      return { previewReset };
-    },
-    [clearNonSessionCache],
-  );
+  const login = useCallback(async (password: string, rememberMe: boolean) => {
+    const generation = getSessionRequestGeneration();
+    const reply = await api.loginAdministrator({ body: { password, remember_me: rememberMe } });
+    const { session, response } = readSession(reply, generation);
+    const previewReset = previewInstanceChanged(response);
+    invalidateSessionRequests();
+    replaceSession(session);
+    setExpiredNotice(null);
+    return { previewReset };
+  }, []);
 
   const logoutPromiseRef = useRef<Promise<void> | null>(null);
 
@@ -207,8 +171,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         // Clear local client state even if session already expired server-side or timed out.
       } finally {
         window.clearTimeout(timeoutId);
-        clearNonSessionCache();
-        queryClient.setQueryData<AdminSession | null>(sessionKey, null);
+        replaceSession(null);
         setExpiredNotice(null);
         setLoggingOut(false);
         logoutPromiseRef.current = null;
@@ -216,25 +179,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     })();
     logoutPromiseRef.current = task;
     return task;
-  }, [clearNonSessionCache]);
+  }, []);
 
-  const refetchSessionFn = sessionQuery.refetch;
   const retrySession = useCallback(() => {
-    void refetchSessionFn();
-  }, [refetchSessionFn]);
+    void refetch();
+  }, [refetch]);
 
   const clearExpiredNotice = useCallback(() => setExpiredNotice(null), []);
 
-  const value = useMemo<AuthContextValue>(
+  return useMemo(
     () => ({
       initialized,
       setupTokenRequired,
       demoReadOnly,
       restoreHold,
-      session: sessionQuery.data ?? null,
-      sessionError: sessionQuery.isError ? sessionQuery.error : null,
+      session,
+      sessionError,
       retrySession,
-      loading: initialized && restoreHold === null && sessionQuery.isPending,
+      loading: initialized && restoreHold === null && isPending,
       expiredNotice,
       clearExpiredNotice,
       markInitialized,
@@ -242,31 +204,34 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setup,
       logout,
       forceSignedOut,
-    }),
+    } as const),
     [
       initialized,
       setupTokenRequired,
       demoReadOnly,
       restoreHold,
-      sessionQuery.data,
-      sessionQuery.isError,
-      sessionQuery.error,
+      session,
+      sessionError,
       retrySession,
-      sessionQuery.isPending,
+      isPending,
       expiredNotice,
       clearExpiredNotice,
       markInitialized,
       login,
-      setup,
       logout,
       forceSignedOut,
     ],
   );
+}
 
+const AuthContext = createContext<ReturnType<typeof useAdminSession> | null>(null);
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const value = useAdminSession();
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 
-export function useAuth(): AuthContextValue {
+export function useAuth() {
   const ctx = useContext(AuthContext);
   if (!ctx) throw new Error("useAuth must be used inside AuthProvider");
   return ctx;

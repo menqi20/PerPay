@@ -1,10 +1,15 @@
+import assert from "node:assert/strict";
 import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { existsSync, mkdtempDisposableSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { loadConfig } from "../src/config.ts";
+import type { createApp } from "../src/http/app.ts";
 import { AppDatabase } from "../src/database/database.ts";
 import { IdentityTransaction } from "../src/database/identity-store.ts";
 import { fingerprintApiSecret, IdentityService } from "../src/identity/service.ts";
+import { ensurePrivateDirectory, PRIVATE_FILE_MODE } from "../src/infrastructure/storage/permissions.ts";
 import { normalizeProviderIdentity } from "../src/ledger/model.ts";
 import { OrderService } from "../src/orders/service.ts";
 import {
@@ -29,6 +34,69 @@ export const TEST_PLATFORM_PUBLIC_KEY = platformKeys.publicKey
   .toString();
 
 export const HTTP_TEST_ADMIN_PASSWORD = "a-secure-local-password";
+export const PUBLIC_ORIGIN = "http://localhost:6190";
+
+export interface SessionAuth {
+  cookie: string;
+  csrfToken: string;
+}
+
+export async function loginResponse(app: ReturnType<typeof createApp>) {
+  const response = await app.request("/api/admin/v1/session/login", {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: PUBLIC_ORIGIN },
+    body: JSON.stringify({ password: HTTP_TEST_ADMIN_PASSWORD }),
+  });
+  assert.equal(response.status, 200);
+  return response;
+}
+
+export async function login(app: ReturnType<typeof createApp>): Promise<SessionAuth> {
+  const response = await loginResponse(app);
+  const cookies = response.headers.getSetCookie();
+  const sessionCookie = cookies.find((value) => value.startsWith("perpay_session="));
+  const csrfCookie = cookies.find((value) => value.startsWith("perpay_csrf="));
+  assert.ok(sessionCookie);
+  assert.ok(csrfCookie);
+  const body = await responseData<{ csrf_token: string }>(response);
+  return {
+    cookie: [sessionCookie, csrfCookie].map((value) => value.split(";", 1)[0]).join("; "),
+    csrfToken: body.csrf_token,
+  };
+}
+
+export function adminHeaders(auth: SessionAuth): Record<string, string> {
+  return {
+    "content-type": "application/json",
+    cookie: auth.cookie,
+    origin: PUBLIC_ORIGIN,
+    "x-csrf-token": auth.csrfToken,
+  };
+}
+
+export async function responseData<T>(response: Response): Promise<T> {
+  return ((await response.json()) as { data: T }).data;
+}
+
+export async function responseErrorCode(response: Response): Promise<string> {
+  return ((await response.json()) as { error: { code: string } }).error.code;
+}
+
+export function readyPaymentRuntime(now: number) {
+  const healthy = () => ({
+    enabled: true,
+    state: "healthy" as const,
+    inFlight: false,
+    lastAttemptAt: now,
+    lastSuccessAt: now,
+    lastErrorCode: null,
+    consecutiveFailures: 0,
+  });
+  return {
+    ledgerHealth: healthy,
+    reconciliationHealth: () => ({ ...healthy(), pendingOrders: 0, continuationPending: false }),
+  };
+}
 
 export interface ConfiguredHttpOptions {
   readonly directory: string;
@@ -40,23 +108,111 @@ export interface ConfiguredHttpOptions {
   readonly initializeEpay?: boolean | undefined;
 }
 
-/** Seed a modern multi-site, multi-account database directly on the current schema. */
-export async function createConfiguredHttpServices(options: ConfiguredHttpOptions) {
-  const config = loadConfig({
+// A fixed business scenario shares only the bytes of a closed installation
+// (including its instance ID and initial keys) within a single test process.
+// Setup, migration and distinct-installation tests use createConfiguredHttpServices.
+export function configuredHttpScenario({
+  apiSecret, collectionCodePayload, freezeIdentityClock = false,
+}: Pick<ConfiguredHttpOptions, "apiSecret" | "collectionCodePayload"> & { freezeIdentityClock?: boolean }) {
+  const options = { apiSecret, collectionCodePayload };
+  let snapshot: Promise<Buffer> | undefined;
+
+  async function seed() {
+    const temp = mkdtempDisposableSync(join(tmpdir(), "perpay-http-seed-"));
+    try {
+      const { database, config } = await createConfiguredHttpServices({ ...options, directory: temp.path });
+      database.close();
+      // The last connection must have checkpointed every committed WAL page.
+      assert.ok(!existsSync(config.databasePath + "-wal"));
+      return readFileSync(config.databasePath);
+    } finally {
+      temp.remove();
+    }
+  }
+
+  return async () => {
+    snapshot ??= seed().catch((error) => {
+      snapshot = undefined;
+      throw error;
+    });
+    const bytes = await snapshot;
+    const temp = mkdtempDisposableSync(join(tmpdir(), "perpay-http-scenario-"));
+    try {
+      const baseTime = Date.now();
+      const identityClock = freezeIdentityClock ? () => baseTime : Date.now;
+      const input = { ...options, directory: temp.path, identityClock };
+      const config = fixtureConfig(input);
+      ensurePrivateDirectory(config.dataDir);
+      writeFileSync(config.databasePath, bytes, { flag: "wx", mode: PRIVATE_FILE_MODE });
+      const services = await openFixture(config, input, "reopen");
+      return {
+        baseTime,
+        directory: temp.path,
+        services,
+        close() {
+          try {
+            services.database.close();
+          } finally {
+            temp.remove();
+          }
+        },
+      };
+    } catch (error) {
+      temp.remove();
+      throw error;
+    }
+  };
+}
+
+function fixtureConfig(options: ConfiguredHttpOptions) {
+  return loadConfig({
     PERPAY_MASTER_KEY: MASTER_KEY,
     PERPAY_DATA_DIR: join(options.directory, "data"),
     PERPAY_BACKUP_DIR: join(options.directory, "backups"),
-    PERPAY_PUBLIC_URL: options.publicUrl ?? "http://localhost:6190",
+    PERPAY_PUBLIC_URL: options.publicUrl ?? PUBLIC_ORIGIN,
     ...options.environment,
   });
-  const database = await AppDatabase.open(config.databasePath, { masterKey: config.masterKey });
-  const identity = new IdentityService(database, options.identityClock ?? Date.now);
-  await identity.initialize();
-  await identity.setupAdmin(HTTP_TEST_ADMIN_PASSWORD);
+}
 
-  const settingsStore = new RuntimeSettingsStore(database, config.masterKey);
-  const settings = new RuntimeSettingsService({ store: settingsStore });
-  settings.initialize();
+/** Seed a modern multi-site, multi-account database directly on the current schema. */
+export function createConfiguredHttpServices(options: ConfiguredHttpOptions) {
+  return openFixture(fixtureConfig(options), options, "setup");
+}
+
+async function openFixture(
+  config: ReturnType<typeof loadConfig>, options: ConfiguredHttpOptions, mode: "setup" | "reopen",
+) {
+  const database = await AppDatabase.open(config.databasePath, { masterKey: config.masterKey });
+  try {
+    const identity = new IdentityService(database, options.identityClock ?? Date.now);
+    await identity.initialize();
+    if (mode === "setup") await identity.setupAdmin(HTTP_TEST_ADMIN_PASSWORD);
+    const settingsStore = new RuntimeSettingsStore(database, config.masterKey);
+    const settings = new RuntimeSettingsService({ store: settingsStore });
+    settings.initialize();
+    if (mode === "setup") seedSite(options, config, database, settingsStore);
+
+    const accountStore = settingsStore.accountStore()!;
+    const sites = settingsStore.siteStore()!;
+    const account = accountStore.view("default");
+    const orders = new OrderService(
+      database, () => settings.instanceSnapshot(), undefined, sites, "default",
+      { accounts: () => accountStore.snapshots() },
+    );
+    orders.initialize();
+    return { config, database, identity, settingsStore, settings, orders, sites, accountStore, account };
+  } catch (error) {
+    database.close();
+    throw error;
+  }
+}
+
+function seedSite(
+  options: ConfiguredHttpOptions,
+  config: ReturnType<typeof loadConfig>,
+  database: AppDatabase,
+  settingsStore: RuntimeSettingsStore,
+) {
   settingsStore.saveCollectionPolicy({
     revision: 0,
     timeout_milliseconds: 8_000,
@@ -66,7 +222,6 @@ export async function createConfiguredHttpServices(options: ConfiguredHttpOption
     safety_lag_seconds: 10,
     maximum_success_age_seconds: 60,
   }, audit("policy"));
-  const accountStore = settingsStore.accountStore()!;
   const sites = settingsStore.siteStore()!;
   const epay = settingsStore.epayStore()!;
 
@@ -101,7 +256,6 @@ export async function createConfiguredHttpServices(options: ConfiguredHttpOption
         order_ttl_seconds: 300,
         allow_zero_amount_offset: false,
         amount_offset_maximum_cents: 99,
-        amount_reduction_maximum_cents: 0,
         amount_reuse_cooldown_seconds: 600,
         pending_order_limit: null,
       },
@@ -194,29 +348,6 @@ export async function createConfiguredHttpServices(options: ConfiguredHttpOption
       new IdentityTransaction(connection).syncApiClient("default", fingerprint, now);
     }
   });
-
-  const account = accountStore.view("default");
-  const orders = new OrderService(
-    database,
-    () => settings.instanceSnapshot(),
-    undefined,
-    sites,
-    "default",
-    { accounts: () => accountStore.snapshots() },
-  );
-  orders.initialize();
-
-  return {
-    config,
-    database,
-    identity,
-    settingsStore,
-    settings,
-    orders,
-    sites,
-    accountStore,
-    account,
-  };
 }
 
 function audit(suffix: string) {

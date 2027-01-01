@@ -22,7 +22,7 @@ it("reviews a disputed payment, preserves reversal history and emits one new con
       ledger_entry_id: settled.entry.ledgerEntryId, reason: "已核对付款人和支付宝交易凭证" };
     const candidates = f.reconciliation.manualOrderPage({ contextId: settled.entry.ledgerEntryId, q: settled.order.merchantOrderNo,
       view: "all", limit: 20, position: null });
-    assert.deepEqual(candidates?.items.map(item => item.record.orderId), [settled.order.orderId]);
+    assert.deepEqual(candidates?.items.map(item => item.record.order_id), [settled.order.orderId]);
     assert.equal((await postFinancial(f.app, manual, auth, { ...input, reason: null })).status, 409);
     f.ledger.bindProviderIdentity({ providerAccountKey: "another-receiving-account", providerKind: "alipay",
       endpoint: "https://openapi.alipay.com", externalAccountId: "another-app" }, f.baseTime);
@@ -41,11 +41,14 @@ it("reviews a disputed payment, preserves reversal history and emits one new con
     assert.equal(order.payment.basis, "MANUAL");
     assert.equal(f.reconciliation.paymentMatch(settled.result.paymentMatchId)?.status, "REVERSED");
     assert.equal(openExceptions(f).length, 0);
-    f.webhooks.materialize(20, f.baseTime + 1_000);
+
     f.database.read(db => {
-      const events = db.prepare("SELECT event_type, aggregate_version FROM outbox_events ORDER BY aggregate_version").all();
+      const events = db.prepare("SELECT outbox_event_id, event_type, aggregate_version FROM outbox_events ORDER BY aggregate_version").all();
       assert.deepEqual(events.map(event => event.event_type), ["PAYMENT_CONFIRMED", "PAYMENT_DISPUTED", "PAYMENT_CONFIRMED"]);
       assert.equal(new Set(events.map(event => Number(event.aggregate_version))).size, 3);
+      const confirmations = events.filter(event => event.event_type === "PAYMENT_CONFIRMED");
+      assert.deepEqual(confirmations.map(event => f.webhooks.isPaymentConfirmationActive(String(event.outbox_event_id))),
+        [false, true]);
       assert.equal(Number(db.prepare("SELECT COUNT(*) AS n FROM webhook_deliveries").get()!.n), 3);
       assert.equal(Number(db.prepare("SELECT COUNT(*) AS n FROM ledger_transactions").get()!.n), 3);
       assert.equal(Number(db.prepare("SELECT SUM(CASE side WHEN 'CREDIT' THEN amount_cents ELSE -amount_cents END) AS net FROM ledger_postings WHERE account_code = 'ORDER_SETTLEMENT'").get()!.net), settled.entry.amountCents);
@@ -65,6 +68,15 @@ it("can confirm another receipt while preserving an unresolved original income a
     const replacement = f.recordCredit("replacement-receipt", 1503, 9);
     const input = { financialOperationId: randomUUID(), orderId: settled.order.orderId, ledgerEntryId: replacement.ledgerEntryId,
       actorId: "admin", reason: "根据付款人提供的凭证关联实际付款" };
+    f.database.write(db => db.exec(`
+      CREATE TEMP TRIGGER skip_resolution BEFORE UPDATE OF status ON main.financial_exceptions
+      WHEN OLD.exception_type = 'RECONCILIATION_CONFLICT' BEGIN SELECT RAISE(IGNORE); END;
+    `));
+    assert.throws(() => f.reconciliation.settleManually(input), /exception resolution/);
+    assert.equal(f.services.orders.get(settled.order.orderId).payment.status, "DISPUTED");
+    assert.deepEqual(openExceptions(f), [originalException]);
+    f.database.write(db => db.exec("DROP TRIGGER temp.skip_resolution"));
+
     f.reconciliation.settleManually(input);
     assert.equal(f.reconciliation.exception(originalException.exceptionId)?.resolution?.resolution, "dispute_reconfirmed");
     const pending = openExceptions(f);

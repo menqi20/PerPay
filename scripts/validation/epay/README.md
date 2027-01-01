@@ -48,7 +48,7 @@ pwsh -File scripts/validation/epay/build-new-api.ps1 -Repository ../new-api
 node --experimental-strip-types scripts/validation/epay/new-api.mjs
 ```
 
-构建脚本用 `git archive` 把指定提交导出到独立目录，补入 `go:embed` 需要的静态首页，再生成二进制文件及同目录下的 `.json` 清单。清单记录源提交和二进制哈希。检查脚本确认两者相符后，用全新的 SQLite 数据库、随机管理员密码和会话密钥启动进程。`NEW_API_BINARY` 可以指定另一份构建产物，它也必须与旁边的清单相符。
+构建脚本用 `git archive` 把指定提交导出到独立目录。只在副本中补入 `go:embed` 需要的静态首页，并将 HTTP 监听地址限定为 `127.0.0.1`，避免初始化期间局域网内的其他人访问。检查脚本核对清单中的源提交、监听地址和二进制哈希，用全新的 SQLite 数据库、随机管理员密码和会话密钥启动进程。`NEW_API_BINARY` 可指定另一份构建产物。旧清单缺少 `listenAddress` 时重新构建。
 
 <a id="已执行结果"></a>
 
@@ -63,14 +63,16 @@ node --experimental-strip-types scripts/validation/epay/new-api.mjs
 
 编码样例包含中文、空格、`+`、值中的 `=`、字面量 `%26`、空值和字符串 `0`。V1 把纯空格值计入 MD5 签名，V2 按 PHP `trim` 规则判断空值；V2 列表数组不参加顶层签名。回调参数直接交给 PHP `parse_str` 解码，检查带点号等参数名会怎样变化。
 
-New API 检查程序读取新网站默认生成的易支付密钥。请求经过应用实际使用的 `/submit.php` 路由、订单服务和通知队列；支付宝收入由模拟账单提供，测试代码把允许的 HTTPS 主机名转到本机进程。真正连接支付宝付款、在公网接收通知的检查，按业务接入指南另行进行。
+New API 检查使用易支付 V1，读取新网站默认生成的凭据。4 笔原价 10 元的订单依次应付 10.01、9.99、10.02、9.98 元。查单、回跳和通知中的 `money` 都应为 `10.00`。订阅回跳还要核对目标地址中的 `pay=success`，因为失败时也会返回 302。每笔首次通知后再并发投递两次，核对实际余额增量或订阅数量。
+
+请求经过 PerPay 的 `/submit.php` 路由、订单服务和通知队列。支付宝收入由模拟账单提供，测试代码把允许的 HTTPS 主机名转到本机进程。真正连接支付宝付款、在公网接收通知的检查，按业务接入指南另行进行。
 
 | 输出 | 内容 |
 | --- | --- |
 | `.scratch/epay-clients/php-v*.zip`、`v1/`、`v2/` | 已核对的外部 SDK |
 | `epay_v1.json`、`epay_v2.json` | 本轮合成密钥、请求和回调样例 |
-| `new-api-validation.exe.json` | 固定源提交与本轮二进制哈希 |
-| `newapi-run-*/results.json` | 本轮充值、订阅及重复处理结果 |
+| `new-api-validation.exe.json` | 固定源提交、监听地址与本轮二进制哈希 |
+| `newapi-run-*/results.json` | 本轮充值和订阅的原价、应付金额、回跳与通知顺序、投递与入账次数 |
 | `newapi-run-*/server.log` | 独立 New API 进程日志 |
 
 PHP/Go 的检查结果显示在终端。脚本结束时关闭 New API 进程，保留结果目录。每次运行都记下 PerPay 提交、所用客户端版本和来源、执行时间及输出目录，便于找到对应记录重新核对。

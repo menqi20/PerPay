@@ -1,5 +1,6 @@
 import type { AdminAccess } from "./admin-access.ts";
-import { checkoutHelpUrl } from "../shared/checkout-help.ts";
+import type { AmountOffsetMode } from "../shared/amount-allocation.ts";
+import { withinCodePointLimit } from "../shared/text.ts";
 import {
   CHECKOUT_TEXT_MAX_LENGTH,
   CHECKOUT_TEXT_PATTERN,
@@ -14,18 +15,13 @@ import {
 
 import { z } from "zod";
 
-import { isWebhookOrigin } from "../shared/webhook-origin.ts";
 import { collectionCodeError } from "../shared/collection-code.ts";
-import {
-  MIN_AMOUNT_REUSE_COOLDOWN_SECONDS,
-  MAX_AMOUNT_REUSE_COOLDOWN_SECONDS,
-} from "../orders/model.ts";
 import { SettingsFieldError } from "./validation.ts";
 
+import { PRODUCTION_PROVIDER_ENDPOINT, SANDBOX_PROVIDER_ENDPOINT, providerEndpoint, type ProviderEnvironment } from "../infrastructure/alipay/identity.ts";
+
+export { PRODUCTION_PROVIDER_ENDPOINT, SANDBOX_PROVIDER_ENDPOINT, providerEndpoint, type ProviderEnvironment };
 export const API_CLIENT_ID = "default" as const;
-export const PRODUCTION_PROVIDER_ENDPOINT = "https://openapi.alipay.com" as const;
-export const SANDBOX_PROVIDER_ENDPOINT =
-  "https://openapi-sandbox.dl.alipaydev.com" as const;
 export const RUNTIME_SECRET_NAMES = [
   "api_secret",
   "provider_private_key",
@@ -34,7 +30,6 @@ export const RUNTIME_SECRET_NAMES = [
 ] as const;
 
 export type RuntimeSecretName = (typeof RUNTIME_SECRET_NAMES)[number];
-export type ProviderEnvironment = "PRODUCTION" | "SANDBOX";
 export const PRODUCTION_PROVIDER_REQUIRED_MESSAGE =
   "PerPay 仅支持已上线的支付宝应用，请添加正式账号。历史沙箱记录仅供查看。";
 export const productionProviderEnvironmentSchema = z.literal("PRODUCTION", {
@@ -48,12 +43,21 @@ export interface CollectionSettings {
   readonly codePayload: string;
   readonly orderTtlSeconds: number;
   readonly allowZeroAmountOffset?: boolean;
+  readonly amountOffsetMode?: AmountOffsetMode;
   readonly amountOffsetMaximumCents: number;
-  readonly amountReductionMaximumCents?: number;
   readonly amountReuseCooldownSeconds: number;
 }
 
-export interface ProviderSettings {
+export interface ProviderTiming {
+  readonly timeoutMilliseconds: number;
+  readonly scanIntervalMilliseconds: number;
+  readonly activeScanIntervalMilliseconds: number;
+  readonly minimumScanIntervalMilliseconds?: number;
+  readonly safetyLagMilliseconds: number;
+  readonly maximumSuccessAgeMilliseconds: number;
+}
+
+export interface ProviderSettings extends ProviderTiming {
   readonly environment: ProviderEnvironment;
   readonly endpoint: typeof PRODUCTION_PROVIDER_ENDPOINT | typeof SANDBOX_PROVIDER_ENDPOINT;
   readonly appId: string;
@@ -63,12 +67,6 @@ export interface ProviderSettings {
   readonly publicKeyPem: string;
   readonly applicationKeyFingerprint: string;
   readonly platformKeyFingerprint: string;
-  readonly timeoutMilliseconds: number;
-  readonly scanIntervalMilliseconds: number;
-  readonly activeScanIntervalMilliseconds: number;
-  readonly minimumScanIntervalMilliseconds?: number;
-  readonly safetyLagMilliseconds: number;
-  readonly maximumSuccessAgeMilliseconds: number;
 }
 
 /** Historical settings remain readable; only production credentials may be used live. */
@@ -101,15 +99,14 @@ export interface ProviderApplicationKeyChange {
   readonly finishedRevision: number | null;
 }
 
-export const regenerateProviderApplicationKeySchema = z.object({
-  revision: z.number().int().nonnegative(),
-  change_id: z.uuid(),
-  base_fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
-}).strict();
+export const revisionSchema = z.number().int().nonnegative();
 export const applicationKeyChangeActionSchema = z.object({
-  revision: z.number().int().nonnegative(),
+  revision: revisionSchema,
   change_id: z.uuid(),
 }).strict();
+export const regenerateProviderApplicationKeySchema = applicationKeyChangeActionSchema.extend({
+  base_fingerprint: z.string().regex(/^[0-9a-f]{64}$/),
+});
 export const activateProviderApplicationKeySchema = applicationKeyChangeActionSchema.extend({
   platform_public_key: z.string({ error: "请填写上传新应用公钥后获取的支付宝公钥。" })
     .trim().min(1, "请填写上传新应用公钥后获取的支付宝公钥。").max(16 * 1024),
@@ -148,34 +145,30 @@ export interface BackupSettings {
   readonly keepCount: number;
 }
 
-/** Shared instance-level settings, without any website policy or legacy single-account secrets. */
-export interface InstanceRuntimeSettingsSnapshot {
+interface RuntimeSettingsBase {
   readonly adminAccess: AdminAccess;
   readonly revision: number;
   readonly paymentRevision: number;
   readonly updatedAt: number;
-  readonly collection: null;
   readonly provider: ProviderSettings | null;
-  readonly advanced: AdvancedSettings;
-  readonly backup: BackupSettings;
-  readonly display: DisplaySettings;
   readonly activeProviderAccountKey: string | null;
+  readonly advanced: AdvancedSettings;
 }
 
-export interface RuntimeSettingsSnapshot {
-  readonly adminAccess: AdminAccess;
-  readonly revision: number;
-  readonly paymentRevision: number;
-  readonly updatedAt: number;
+/** Instance settings never inherit a website's policy or single-account secrets. */
+export interface InstanceRuntimeSettingsSnapshot extends RuntimeSettingsBase {
+  readonly collection: null;
+  readonly backup: BackupSettings;
+  readonly display: DisplaySettings;
+}
+
+export interface RuntimeSettingsSnapshot extends RuntimeSettingsBase {
   readonly collection: CollectionSettings | null;
-  readonly provider: ProviderSettings | null;
   readonly apiSecret: string | null;
   readonly apiSecretFingerprint: string | null;
   readonly webhook: WebhookSettings;
-  readonly advanced: AdvancedSettings;
   readonly backup?: BackupSettings;
   readonly display?: DisplaySettings;
-  readonly activeProviderAccountKey: string | null;
 }
 
 export interface RuntimeSettingsStatus {
@@ -196,35 +189,15 @@ export const systemNameSchema = z
   .trim()
   .min(1)
   .max(40)
-  .regex(/^[^\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+$/u, "名称不能包含控制字符");
-
-export const checkoutHelpUrlSchema = z
-  .string()
-  .refine(
-    (value) => checkoutHelpUrl(value) !== null,
-    "请填写有效的 HTTPS 公网帮助链接（最多 2048 字节）",
-  )
-  .nullable();
+  .regex(CHECKOUT_TEXT_PATTERN, "名称不能包含控制字符");
 
 export const collectionCodePayloadSchema = z.string().superRefine((value, context) => {
   const message = collectionCodeError(value);
   if (message) context.addIssue({ code: "custom", message });
 });
 
-export const orderTtlSecondsSchema = z.number().int().min(60).max(1_800);
-export const amountReuseCooldownSecondsSchema = z
-  .number()
-  .int()
-  .min(MIN_AMOUNT_REUSE_COOLDOWN_SECONDS)
-  .max(MAX_AMOUNT_REUSE_COOLDOWN_SECONDS);
-
-export const webhookTimeoutMillisecondsSchema = z.number().int().min(1_000).max(30_000);
-export const webhookMaximumAttemptsSchema = z.number().int().min(1).max(100);
-export const webhookRetryBaseSecondsSchema = z.number().int().min(1).max(3_600);
-export const webhookRetryMaximumSecondsSchema = z.number().int().min(1).max(86_400);
-
 export const advancedSettingsInputSchema = z.object({
-  revision: z.number().int().nonnegative(),
+  revision: revisionSchema,
   checkout_key_rotation_days: z.number().int().min(1).max(3_650),
   checkout_terminal_observation_seconds: z.number().int().min(60).max(604_800),
 }).strict();
@@ -237,7 +210,7 @@ export function checkoutOptionalTextSchema(maxLength = CHECKOUT_TEXT_MAX_LENGTH)
       return trimmed === "" ? null : trimmed;
     })
     .refine(
-      (value) => value === null || Array.from(value).length <= maxLength,
+      (value) => value === null || withinCodePointLimit(value, maxLength),
       `最多可填写 ${maxLength} 个字符`,
     )
     .refine(
@@ -248,14 +221,14 @@ export function checkoutOptionalTextSchema(maxLength = CHECKOUT_TEXT_MAX_LENGTH)
 }
 
 export const instanceDisplayInputSchema = z.object({
-  revision: z.number().int().nonnegative(),
+  revision: revisionSchema,
   system_name: systemNameSchema.optional(),
   checkout_not_found_detail: checkoutOptionalTextSchema().optional(),
   dashboard_chart_type: z.enum(DASHBOARD_CHART_TYPES),
 }).strict();
 
 export const backupSettingsInputSchema = z.object({
-  revision: z.number().int().nonnegative(),
+  revision: revisionSchema,
   interval_seconds: z.number().int().min(3_600).max(7 * 24 * 60 * 60),
   keep_count: z.number().int().min(1).max(365),
 }).strict();
@@ -264,29 +237,22 @@ export type AdvancedSettingsInput = z.infer<typeof advancedSettingsInputSchema>;
 export type BackupSettingsInput = z.infer<typeof backupSettingsInputSchema>;
 export type InstanceDisplayInput = z.infer<typeof instanceDisplayInputSchema>;
 
-export function providerEndpoint(environment: ProviderEnvironment): ProviderSettings["endpoint"] {
-  return environment === "PRODUCTION"
-    ? PRODUCTION_PROVIDER_ENDPOINT
-    : SANDBOX_PROVIDER_ENDPOINT;
-}
+type ProviderConfig = ProviderTiming & Pick<ProviderSettings, "environment" | "appId">;
 
-export function parseProviderKeys(input: {
-  readonly environment: ProviderEnvironment;
-  readonly appId: string;
+export function parseProviderKeys(input: ProviderConfig & {
   readonly privateKey: string;
   readonly publicKey: string;
-  readonly timeoutMilliseconds: number;
-  readonly scanIntervalMilliseconds: number;
-  readonly activeScanIntervalMilliseconds: number;
-  readonly minimumScanIntervalMilliseconds?: number;
-  readonly safetyLagMilliseconds: number;
-  readonly maximumSuccessAgeMilliseconds: number;
 }): ProviderSettings {
-  const applicationKey = parseProviderApplicationPrivateKey(input.privateKey);
-  const privateKeyPem = applicationKey.privateKeyPem;
-  const { publicKeyPem, publicKey } = parsePlatformPublicKey(input.publicKey);
-  const privateKey = applicationKey.privateKey;
-  const applicationKeyFingerprint = applicationKey.fingerprint;
+  const application = parseProviderApplicationPrivateKey(input.privateKey);
+  return providerFromKeys(input, application, parsePlatformPublicKey(input.publicKey));
+}
+
+export function providerFromKeys(
+  input: ProviderConfig,
+  application: ProviderApplicationKeyMaterial,
+  { publicKeyPem, publicKey }: ReturnType<typeof parsePlatformPublicKey>,
+): ProviderSettings {
+  const { privateKey, privateKeyPem, fingerprint: applicationKeyFingerprint } = application;
   const platformKeyFingerprint = publicKeyFingerprint(publicKey);
   if (applicationKeyFingerprint === platformKeyFingerprint) {
     throw new SettingsFieldError(
@@ -326,8 +292,7 @@ export function generateProviderApplicationKey(): Promise<ProviderApplicationKey
         }
         try {
           const privateKeyPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
-          const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
-          resolve(providerApplicationKeyMaterial(privateKeyPem, publicKeyPem, privateKey));
+          resolve(providerApplicationKeyMaterial(privateKeyPem, privateKey, publicKey));
         } catch (conversionError) {
           reject(conversionError);
         }
@@ -350,9 +315,7 @@ export function parseProviderApplicationPrivateKey(value: string): ProviderAppli
       { cause: error },
     );
   }
-  const publicKey = createPublicKey(privateKey);
-  const publicKeyPem = publicKey.export({ type: "spki", format: "pem" }).toString();
-  return providerApplicationKeyMaterial(privateKeyPem, publicKeyPem, privateKey);
+  return providerApplicationKeyMaterial(privateKeyPem, privateKey, createPublicKey(privateKey));
 }
 
 export function parsePlatformPublicKey(value: string): { publicKeyPem: string; publicKey: KeyObject } {
@@ -367,19 +330,6 @@ export function parsePlatformPublicKey(value: string): { publicKeyPem: string; p
       { cause: error },
     );
   }
-}
-
-export function parseWebhookOrigin(value: string): string {
-  let url: URL;
-  try {
-    url = new URL(value);
-  } catch {
-    throw new RangeError("notification origin must be an absolute URL");
-  }
-  if (!isWebhookOrigin(url)) {
-    throw new RangeError("notification origin must be a public HTTPS origin without a port");
-  }
-  return url.origin;
 }
 
 export function isCanonicalSecret(value: string): boolean {
@@ -435,18 +385,16 @@ export function publicKeyFingerprint(key: KeyObject): string {
 
 function providerApplicationKeyMaterial(
   privateKeyPem: string,
-  publicKeyPem: string,
-  parsedPrivateKey?: KeyObject,
+  privateKey: KeyObject,
+  publicKey: KeyObject,
 ): ProviderApplicationKeyMaterial {
-  const privateKey = parsedPrivateKey ?? parseRsaKey(privateKeyPem, "private");
-  const publicKey = createPublicKey(publicKeyPem);
-  if (publicKey.asymmetricKeyType !== "rsa") {
+  if (publicKey.type !== "public" || publicKey.asymmetricKeyType !== "rsa") {
     throw new RangeError("provider application public key must be an RSA public key");
   }
   return Object.freeze({
     privateKey,
     privateKeyPem,
-    publicKeyPem,
+    publicKeyPem: publicKey.export({ type: "spki", format: "pem" }).toString(),
     uploadPublicKey: publicKey.export({ type: "spki", format: "der" }).toString("base64"),
     fingerprint: publicKeyFingerprint(publicKey),
   });

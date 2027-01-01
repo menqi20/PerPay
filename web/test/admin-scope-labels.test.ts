@@ -1,16 +1,23 @@
 import { describe, expect, it } from "vitest";
+import { auditFieldLabel } from "../src/lib/audit-fields";
+import { auditActionLabel, auditSubjectTypeLabel } from "../src/lib/audit-labels";
 import {
+  conflictReasonLabel,
   formatBytes,
+  ledgerStateSpec,
   formatRelativeAge,
   orderPrimaryStatus,
+  webhookErrorLabel,
   webhookEventLabel,
 } from "../src/lib/labels";
 import { formatPercent } from "../src/lib/format";
 import { checkoutLogoDataUrl } from "../src/lib/logo-png";
 import {
+  detailTarget,
   extractSiteScope,
   safeNextPath,
   scopedPath,
+  stripSiteScope,
   switchScopePath,
   workItemDetailPath,
 } from "../src/lib/scope";
@@ -23,6 +30,17 @@ describe("admin scope routing helpers", () => {
     expect(extractSiteScope("/sites/defaults")).toBeNull();
     expect(extractSiteScope("/sites/shop-main")).toBe("shop-main");
     expect(extractSiteScope("/sites/shop-main/orders/123")).toBe("shop-main");
+  });
+
+  it("uses the router's case-insensitive, decoded sections while preserving identifiers", () => {
+    const path = "/%53it%65s/%53hop-A/%6FrDeRs/Order%2Fx";
+    expect(extractSiteScope(path)).toBe("Shop-A");
+    expect(stripSiteScope(path)).toBe("/orders/Order%2Fx");
+    expect(switchScopePath(path, "Shop-B")).toBe("/sites/Shop-B/orders");
+    expect(switchScopePath("/SiTeS/Shop-A/NOTIFICATIONS", null)).toBe("/notifications");
+    expect(extractSiteScope("/sites/%6Eew")).toBeNull();
+    expect(extractSiteScope("/sites/%ZZ/orders")).toBeNull();
+    expect(extractSiteScope("/sites/%2558/orders")).toBe("%58");
   });
 
   it("builds scoped paths and mirrors pages when switching scope", () => {
@@ -49,6 +67,23 @@ describe("admin scope routing helpers", () => {
     ).toBe("/reconciliation/conflicts/c1");
   });
 
+  it("keeps ledger evidence bound to its site and order while global records stay unscoped", () => {
+    expect(detailTarget("ledger", "L/2", "s#1", "a+b ?")).toEqual({
+      to: "/sites/s%231/reconciliation/ledger/L%2F2?order_id=a%2Bb%20%3F",
+      returnLabel: "返回流水",
+    });
+    expect(detailTarget("ledger", "L/2", "store")).toEqual({
+      to: "/sites/store/reconciliation/ledger/L%2F2",
+      returnLabel: "返回流水",
+    });
+    expect(detailTarget("ledger", "L/2", null, "a+b ?").to).toBe("/ledger/L%2F2");
+    expect(detailTarget("conflict", "#1", "store").to).toBe("/reconciliation/conflicts/%231");
+    expect(detailTarget("candidate", "x%2F", "store")).toEqual({
+      to: "/sites/store/reconciliation/candidates/x%252F",
+      returnLabel: "返回候选记录",
+    });
+  });
+
   it("sanitizes next redirect paths against open redirects and auth loops", () => {
     expect(safeNextPath("/orders?q=abc")).toBe("/orders?q=abc");
     expect(safeNextPath("//evil.example/x")).toBe("/");
@@ -67,6 +102,19 @@ describe("admin domain labels & formatters", () => {
     expect(formatPercent(1, 200)).toBe("<1%");
     expect(formatPercent(0, 200)).toBe("0%");
     expect(formatPercent(83, 100)).toBe("83%");
+  });
+
+  it("treats inherited object names as unknown fields and never as ledger states", () => {
+    for (const key of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+      expect(ledgerStateSpec(key)).toEqual({ label: key, tone: "muted" });
+      expect(auditFieldLabel(key)).toBe(key);
+      expect(auditFieldLabel(`metadata.${key}`)).toBe(`metadata.${key}`);
+      expect(auditActionLabel(key)).toBe(key);
+      expect(auditSubjectTypeLabel(key)).toBe(key);
+      expect(conflictReasonLabel(` ${key} `)).toBe(` ${key} `);
+      expect(webhookErrorLabel(key)).toBe(key);
+      expect(webhookEventLabel(key)).toBe(key);
+    }
   });
 
   it("maps combined payment and checkout statuses cleanly", () => {

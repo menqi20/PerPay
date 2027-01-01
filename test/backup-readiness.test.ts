@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it, type TestContext } from "node:test";
@@ -13,6 +14,7 @@ import {
   inspectBackupHealth, inspectSchedulerProbe, recordSchedulerProbe, runBackupCommand, runTrackedCycle,
 } from "../src/backup/runner.ts";
 import { createApplicationHost } from "../src/maintenance/host.ts";
+import { MaintenanceController } from "../src/maintenance/controller.ts";
 import type { MaintenanceJob, MaintenanceState } from "../src/maintenance/model.ts";
 
 const password = "local-only-restore-test";
@@ -106,6 +108,114 @@ it("rejects pre-setup snapshots in the CLI even when preflight was skipped", asy
   assert.match(listed?.error ?? "", /no administrator/);
 });
 
+it("drains a request that submits maintenance during shutdown before closing the database", async t => {
+  const { config } = storage(t);
+  const closed: Array<string | undefined> = [];
+  const admit = Promise.withResolvers<void>();
+  const host = await createApplicationHost(config, async maintenance => {
+    const current = await startApplication(config, maintenance);
+    await current.identity.setupAdmin(password);
+    const login = await current.identity.login(password);
+    const session = current.identity.authenticate(login.sessionToken)!;
+    return {
+      ...current,
+      app: {
+        async fetch() {
+          await admit.promise;
+          maintenance.start({ kind: "BACKUP", operation_id: randomUUID() }, { session, address: "127.0.0.1" });
+          return new Response(null, { status: 202 });
+        },
+      },
+      close() {
+        closed.push(maintenance.state().latest?.status);
+        return current.close();
+      },
+    };
+  });
+  const pending = host.fetch(new Request("http://localhost:6190/api/admin/v1/maintenance/jobs"));
+  const first = host.close();
+  const second = host.close();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  admit.resolve();
+  assert.equal((await pending).status, 202);
+  await second;
+  await host.maintenance.settled();
+  assert.deepEqual(closed, ["SUCCEEDED"]);
+  await first;
+});
+
+it("requires complete session invalidation and treats an empty worker rejection as failure", async t => {
+  const { config } = storage(t);
+  const app = await startApplication(config);
+  try {
+    await app.identity.setupAdmin(password);
+    const login = await app.identity.login(password);
+    const session = app.identity.authenticate(login.sessionToken)!;
+    const observer = { session, address: "127.0.0.1" };
+    const maintenance = new MaintenanceController({
+      pause: async () => {},
+      resume: async () => {},
+      run: request => request.kind === "RESTORE" ? Promise.resolve({ requires_login: true }) : Promise.reject(),
+    });
+    const failed = maintenance.start({ kind: "BACKUP", operation_id: randomUUID() }, observer);
+    await maintenance.settled();
+    assert.equal(failed.status, "FAILED");
+
+    maintenance.start({ kind: "RESTORE", operation_id: randomUUID(), name: "test", expected_sha256: "0".repeat(64) }, observer);
+    await maintenance.settled();
+    const db = app.database;
+    db.write(connection => connection.exec(`CREATE TEMP TRIGGER skip BEFORE UPDATE OF revoked_at ON admin_sessions
+      BEGIN SELECT RAISE(IGNORE); END`));
+    assert.throws(() => maintenance.prepareDatabase(db));
+    assert.ok(app.identity.authenticate(login.sessionToken));
+    db.write(connection => connection.exec("DROP TRIGGER temp.skip"));
+    maintenance.prepareDatabase(db);
+    assert.equal(app.identity.authenticate(login.sessionToken), undefined);
+  } finally { await app.close(); }
+});
+
+it("binds worker progress and the old session receipt to the restore that issued them", async t => {
+  const { config } = storage(t);
+  const app = await startApplication(config);
+  try {
+    await app.identity.setupAdmin(password);
+    const { sessionToken } = await app.identity.login(password);
+    const session = app.identity.authenticate(sessionToken)!;
+    const observer = { session, address: "127.0.0.1" };
+    let late: () => void;
+    const controller = new MaintenanceController({
+      pause: async () => {},
+      run: async (request, progress) => {
+        if (request.kind === "RESTORE") {
+          late = () => progress("copying", "unexpected");
+          throw Object.assign(new Error("restore failed"), { result: { requires_login: true } });
+        }
+        return { requires_login: true };
+      },
+      resume: async (): Promise<void> => {
+        late();
+        assert.equal(controller.state().latest?.stage, "resuming");
+        assert.equal(controller.state().latest?.result?.requires_login, true);
+      },
+    });
+    const jobs = new Request(config.publicOrigin + "/api/admin/v1/maintenance/jobs", {
+      headers: { cookie: "perpay_session=" + sessionToken },
+    });
+    const receipt = () => controller.receiptResponse(jobs, () => observer.address, false);
+    const restore = controller.start({
+      kind: "RESTORE", operation_id: randomUUID(), name: "test", expected_sha256: "0".repeat(64),
+    }, observer);
+    await controller.settled();
+    late!();
+    assert.equal(restore.stage, "failed");
+    assert.equal(restore.error, "restore failed");
+    assert.equal(receipt()?.status, 200);
+    controller.start({ kind: "BACKUP", operation_id: randomUUID() }, observer);
+    await controller.settled();
+    assert.equal(receipt(), null);
+  } finally { await app.close(); }
+});
+
 for (const failReopen of [false, true]) {
   it(`keeps checkout online during preflight and reports ${failReopen ? "failed reopen" : "a new session after restore"}`, async t => {
     const { config, backup } = storage(t);
@@ -174,6 +284,33 @@ for (const failReopen of [false, true]) {
     } finally { await host.close(); }
   });
 }
+
+it("avoids opening a backup when a WAL appears while CLI health is hashing it", async t => {
+  const { config, backup } = storage(t);
+  const app = await startApplication(config);
+  try { await app.identity.setupAdmin(password); } finally { await app.close(); }
+  const { backup: snapshot } = await runTrackedCycle(backup);
+  const path = join(config.backupDir, snapshot.name);
+  const original = fs.createReadStream;
+  fs.createReadStream = (file, options) => {
+    const stream = original(file, options);
+    if (file === path) stream.once("end", () => writeFileSync(path + "-wal", "pending"));
+    return stream;
+  };
+  syncBuiltinESMExports();
+  try {
+    const code = await runBackupCommand(["health"], {
+      PERPAY_DATA_DIR: config.dataDir,
+      PERPAY_BACKUP_DIR: config.backupDir,
+    });
+    assert.equal(code, 1);
+    assert.equal(readFileSync(path + "-wal", "utf8"), "pending");
+    assert.equal(existsSync(path + "-shm"), false);
+  } finally {
+    fs.createReadStream = original;
+    syncBuiltinESMExports();
+  }
+});
 
 it("does not publish a healthy probe for a replacement made after verification", async t => {
   const { config, backup } = storage(t);

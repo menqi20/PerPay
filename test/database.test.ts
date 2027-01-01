@@ -260,37 +260,79 @@ describe("AppDatabase", () => {
     }
   });
 
-  it("rolls back the entire pending migration batch atomically when a later migration fails", async () => {
+  it("rolls back v55 and the checksum column when a migration record is silently skipped", async t => {
+    const directory = mkdtempSync(join(tmpdir(), "perpay-skipped-migration-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }));
+    const path = join(directory, "database.sqlite3");
+    const { createV1Database } = await import("./v1-schema-fixture.ts");
+    const fixture = createV1Database(path, { schemaVersion: 54 });
+    fixture.connection.exec("ALTER TABLE schema_migrations DROP COLUMN checksum");
+    fixture.owner.close();
+
+    for (const action of ["INSERT", "UPDATE"]) {
+      const prepare = DatabaseSync.prototype.prepare;
+      const hook = t.mock.method(DatabaseSync.prototype, "prepare", function(this: DatabaseSync, sql: string) {
+        if (sql.trimStart().startsWith(action) && /^(?:INSERT INTO|UPDATE) schema_migrations/u.test(sql.trim())) {
+          this.exec(`CREATE TEMP TRIGGER skip_record BEFORE ${action} ON main.schema_migrations
+            BEGIN SELECT RAISE(IGNORE); END`);
+        }
+        return prepare.call(this, sql);
+      });
+      try {
+        await assert.rejects(() => AppDatabase.open(path), /database migration 55|migration checksum changed 0 rows/);
+      } finally {
+        hook.mock.restore();
+      }
+      const db = new DatabaseSync(path, { readOnly: true });
+      try {
+        assert.equal(db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()?.version, 54);
+        assert.equal(db.prepare("SELECT 1 FROM pragma_table_info('schema_migrations') WHERE name='checksum'").get(), undefined);
+        assert.equal(db.prepare("SELECT 1 FROM pragma_table_info('payment_orders') WHERE name='order_origin'").get(), undefined);
+        assert.equal(db.prepare("SELECT 1 FROM app_lease").get(), undefined);
+      } finally {
+        db.close();
+      }
+    }
+    const upgraded = await AppDatabase.open(path);
+    try {
+      assert.equal(upgraded.integrityCheck().ok, true);
+      assert.equal(upgraded.read(db => db.prepare("SELECT count(checksum) AS n FROM schema_migrations").get()?.n), 2n);
+    } finally {
+      upgraded.close();
+    }
+  });
+
+  it("rolls back the v55 table rebuild on failure, leaving v54 reusable", async () => {
     const directory = mkdtempSync(join(tmpdir(), "perpay-atomic-migration-"));
     const databasePath = join(directory, "database.sqlite3");
     try {
       const { createV1Database } = await import("./v1-schema-fixture.ts");
       const { UPGRADE_MIGRATIONS } = await import("../src/database/migrations.ts");
-      const fixture = createV1Database(databasePath, { schemaVersion: 51 });
+      const fixture = createV1Database(databasePath, { schemaVersion: 54 });
       fixture.owner.close();
 
-      // Inject invalid SQL into v53 so v52 runs first inside the batch and v53 fails.
-      const v53 = UPGRADE_MIGRATIONS.find((migration) => migration.version === 53) as { sql: string };
-      const originalSql = v53.sql;
-      v53.sql = `${originalSql}\nTHIS IS NOT VALID SQL;`;
+      // Fail after the order table rebuild, before the migration is committed.
+      const v55 = UPGRADE_MIGRATIONS.find((migration) => migration.version === 55) as { sql: string };
+      const originalSql = v55.sql;
+      v55.sql = `${originalSql}\nTHIS IS NOT VALID SQL;`;
       try {
-        await assert.rejects(() => AppDatabase.open(databasePath), /database migration 53/u);
+        await assert.rejects(() => AppDatabase.open(databasePath), /database migration 55/u);
       } finally {
-        v53.sql = originalSql;
+        v55.sql = originalSql;
       }
 
-      // Verify v52 was rolled back atomically along with v53 — schema stays at v51!
+      // The old table and migration history must both survive.
       const inspect = new DatabaseSync(databasePath, { readOnly: true, readBigInts: true });
       try {
         const maxVersion = Number((inspect.prepare("SELECT max(version) AS version FROM schema_migrations").get() as { version: bigint }).version);
-        assert.equal(maxVersion, 51);
-        const marker = inspect.prepare("SELECT value FROM system_metadata WHERE key = 'site_display_schema_version'").get();
+        assert.equal(maxVersion, 54);
+        const marker = inspect.prepare("SELECT name FROM pragma_table_info('payment_orders') WHERE name = 'order_origin'").get();
         assert.equal(marker, undefined);
       } finally {
         inspect.close();
       }
 
-      // Reopening with valid migrations subsequently upgrades the untouched v51 DB cleanly.
+      // Reopening with valid migrations subsequently upgrades the untouched v54 DB cleanly.
       const upgraded = await AppDatabase.open(databasePath);
       try {
         assert.equal(upgraded.integrityCheck().ok, true);

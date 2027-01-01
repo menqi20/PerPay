@@ -1,4 +1,5 @@
-import { lazy, Suspense, useEffect, useId, useLayoutEffect, useRef, type ReactNode } from "react";
+import { lazy, Suspense, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { isFieldTarget, shortcutBlocked, useWindowShortcut } from "@/hooks/use-window-shortcut";
 import { Link, useNavigate } from "react-router";
 import { ArrowUpRightIcon, ChevronDownIcon, ChevronLeftIcon, ChevronUpIcon, CornerUpLeftIcon, XIcon } from "lucide-react";
 import { cn } from "cn";
@@ -39,6 +40,7 @@ interface DetailSheetProps extends Pane {
   onOpenChangeComplete?: (open: boolean) => void;
   wide?: boolean;
   privateSurface?: boolean;
+  activeTriggerKey?: string | null;
 }
 
 // One dialog owns focus and the backdrop. The start of the trail may also be
@@ -49,9 +51,11 @@ export function DetailSheet({
   onOpenChangeComplete,
   wide,
   privateSurface,
+  activeTriggerKey,
   ...root
 }: DetailSheetProps) {
   const navigate = useNavigate();
+  // Focusing a toolbar trigger on open shows its tooltip and takes the first Escape.
   const popupRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
   const descriptionId = useId();
@@ -75,53 +79,33 @@ export function DetailSheet({
     });
   }
 
-  // Preserve the last view until the outer sheet finishes sliding out.
   const visible = panes.length > 0;
-  const snapshot = useRef<typeof panes>([]);
-  if (visible) snapshot.current = panes;
-  const current = panes.at(-1);
-  const { onPrev, onNext, hasPrev, hasNext, fullPageTo, fullPageState } = current ?? {};
+  // A responsive list can replace the opening button while the sheet is open.
+  const [trigger, setTrigger] = useState<string | null>(null);
+  useLayoutEffect(() => {
+    if (visible) setTrigger(document.activeElement?.getAttribute("data-detail-trigger") ?? null);
+  }, [visible]);
 
-  useEffect(() => {
-    if (!visible || (!onPrev && !onNext && !fullPageTo)) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || event.isComposing) {
-        return;
-      }
-      const target = event.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
-      const panels = document.querySelectorAll('[data-slot="sheet-content"]');
-      if (
-        document.querySelector(
-          '[data-slot="dialog-content"], [data-slot="alert-dialog-content"], [data-slot="dropdown-menu-content"], [data-slot="select-content"], [data-slot="popover-content"], [data-slot="context-menu-content"]',
-        ) ||
-        panels[panels.length - 1] !== popupRef.current
-      ) {
-        return;
-      }
-      const key = event.key.toLowerCase();
-      if (key === "k" && hasPrev && onPrev) {
-        event.preventDefault();
-        onPrev();
-      } else if (key === "j" && hasNext && onNext) {
-        event.preventDefault();
-        onNext();
-      } else if (key === "o" && fullPageTo) {
-        event.preventDefault();
-        void navigate(fullPageTo, fullPageState !== undefined ? { state: fullPageState } : undefined);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [visible, hasPrev, hasNext, onPrev, onNext, fullPageTo, fullPageState, navigate]);
+  useWindowShortcut(visible, (event) => {
+    const key = event.key.toLowerCase();
+    if (key !== "j" && key !== "k" && key !== "o") return;
+    if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || isFieldTarget(event.target)) return;
+    const current = panes.at(-1);
+    if (!current) return;
+    const { onPrev, onNext, hasPrev, hasNext, fullPageTo, fullPageState } = current;
+    const panels = document.querySelectorAll('[data-slot="sheet-content"]');
+    if (shortcutBlocked("detail") || panels[panels.length - 1] !== popupRef.current) return;
+    if (key === "k" && hasPrev && onPrev) {
+      event.preventDefault();
+      onPrev();
+    } else if (key === "j" && hasNext && onNext) {
+      event.preventDefault();
+      onNext();
+    } else if (key === "o" && fullPageTo) {
+      event.preventDefault();
+      void navigate(fullPageTo, fullPageState !== undefined ? { state: fullPageState } : undefined);
+    }
+  });
 
   return (
     <Sheet
@@ -134,13 +118,14 @@ export function DetailSheet({
         }
         onOpenChange(next);
       }}
-      onOpenChangeComplete={(next) => {
-        if (!next) snapshot.current = [];
-        onOpenChangeComplete?.(next);
-      }}
+      onOpenChangeComplete={onOpenChangeComplete}
     >
       <SheetContent
         ref={popupRef}
+        initialFocus={popupRef}
+        finalFocus={trigger
+          ? () => document.querySelector<HTMLElement>(`[data-detail-trigger="${CSS.escape(activeTriggerKey ?? trigger)}"]`)
+          : undefined}
         side="right"
         showCloseButton={false}
         aria-labelledby={titleId}
@@ -151,23 +136,35 @@ export function DetailSheet({
           wide && "detail-stack-wide",
         )}
       >
-        {snapshot.current.map((view, index, stack) => (
-          <DetailLinks.Provider
-            key={view.key}
-            value={{ root: root.fullPageTo, depth: open ? index : index + 1 }}
-          >
-            <DetailPane
-              view={view}
-              onReturn={index < stack.length - 1 ? () => void navigate(index + 1 - stack.length) : undefined}
-              onBack={index === stack.length - 1 && index > 0 ? () => void navigate(-1) : undefined}
-              titleId={titleId}
-              descriptionId={descriptionId}
-            />
-          </DetailLinks.Provider>
-        ))}
+        <SheetStack>
+          {panes.map((view, index, stack) => (
+            <DetailLinks.Provider
+              key={view.key}
+              value={{ root: root.fullPageTo, depth: open ? index : index + 1 }}
+            >
+              <DetailPane
+                view={view}
+                onReturn={index < stack.length - 1 ? () => void navigate(index + 1 - stack.length) : undefined}
+                onBack={index === stack.length - 1 && index > 0 ? () => void navigate(-1) : undefined}
+                titleId={titleId}
+                descriptionId={descriptionId}
+              />
+            </DetailLinks.Provider>
+          ))}
+        </SheetStack>
       </SheetContent>
     </Sheet>
   );
+}
+
+// The portal keeps this stack mounted for the exit animation. A suspended
+// replacement must not overwrite the last record the user actually saw.
+function SheetStack({ children }: { children: ReactNode[] }) {
+  const committed = useRef<ReactNode[]>([]);
+  useLayoutEffect(() => {
+    if (children.length) committed.current = children;
+  }, [children]);
+  return children.length ? children : committed.current;
 }
 
 function DetailPane({ view, onReturn, onBack, titleId, descriptionId }: {
@@ -229,7 +226,7 @@ function DetailPane({ view, onReturn, onBack, titleId, descriptionId }: {
       <SheetHeader className="flex shrink-0 flex-row items-start justify-between gap-3 max-sm:grid max-sm:grid-cols-[minmax(0,1fr)_auto] max-sm:items-center max-sm:gap-y-1 border-b bg-popover px-4 py-3.5 sm:px-5">
         <div className="flex min-w-0 flex-1 flex-col gap-1 max-sm:contents">
           <div className="flex min-w-0 items-center gap-2">
-            <h2 id={active ? titleId : undefined} className="truncate text-base max-sm:line-clamp-2 max-sm:whitespace-normal max-sm:wrap-anywhere font-semibold tracking-tight">
+            <h2 id={active ? titleId : undefined} className="truncate text-base max-sm:line-clamp-2 max-sm:whitespace-normal max-sm:wrap-anywhere max-sm:text-balance font-semibold tracking-tight">
               {view.title}
             </h2>
             {view.headerBadge}
@@ -252,7 +249,7 @@ function DetailPane({ view, onReturn, onBack, titleId, descriptionId }: {
               view.description
                 ? showMobileBack
                   ? "max-lg:sr-only lg:truncate lg:text-xs lg:text-muted-foreground"
-                  : "truncate text-xs text-muted-foreground max-sm:col-span-full max-sm:row-start-2 max-sm:whitespace-normal max-sm:wrap-anywhere"
+                  : "min-w-0 break-all text-xs text-balance text-muted-foreground max-sm:col-span-full max-sm:row-start-2 sm:line-clamp-2"
                 : "sr-only"
             }
           >
