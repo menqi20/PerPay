@@ -55,6 +55,7 @@ import { signFixtureRequest } from "./native-requests.ts";
 import { RuntimeSecretCipher } from "../src/settings/crypto.ts";
 import { ensureRuntimeMasterKeyGuard } from "../src/settings/master-key-guard.ts";
 import { RuntimeSettingsStore } from "../src/settings/store.ts";
+import { DATABASE_COMPATIBILITY } from "../src/version.ts";
 import { keyAudit, keyMaster, platformPem, privatePem } from "./application-key-fixture.ts";
 import { HTTP_TEST_ADMIN_PASSWORD } from "./http-fixture.ts";
 import { createSitePaymentFixture } from "./site-payment-fixture.ts";
@@ -911,12 +912,12 @@ describe("pre-release audit regressions", () => {
       advanceV1Fixture(legacy.connection);
       legacy.owner.close();
     }
-    // Upgrade creates pre-migration-v54-to-v55.sqlite3 containing the active session!
+    // Upgrade creates the pre-migration backup containing the active session!
     const upgraded = await AppDatabase.open(migPath, { masterKey: keyMaster });
     upgraded.close();
     restoreMigrationBackup({
       dataDirectory: migDir,
-      backupName: "perpay.sqlite3.pre-migration-v54-to-v55.sqlite3",
+      backupName: `perpay.sqlite3.pre-migration-v54-to-v${DATABASE_COMPATIBILITY.maximum}.sqlite3`,
       confirmReplaceCurrentDatabase: true,
       masterKey: keyMaster,
     });

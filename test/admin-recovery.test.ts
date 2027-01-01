@@ -226,7 +226,7 @@ describe("offline administrator recovery", () => {
       (error: unknown) => {
         assert.ok(error instanceof AdminRecoveryError);
         assert.match(error.message, /v54/);
-        assert.match(error.message, /v55/);
+        assert.match(error.message, /v56/);
         return true;
       },
     );

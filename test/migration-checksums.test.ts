@@ -56,7 +56,7 @@ describe("published migration catalog", () => {
     }
     assert.deepEqual(
       UPGRADE_MIGRATIONS.map((migration) => migration.version),
-      [52, 53, 54, 55],
+      [52, 53, 54, 55, 56],
     );
     assert.equal(
       migrationChecksum(UPGRADE_MIGRATIONS[0]!),
@@ -67,14 +67,16 @@ describe("published migration catalog", () => {
       "8b01f4dc0ac1197cf98a286a11c5d7d184732afd9582240436a0edaad028d83c",
     );
     assert.equal(migrationChecksum(UPGRADE_MIGRATIONS[2]!), "285e16e89a205ca11f932d7789d98858ca5ac57cc7303731e1709ed7920854ec");
+    assert.equal(migrationChecksum(UPGRADE_MIGRATIONS[3]!), "a307dd72582b3da2003af9d62d15a80b2e4a80ecb84f4a6feea37dd4083cb21b");
+    assert.equal(migrationChecksum(UPGRADE_MIGRATIONS[4]!), "815223884752e053100e33f3c8aeabb65c6eeb847d864466cb9aad7d37bccd39");
     assert.equal(migrationChecksum(BASELINE_V54_MIGRATION), "6d377f768ef9ed85ad371d1bc5599589d030ee8f7666ec0956c7cfaa2fd63759");
     assert.equal(migrationChecksum(BASELINE_V53_MIGRATION), "085ebf857ea715a1d8cfeaf83e00aaec5fd9a40c857d0aea23d6762c06d1fd1e");
   });
 
-  it("only accepts 1.2.0 and the current schema (54..55)", () => {
-    assert.deepEqual(DATABASE_COMPATIBILITY, { minimum: 54, maximum: 55 });
+  it("only accepts 1.2.0 and the current schema (54..56)", () => {
+    assert.deepEqual(DATABASE_COMPATIBILITY, { minimum: 54, maximum: 56 });
     assert.equal(DATABASE_COMPATIBILITY.maximum, migrations.at(-1)?.version);
-    assert.equal(BASELINE_V55_MIGRATION.version, DATABASE_COMPATIBILITY.maximum);
+    assert.equal(BASELINE_V55_MIGRATION.version, 55);
     assert.equal(BASELINE_V54_MIGRATION.name, "v54_baseline");
   });
 

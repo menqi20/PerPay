@@ -296,7 +296,7 @@ describe("AppDatabase", () => {
     const upgraded = await AppDatabase.open(path);
     try {
       assert.equal(upgraded.integrityCheck().ok, true);
-      assert.equal(upgraded.read(db => db.prepare("SELECT count(checksum) AS n FROM schema_migrations").get()?.n), 2n);
+      assert.equal(upgraded.read(db => db.prepare("SELECT count(checksum) AS n FROM schema_migrations").get()?.n), 3n);
     } finally {
       upgraded.close();
     }
@@ -338,7 +338,7 @@ describe("AppDatabase", () => {
         assert.equal(upgraded.integrityCheck().ok, true);
         assert.equal(
           upgraded.read((connection) => Number((connection.prepare("SELECT max(version) AS version FROM schema_migrations").get() as { version: bigint }).version)),
-          55,
+          56,
         );
       } finally {
         upgraded.close();

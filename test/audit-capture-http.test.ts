@@ -22,6 +22,8 @@ async function fixture() {
   now = Date.now();
   const orders = new OrderService(services.database, () => services.settings.instanceSnapshot(), () => now, services.sites, "default", { accounts: () => services.accountStore.snapshots() });
   orders.initialize();
+  now = Math.max(now, services.database.read(db => Number((db.prepare("SELECT last_now_ms AS value FROM order_clock WHERE singleton_key = 1").get() as { value: number | bigint }).value)));
+  now = Math.max(now, services.database.read(db => Number((db.prepare("SELECT last_now_ms AS value FROM order_clock WHERE singleton_key = 1").get() as { value: number | bigint }).value)));
   const activity = new ActivityRecorder({ database: services.database, clock: () => now });
   const app = createApp({ ...services, orders, activity, clock: () => now, startedAt: new Date(now) });
   const network = { incoming: { socket: { remoteAddress: "127.0.0.1", remotePort: 12345, remoteFamily: "IPv4" } } };

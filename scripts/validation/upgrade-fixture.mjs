@@ -332,9 +332,9 @@ export async function verifyBusinessData({ modules: m, database, config, fixture
   const settingsStore = new m.RuntimeSettingsStore(database, config.masterKey); settingsStore.initialize();
   requireCondition(database.integrityCheck().ok, "database_integrity_failed");
   let initializedEpaySites = 0;
-  requireCondition(baseline.schemaVersion === expectedSchema || (baseline.schemaVersion === 54 && expectedSchema === 55),
+  requireCondition(baseline.schemaVersion === expectedSchema || (baseline.schemaVersion === 54 && expectedSchema >= 55),
     "unsupported_upgrade_path");
-  const exchanging = baseline.schemaVersion === 54 && expectedSchema === 55;
+  const exchanging = baseline.schemaVersion === 54 && expectedSchema >= 55;
   const preservedRows = database.read(db => {
     if (baseline.observationHistory !== undefined) {
       requireCondition(digest(captureObservationHistory(db, baseline.observationHistory.count)) === digest(baseline.observationHistory), "historical_observations_changed");
@@ -456,7 +456,7 @@ async function verifyHistoricalReplay(m, database, sites, fixture) {
 }
 
 export async function advanceBusinessData({ modules: m, database, config, fixture }) {
-  requireCondition(m.DATABASE_COMPATIBILITY.maximum === 55, "advance_requires_candidate_schema");
+  requireCondition(m.DATABASE_COMPATIBILITY.maximum >= 55, "advance_requires_candidate_schema");
   const settingsStore = new m.RuntimeSettingsStore(database, config.masterKey); settingsStore.initialize();
   const settings = new m.RuntimeSettingsService({ store: settingsStore, verifyProviderApplicationKey: async () => { throw new Error("no_external_verification"); } });
   const sites = settingsStore.siteStore(), accounts = settingsStore.accountStore();
@@ -593,7 +593,7 @@ export async function runUpgradeFixture(arguments_ = process.argv.slice(2), envi
     requireCondition((flags.length === 2 || flags.length === 3 && labelFlag) && schemaFlag && checkpointFlag, "verify_requires_schema_and_checkpoint");
     requireCondition(m.DATABASE_COMPATIBILITY.maximum === expectedSchema, "verification_image_schema_mismatch");
   }
-  if (mode === "advance") requireCondition(flags.length === 0 && m.DATABASE_COMPATIBILITY.maximum === 55, "advance_requires_candidate_schema");
+  if (mode === "advance") requireCondition(flags.length === 0 && m.DATABASE_COMPATIBILITY.maximum >= 55, "advance_requires_candidate_schema");
   if (mode === "http-verify") requireCondition(flags.length === 1 && checkpointFlag, "http_verify_requires_checkpoint");
   const config = m.loadConfig(environment);
   requireCondition(config.databasePath === "/data/perpay.sqlite3", "unexpected_database_path");
