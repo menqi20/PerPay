@@ -32,6 +32,13 @@ import {
   migrationChecksum,
 } from "./migrations.ts";
 import { LEGACY_MIGRATIONS_V1_TO_V52 } from "./legacy-manifest.ts";
+import {
+  LOCAL_FORK_V55_CHECKSUM,
+  LOCAL_FORK_V56_CHECKSUM,
+  convertLocalForkSitePolicies,
+  createLocalForkSafetyBackup,
+  localForkConversionSql,
+} from "./legacy-local-fork.ts";
 import { currentAuditContext, inspectAuditContexts } from "../audit/context.ts";
 import { countAdminOperationViolations } from "./admin-operation-integrity.ts";
 import { preparePaymentIdentity, settledPaymentIdentitySql } from "../reconciliation/payment-identity.ts";
@@ -640,6 +647,10 @@ async function migrate(
   if (newest > DATABASE_COMPATIBILITY.maximum) {
     throw new Error("database schema is newer than this application; refusing startup");
   }
+  if (isLocalForkHistory(history.rows)) {
+    await migrateLocalForkHistory(connection, databasePath, renewStartupLease);
+    return;
+  }
   validateAppliedMigrationNames(history.rows);
   if (newest > 0 && newest < DATABASE_COMPATIBILITY.minimum) throw unsupportedLegacyUpgradeError(newest);
 
@@ -784,6 +795,55 @@ function validateAppliedMigrationNames(rows: readonly AppliedMigration[]): void 
     if (row.version !== (baseline?.version ?? 1) + index) throw new Error("schema migrations must form a contiguous prefix");
     const expected = index === 0 && baseline ? baseline : EXPECTED_CHAIN_BY_VERSION.get(row.version);
     if (!expected || expected.name !== row.name) throw new Error(`database contains unknown or renamed migration ${row.version} ${row.name}`);
+  }
+}
+
+/** Recognize only the exact published local 1.3.0 fork migration history. */
+function isLocalForkHistory(rows: readonly AppliedMigration[]): boolean {
+  const first = rows[0];
+  if (!first) return false;
+  const baseline = BASELINES.find((item) => item.version === first.version && item.name === first.name);
+  const start = baseline?.version ?? 1;
+  if (start > 54 || rows.length !== 57 - start) return false;
+  for (const [index, row] of rows.entries()) {
+    if (row.version !== start + index) return false;
+    if (row.version === 55) {
+      if (row.name !== "amount_reduction_policy" || row.checksum !== LOCAL_FORK_V55_CHECKSUM) return false;
+      continue;
+    }
+    if (row.version === 56) {
+      if (row.name !== "mutable_epay_pid" || row.checksum !== LOCAL_FORK_V56_CHECKSUM) return false;
+      continue;
+    }
+    const expected = index === 0 && baseline ? baseline : EXPECTED_CHAIN_BY_VERSION.get(row.version);
+    if (!expected || expected.name !== row.name) return false;
+    const checksum = BASELINE_CHECKSUMS.get(row.name)
+      ?? ("checksum" in expected ? expected.checksum : migrationChecksum(expected));
+    if (row.checksum && row.checksum !== checksum) return false;
+  }
+  return true;
+}
+
+async function migrateLocalForkHistory(
+  connection: DatabaseSync,
+  databasePath: string,
+  renewStartupLease: () => void,
+): Promise<void> {
+  createLocalForkSafetyBackup(connection, databasePath);
+  connection.exec("PRAGMA foreign_keys = OFF;");
+  try {
+    immediateTransaction(connection, () => {
+      connection.exec(localForkConversionSql());
+      convertLocalForkSitePolicies(connection, Date.now());
+      const violations = connection.prepare("PRAGMA foreign_key_check").all();
+      if (violations.length) {
+        throw new Error(`local fork conversion foreign key check failed (${violations.length} violation(s))`);
+      }
+      renewStartupLease();
+    });
+  } finally {
+    connection.exec("PRAGMA foreign_keys = ON;");
+    assertPragmaNumber(connection, "foreign_keys", 1);
   }
 }
 
